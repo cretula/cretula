@@ -1,0 +1,472 @@
+[package]
+name = "cretula"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-only"
+authors = ["h4lo-void"]
+description = "Dependency-free Rust storage engine: content-addressed local store, canonical encoding, Prolly trees, and verifiable frozen packs, standard library only"
+repository = "https://github.com/cretula/cretula"
+readme = "README.md"
+keywords = ["database", "storage", "merkle", "content-addressed", "no-dependencies"]
+categories = ["database-implementations", "data-structures", "cryptography"]
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/README.zh-TW.md",
+    "/LICENSE",
+    "/LICENSING.md",
+    "/NOTICE",
+    "/SECURITY.md",
+    "/CONTRIBUTING.md",
+    "/CHANGELOG.md",
+]
+
+[lib]
+name = "cretula"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cretula-verify"
+path = "src/bin/cretula-verify.rs"
+
+[features]
+default = ["frozen", "build", "store", "admin"]
+# Frozen-pack reading and verification. Always on.
+frozen = []
+# Building frozen packs from dumps or snapshots. Does not depend on `store`.
+build = ["frozen"]
+# Storage interface, backends, and everything that writes a store.
+store = ["frozen", "build"]
+# The gate's write entry (`guard::gate::apply`). An agent build leaves it
+# out and can only preview.
+admin = ["store"]
+# An agent build: `store` without `admin`. Enabling both is a compile error.
+agent = ["store"]
+# Low-level store access: backends, transactions, the file layer, replay
+# into a caller's backend, and the bare writers. Tests, fixtures, and tools
+# only; no shipped binary depends on it. A compile error with `agent`.
+raw = ["store"]
+# The device's pack installer (`frozen::install::DeviceDir`): the engine
+# keeps the state directory and takes pack and trust bytes only. Separate
+# from `admin`; a compile error with `agent`.
+install = ["build"]
+# Hardware SHA-256 on aarch64 through std::arch, detected at run time with
+# the portable code as fallback. Off by default; without it the crate
+# forbids unsafe code.
+accel = []
+# Test-only deliberate bugs (`index::maint::set_fault`, replay phase
+# injection, the projection short count). Never enable in a release build.
+fault-injection = ["raw"]
+
+# ---- Targets that need the low-level store (`raw`)
+# Each root here builds stores, transactions, or fixtures through the
+# low-level API, so it needs `raw` (and `admin` for the bare write
+# entries). `cargo test --features raw` runs them; a plain `cargo test`
+# skips them. Every other root runs without `raw`.
+
+[[test]]
+name = "j1_undelete"
+path = "tests/j1_undelete.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "j1_undelete_gate"
+path = "tests/j1_undelete_gate.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "commit_fuzz"
+path = "tests/commit_fuzz.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2a_record"
+path = "tests/e2a_record.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2b_commit"
+path = "tests/e2b_commit.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2c_history"
+path = "tests/e2c_history.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2d_bench"
+path = "tests/e2d_bench.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2d_blame"
+path = "tests/e2d_blame.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2d_diff"
+path = "tests/e2d_diff.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2d_proof"
+path = "tests/e2d_proof.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e2e_trash"
+path = "tests/e2e_trash.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e2f_systables"
+path = "tests/e2f_systables.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e3_exec"
+path = "tests/e3_exec.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e3_index_txn"
+path = "tests/e3_index_txn.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e3_plan"
+path = "tests/e3_plan.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e3_replay_holds"
+path = "tests/e3_replay_holds.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e3_t5_more"
+path = "tests/e3_t5_more.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e3_t5_near"
+path = "tests/e3_t5_near.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e4_t5_grade"
+path = "tests/e4_t5_grade.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e4_t5b_followup"
+path = "tests/e4_t5b_followup.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_dump"
+path = "tests/e5b_dump.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_n56_attribution"
+path = "tests/e5b_n56_attribution.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_prefetch_n54"
+path = "tests/e5b_prefetch_n54.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_rebuild"
+path = "tests/e5b_rebuild.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e5b_replay"
+path = "tests/e5b_replay.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e5b_replay_events"
+path = "tests/e5b_replay_events.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e5b_replay_git"
+path = "tests/e5b_replay_git.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_speed_window"
+path = "tests/e5b_speed_window.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e5b_v09"
+path = "tests/e5b_v09.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_handoff"
+path = "tests/e6b_handoff.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_install"
+path = "tests/e6b_install.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_source"
+path = "tests/e6b_source.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_v10"
+path = "tests/e6b_v10.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_vps1"
+path = "tests/e6b_vps1.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "undelete_hint"
+path = "tests/undelete_hint.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "device_dir"
+path = "tests/device_dir.rs"
+required-features = ["raw", "admin", "install"]
+
+[[test]]
+name = "device_state"
+path = "tests/device_state.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "purge_scan_depth"
+path = "tests/purge_scan_depth.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e6b_verify"
+path = "tests/e6b_verify.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e6b5_state"
+path = "tests/e6b5_state.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e8_t5_revert"
+path = "tests/e8_t5_revert.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "e8_t6_purge"
+path = "tests/e8_t6_purge.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "e8_t7_gate"
+path = "tests/e8_t7_gate.rs"
+required-features = ["raw", "admin"]
+
+[[example]]
+name = "bench_e5b"
+path = "examples/bench_e5b.rs"
+required-features = ["raw", "admin"]
+
+[[example]]
+name = "gen_e5b"
+path = "examples/gen_e5b.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "incidents_loader"
+path = "tests/incidents_loader.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "j1_anchor"
+path = "tests/j1_anchor.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "j1_ci"
+path = "tests/j1_ci.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "j1_state"
+path = "tests/j1_state.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "j1_state_fuzz"
+path = "tests/j1_state_fuzz.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "j1_step"
+path = "tests/j1_step.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "j1_wiring_ci"
+path = "tests/j1_wiring_ci.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "j1_wiring_limits"
+path = "tests/j1_wiring_limits.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "j1_wiring_state"
+path = "tests/j1_wiring_state.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "j1_wiring_step"
+path = "tests/j1_wiring_step.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "n70_n57_followup"
+path = "tests/n70_n57_followup.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "n79d_verify"
+path = "tests/n79d_verify.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "n80_diag"
+path = "tests/n80_diag.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "purge_p1_gate"
+path = "tests/purge_p1_gate.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_13_purge_git"
+path = "tests/d2_13_purge_git.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "rebuild_apply"
+path = "tests/rebuild_apply.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "storage_log"
+path = "tests/storage_log.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "storage_log_crash"
+path = "tests/storage_log_crash.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "storage_mem"
+path = "tests/storage_mem.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "storage_snapshot"
+path = "tests/storage_snapshot.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "storage_vfs"
+path = "tests/storage_vfs.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "v06_harness"
+path = "tests/v06_harness.rs"
+required-features = ["raw"]
+
+[[test]]
+name = "d2_3_report"
+path = "tests/d2_3_report.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_3_write"
+path = "tests/d2_3_write.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_17_release"
+path = "tests/d2_17_release.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_6_revert"
+path = "tests/d2_6_revert.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_6_replay"
+path = "tests/d2_6_replay.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_8_emergency"
+path = "tests/d2_8_emergency.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "d2_8_replay"
+path = "tests/d2_8_replay.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "rebuild_authorization"
+path = "tests/rebuild_authorization.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "purge_presec"
+path = "tests/purge_presec.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "localwrite_undelete_preview"
+path = "tests/localwrite_undelete_preview.rs"
+required-features = ["fault-injection"]
+
+[[test]]
+name = "replay_purge"
+path = "tests/replay_purge.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "replay_purge_git"
+path = "tests/replay_purge_git.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "publish_rule_upgrade"
+path = "tests/publish_rule_upgrade.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "replay_reveal_regressions"
+path = "tests/replay_reveal_regressions.rs"
+required-features = ["raw", "admin"]

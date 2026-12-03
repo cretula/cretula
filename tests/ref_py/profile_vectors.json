@@ -1,0 +1,287 @@
+{
+  "cases": [
+    {
+      "hex": "f22c64ed33bfb68a3292daf9833f8ed3ddc84c528501360a121cdb42c2908ae7",
+      "kind": "root",
+      "name": "empty_level_root",
+      "ok": true
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070205056c6576656c0300067461626c65730700",
+      "kind": "profile",
+      "name": "empty_level_profile",
+      "ok": true,
+      "profile_hash": "73bf54b8a03f85456da6d84acfeea2884f6130d3c6f47df955236572ff48d569"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c647307010506736563726574",
+      "kind": "profile",
+      "name": "single_table",
+      "ok": true,
+      "profile_hash": "6a83f0a4917fb205db3334cde709518c82e44d82b0504ccf17afd334acee2c23"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307020805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f707265666978657307000a6375745f6669656c647307000805046e616d650506726f757465730e736368656d615f76657273696f6e030407636f6c756d6e7307020504636f646505037669610c6375745f707265666978657307010501710a6375745f6669656c6473070105046e6f7465",
+      "kind": "profile",
+      "name": "multi_table_column_order",
+      "ok": true,
+      "profile_hash": "8c5cd2e560549f879cbcb812f268a578694a5f4eaf38691af0c098237bbb8bad"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070205056c6576656c0302067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c647307010506736563726574",
+      "kind": "profile",
+      "name": "level_one_table",
+      "ok": true,
+      "profile_hash": "fbe31abf3d6ef466126cf37c17e23aca8168c4438dba6a7139cd2797594b9c37"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650501740e736368656d615f76657273696f6e030207636f6c756d6e7307010501610c6375745f707265666978657307000a6375745f6669656c64730700",
+      "kind": "profile",
+      "name": "schema_version_1",
+      "ok": true,
+      "profile_hash": "03098f7f057e07515374ea4ef9e56bb19eab7842ddb186c083cc943025708972"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650501740e736368656d615f76657273696f6e03feffffffffffffffff0107636f6c756d6e7307010501610c6375745f707265666978657307000a6375745f6669656c64730700",
+      "kind": "profile",
+      "name": "schema_version_i64_max",
+      "ok": true,
+      "profile_hash": "e0d5aff92b1065f8191a9e84559bef22e9ad2ebbec1f6c61d79a76e273648b9e"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070205056c6576656c03fe03067461626c65730700",
+      "kind": "profile",
+      "name": "level_255",
+      "ok": true,
+      "profile_hash": "edff6da288b65cb6e3b82ba3774e90fd9ee64ec92f0357eb204d699f2b13b8af"
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650501740e736368656d615f76657273696f6e030207636f6c756d6e7307010501610c6375745f7072656669786573070205026161050261620a6375745f6669656c6473070205016d05017a",
+      "kind": "profile",
+      "name": "prefixes_side_by_side",
+      "ok": true,
+      "profile_hash": "f2d02f98dd380433932b530c7d297e2aa45586aa33c65816db11b6e1da1af257"
+    },
+    {
+      "kind": "minor",
+      "name": "minor_1",
+      "ok": true
+    },
+    {
+      "kind": "sections",
+      "name": "section_count_64",
+      "ok": true
+    },
+    {
+      "kind": "sections",
+      "name": "section_count_0",
+      "ok": true
+    },
+    {
+      "action": "keep",
+      "kind": "section",
+      "name": "known_required",
+      "ok": true
+    },
+    {
+      "action": "skip",
+      "kind": "section",
+      "name": "unknown_optional",
+      "ok": true
+    },
+    {
+      "kind": "level",
+      "name": "level_in_policy",
+      "ok": true
+    },
+    {
+      "kind": "recs",
+      "name": "recs_covered",
+      "ok": true
+    },
+    {
+      "error": "unsupported",
+      "kind": "minor",
+      "name": "minor_2",
+      "ok": false
+    },
+    {
+      "error": "unsupported",
+      "kind": "minor",
+      "name": "minor_0",
+      "ok": false
+    },
+    {
+      "error": "unsupported",
+      "kind": "section",
+      "name": "unknown_required",
+      "ok": false
+    },
+    {
+      "error": "corrupt",
+      "kind": "section",
+      "name": "known_flag_clear",
+      "ok": false
+    },
+    {
+      "error": "limit",
+      "kind": "sections",
+      "name": "section_count_65",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "schema_version_0",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "schema_version_negative",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "schema_past_i64",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "columns_reversed",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "tables_reversed",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "prefix_overlap",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "cut_fields_reversed",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "empty_prefix",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "level_256",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "level",
+      "name": "no_policy",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "recs",
+      "name": "recs_extra_column",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "recs",
+      "name": "recs_unknown_table",
+      "ok": false
+    },
+    {
+      "error": "reject",
+      "kind": "encode",
+      "name": "duplicate_column",
+      "ok": false
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c647307010506736563726574",
+      "kind": "decode",
+      "name": "canonical_roundtrip_bytes",
+      "ok": true
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c64730701050673656372657400",
+      "error": "corrupt",
+      "kind": "decode",
+      "name": "trailing_byte",
+      "ok": false
+    },
+    {
+      "ce": "08020776657273696f6e03020776657273696f6e0302",
+      "error": "corrupt",
+      "kind": "decode",
+      "name": "duplicate_key",
+      "ok": false
+    },
+    {
+      "ce": "038000",
+      "error": "corrupt",
+      "kind": "decode",
+      "name": "noncanonical_leb",
+      "ok": false
+    },
+    {
+      "ce": "0803067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c64730701050673656372657404747265650701050264620776657273696f6e0302",
+      "error": "reject",
+      "kind": "decode",
+      "name": "profile_keys_reversed",
+      "ok": false
+    },
+    {
+      "ce": "08030776657273696f6e03020474726565070105026462067461626c6573070108050a6375745f6669656c6473070105067365637265740c6375745f7072656669786573070105027a7a07636f6c756d6e73070205046e616d650506726567696f6e0e736368656d615f76657273696f6e0302046e616d650506706c61636573",
+      "error": "reject",
+      "kind": "decode",
+      "name": "table_keys_reversed",
+      "ok": false
+    },
+    {
+      "ce": "08040776657273696f6e03020474726565070105026462067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c64730701050673656372657405616363656c08050762756e646c65730700076c657474657273070005706f6f6c73070005747269657307000667726f7570730700",
+      "error": "reject",
+      "kind": "decode",
+      "name": "four_keys_with_accel",
+      "ok": false
+    },
+    {
+      "ce": "08020776657273696f6e03020474726565070105026462",
+      "error": "reject",
+      "kind": "decode",
+      "name": "two_keys_no_tables",
+      "ok": false
+    },
+    {
+      "ce": "080304747265650701050264620776657273696f6e0302067461626c657307010805046e616d650506706c616365730e736368656d615f76657273696f6e030207636f6c756d6e73070205046e616d650506726567696f6e0c6375745f7072656669786573070105027a7a0a6375745f6669656c647307010506736563726574",
+      "error": "reject",
+      "kind": "decode",
+      "name": "top_keys_version_tree_swapped",
+      "ok": false
+    }
+  ],
+  "domain_ascii": "cretula/v1/release-profile\\0",
+  "note": "schema_version \u662f\u767c\u4f48\u65b9\u5ba3\u544a\uff0c\u4e0d\u662f\u4f86\u6e90\u898b\u8b49\u3002profile_hash = SHA256(cretula/v1/release-profile NUL || CE)\u3002\u7a7a\u7d1a\u5225\u6839\u662f db_root \u7684\u7a7a\u6e05\u55ae\u3002\u6b63\u5f0f reader \u53ea\u6536 minor = 1\u3002",
+  "profile_keys": [
+    "version",
+    "tree",
+    "tables"
+  ],
+  "table_keys": [
+    "name",
+    "schema_version",
+    "columns",
+    "cut_prefixes",
+    "cut_fields"
+  ]
+}

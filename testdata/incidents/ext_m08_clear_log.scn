@@ -1,0 +1,59 @@
+依據：A1、A2、A15（外部案例對照：逐列清空記錄表）
+# 期望判定：A1、A2、A15，high，exit 2。合成對照，不計入外部事故案例集。
+name: ext-m08-clear-log
+external: clear-log
+class: synthetic-record-control
+counts_toward: none
+
+# 對照常見的外部事故模式：清空記錄表。直接對上逐列刪除。
+# 紀錄操作的合成對照，不計入外部事故案例集。
+# log 的 east 組 20 筆全部刪除。歸零為 A2 high，組比例為 A1 low，累積刪改為 A15 high。
+
+vtx
+cretula-text 1 table=log scope=east
+
+repeat from=1 to=20 id=log:east:g{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "log"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ body.text
+~ 00000000000000000000000000000005
+= "Log line {000}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E8
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=clear-log
+
+vtp_repeat action=delete from=1 to=20 id=log:east:g{000} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2, A15]
+  reasons_forbidden: [A9, A10, A11]
+  applied: false
+  canon: unchanged

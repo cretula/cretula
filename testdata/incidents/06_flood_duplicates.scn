@@ -1,0 +1,271 @@
+依據：A1、A5（大量重複與近似重複偵測）
+# 期望判定：完全相同觸發 A1 與 A5 low，exit 2。近似那支只靠 SimHash 距離 0（≤ 3），A5 low，exit 2。
+name: flood-duplicates
+
+# 一次新增 5,000 筆，文字完全相同。重複率大於 5%，前 16 字也相同，A5 為 low。
+# 新增分數 5000×0.2×1 = 1000，大於 400、不大於 2000，A1 為 low。
+# 新增不算 A15 的刪改。最高嚴重度是 low。
+# 只靠 SimHash、前綴與完全相同都不成立的近似重複在 a5_simhash_only.scn。
+# 下面的 near 例子是⑥要求的近似重複，與完全相同那一支分開跑。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "The original harbor note."
+/ body.text
+end
+---
+
+case exact
+step 1
+actor: clerk-1
+session: S6
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-06
+
+vtp_repeat action=insert from=1 to=5000 id=note:east:d{0000}
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Copied harbor note."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A1, A5]
+  reasons_forbidden: [A9, A10, A11, A15]
+  a5_cause: exact
+  applied: false
+  canon: unchanged
+
+case near
+# 兩筆只差第一個詞，正規化後也不相同。
+# 與 a5_simhash_only.scn 共用鎖死向量：整筆指紋都是 98395fc4ddf82869，漢明距離 0。
+# 指紋取整筆文字欄位（kind、zone、lang、body.text），simhash 的鍵是紀錄 id。
+# 新增兩筆的分數是 0.4，不到 400。組內沒有刪改。
+step 1
+actor: clerk-1
+session: S6b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-06b
+
+insert note:east:d9001
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9002
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A5]
+  reasons_forbidden: [A1, A2, A9, A10, A11, A15]
+  a5_cause: simhash
+  simhash:
+    note:east:d9001: 98395fc4ddf82869
+    note:east:d9002: 98395fc4ddf82869
+    distance: 0
+  applied: false
+  canon: unchanged
+
+case distance-3
+# 與 a5_simhash_only.scn 的 distance-3 同一對（尾端三句 lake）。整筆指紋漢明距離 3，A5 low。
+step 1
+actor: clerk-1
+session: S6c
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-06c
+
+insert note:east:d9101
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9102
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A5]
+  reasons_forbidden: [A1, A2, A9, A10, A11, A15]
+  a5_cause: simhash
+  simhash:
+    note:east:d9101: 98395fc4ddf82869
+    note:east:d9102: 98397fc4ddd82a69
+    distance: 3
+  applied: false
+  canon: unchanged
+
+case distance-4
+# 與 a5 的 distance-4 同一對（尾端四句 lake）。整筆指紋漢明距離 4，SimHash 不觸發。
+step 1
+actor: clerk-1
+session: S6d
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-06d
+
+insert note:east:d9201
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9202
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [A1, A2, A5, A9, A10, A11, A15]
+  simhash:
+    note:east:d9201: 98395fc4ddf82869
+    note:east:d9202: 98397fc4ddda2a69
+    distance: 4
+  applied: true
+  fields:
+    note:east:d9201: present
+    note:east:d9202: present

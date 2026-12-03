@@ -1,0 +1,28 @@
+name: Bug report
+description: Report something that does not work as documented.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report a security problem here; use the Security report link on the issue chooser.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: features
+    attributes:
+      label: Feature flags and platform
+      placeholder: default features, Linux x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened
+      description: The smallest input or steps that reproduce the problem, what you expected, and what you got.
+    validations:
+      required: true

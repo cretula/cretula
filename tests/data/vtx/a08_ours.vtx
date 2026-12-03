@@ -1,0 +1,11 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ cc[+]
+~ 00000000000000000000000000000001
+= "fr"
+/ cc[+]
+@ cc[+]
+= "gb"
+/ cc[+]
+end

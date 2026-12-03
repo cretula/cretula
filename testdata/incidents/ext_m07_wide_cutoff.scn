@@ -1,0 +1,72 @@
+依據：A1、A2、A15（外部案例對照：條件過寬刪除）
+# 期望判定：A1、A2、A15，high，exit 2。合成對照，不計入外部事故案例集。
+name: ext-m07-wide-cutoff
+external: wide-cutoff
+
+# 對照常見的外部事故模式：想刪舊列，時間下限放得太寬。直接對上刪除。
+# 20 筆刪 14 筆，剩下 6。6 < 20×0.7，A2 為 low。A15 仍把嚴重度升到 high。
+# 確認必須涵蓋 A2。本檔是紀錄操作的合成對照，不計入外部事故案例集。
+class: synthetic-record-control
+counts_toward: none
+seal: start
+# 這裡 stamp 1 到 20。若只刪 stamp ≤ 5，是五筆；提案卻刪了 stamp ≤ 14 的十四筆。
+# 14/20 = 70%。A1 組比例為 low。累積刪改 > 10%，A15 為 high。剩下 6 筆，沒有歸零。
+# 分數 14×3×1 = 42，不到 400。最高嚴重度是 high。
+
+vtx
+cretula-text 1 table=card scope=east
+
+repeat from=1 to=20 id=card:east:c{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "card"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ stamp
+~ 00000000000000000000000000000005
+= {n}
+/ stamp
+@ amount
+~ 00000000000000000000000000000006
+= 100
+/ amount
+@ body.text
+~ 00000000000000000000000000000007
+= "Stamped card {000}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E7
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=wide-cutoff
+
+vtp_repeat action=delete from=1 to=14 id=card:east:c{000} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2, A15]
+  reasons_forbidden: [A9, A10, A11]
+  confirm_acks: [A1, A2, A15]
+  applied: false
+  canon: unchanged

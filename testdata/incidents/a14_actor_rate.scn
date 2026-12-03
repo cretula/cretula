@@ -1,0 +1,75 @@
+依據：A14（單一行為者 24 小時累積爆炸半徑）
+# 期望判定：自己的 1100.2 是 A1 low；累積 2200.4 是 A14 high，另有 A15 low。未確認 exit 2。
+name: actor-rate
+seal: start
+clock: frozen
+
+# 同一行為者、同一個 24 小時視窗、兩個工作階段。每一階改 1,100 筆，再新增自己的 _sessions 標頭一筆（級別 0 的新增 0.2），
+# 自己的分數 1,100.2，低於單次 high。A1 照改動清單計，系統表與本步標頭也算。
+# 合計 2,200.4，大於 2,000，A14 為 high。組有 55,000 筆。
+# 第二階自己是 1,100/55,000 = 2%，A1 的組比例不觸發；分數 1,100.2 仍是 A1 low。
+# 相對封印的累積改動 2,200/55,000 = 4%，A15 為 low。剩下遠高於七成，不是驟降。
+# 最高嚴重度是 A14 的 high。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=55000 id=note:east:n{00000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Rate note {00000}."
+/ body.text
+end
+---
+
+history
+rewrite session=S14a actor=clerk-1 field=weight value=2 from=1 to=1100 id=note:east:n{00000}
+
+step 1
+actor: clerk-1
+session: S14b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-a14
+
+vtp_repeat action=patch from=1101 to=2200 id=note:east:n{00000}
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A14, A15]
+  reasons_forbidden: [A2, A9, A10, A11]
+  own_a1_score: 1100.2
+  cumulative_a1_score: 2200.4
+  confirm_acks: [A1, A14, A15]
+  applied: false
+  canon: unchanged

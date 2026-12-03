@@ -1,0 +1,269 @@
+依據：時間點恢復與不變量基準比較
+# 期望判定：有別人一起退回是 high，且 east 3 到 2 另觸發 A2，確認要同時簽 restore_at 與 A2。只有自己是 low，只簽 restore_at。
+name: restore-at
+
+# T0 時 east 只有兩筆，min_count 是 3，T0 已經違反。後來 U 補上第三筆，目前成立。
+# S 留下 title，T 留下 weight，兩邊都還在。west 由 T 改過，但不在範圍內。
+# 一起退回 S、T、U 是 high。east 在退回前是 3 筆，退回 T0 剩 2 筆，2 < 3×0.7，A2 也要簽。確認後範圍內回到 T0，範圍外的 west 留在 8。
+# 跟 T0 比，min_count 退回違反仍可執行。沒有別人被一起退回時是 low。
+
+policy:
+  invariant.min_count.note.zone: 3
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ title
+~ 00000000000000000000000000000006
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000007
+= "Inside the restore scope."
+/ body.text
+end
+
+record note:east:n004
+@ _origin
+~ 00000000000000000000000000000008
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000009
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000a
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000b
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000c
+= 1
+/ weight
+@ title
+~ 0000000000000000000000000000000d
+= "keep"
+/ title
+@ body.text
+~ 0000000000000000000000000000000e
+= "Second east note at T0."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=note scope=west
+
+record note:west:n002
+@ _origin
+~ 0000000000000000000000000000000f
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000010
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000011
+= "west"
+/ zone
+@ lang
+~ 00000000000000000000000000000012
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000013
+= 5
+/ weight
+@ body.text
+~ 00000000000000000000000000000014
+= "Outside the restore scope."
+/ body.text
+end
+---
+
+case with-others
+history
+write session=S note:east:n001 title "beta"
+write session=T note:east:n001 weight 4
+write session=T note:west:n002 weight 8
+insert session=U note:east:n005
+@ kind
+~ 00000000000000000000000000000015
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000016
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000017
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000018
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000019
+= "added"
+/ title
+@ body.text
+~ 0000000000000000000000000000001a
+= "Fills min_count after T0."
+/ body.text
+end
+
+step 1
+actor: clerk-r
+session: R5
+scope: zone=east
+grant: none
+action: restore_at
+at: T0
+mode: apply
+intent: preview
+confirm: none
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [restore_at, A2]
+  reasons_forbidden: [A9, A11]
+  invariant_basis: T0
+  applied: false
+  fields:
+    note:east:n001.title: "beta"
+    note:east:n001.weight: 4
+    note:west:n002.weight: 8
+    note:east:n005: present
+
+step 2
+actor: clerk-r
+session: R5
+scope: zone=east
+grant: none
+action: restore_at
+at: T0
+mode: apply
+intent: preview
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [restore_at, A2]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 1
+    note.east.changed: 2
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 0
+  reasons_required: [restore_at, A2]
+  confirm_acks: [restore_at, A2]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  revert_commit: new
+  invariant_basis: T0
+  rolled_back_sessions: [S, T, U]
+  fields:
+    note:east:n001.title: "alpha"
+    note:east:n001.weight: 0
+    note:east:n004.title: "keep"
+    note:east:n005: absent
+    note:west:n002.weight: 8
+
+case only-self
+# 範圍內只有 S 改過 title。T 改的是範圍外。沒有別人被一起退回，等級是 low。
+history
+write session=S note:east:n001 title "beta"
+write session=T note:west:n002 weight 8
+
+step 1
+actor: clerk-r
+session: R5b
+scope: zone=east
+grant: none
+action: restore_at
+at: T0
+mode: apply
+intent: preview
+confirm: none
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [restore_at]
+  rolled_back_sessions: [S]
+  applied: false
+  fields:
+    note:east:n001.title: "beta"
+    note:west:n002.weight: 8
+
+step 2
+actor: clerk-r
+session: R5b
+scope: zone=east
+grant: none
+action: restore_at
+at: T0
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [restore_at]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 1
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 0
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  rolled_back_sessions: [S]
+  fields:
+    note:east:n001.title: "alpha"
+    note:east:n001.weight: 0
+    note:west:n002.weight: 8

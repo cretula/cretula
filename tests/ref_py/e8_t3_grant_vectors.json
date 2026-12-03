@@ -1,0 +1,1858 @@
+{
+ "cases": [
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 10000
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    10000,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "small_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    5,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 10001
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    10001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w10001_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": false,
+    "w": 10001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    10001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w10001_owner",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": false,
+    "w": 20000
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20000,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20000_owner_alone",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_owner_alone",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_owner_and_maintainer",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_two_maintainers",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ],
+    [
+     "0e",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_owner_issued_two_maintainers",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ],
+    [
+     "0e",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_one_owner_key_twice",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_two_owner_keys",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "03",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 20001
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    20001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "w20001_one_key_framed_as_both_roles",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "01",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 30000
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    0,
+    0,
+    2000
+   ],
+   "loss": 0,
+   "name": "w_from_signed_not_used",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    1,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 30000
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    0,
+    0,
+    2000
+   ],
+   "loss": 0,
+   "name": "w_from_signed_owner_alone",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    1,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": false,
+    "w": 30000
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    0,
+    0,
+    2000
+   ],
+   "loss": 0,
+   "name": "w_from_signed_owner_pair",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    1,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-exceeded-insert"
+    ],
+    "pending": [
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "696e73657274"
+      ]
+     ]
+    ],
+    "reasons": "0701070305156772616e742d65786365656465642d696e736572740302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 10
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    10,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "big_use_small_grant",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    50000,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 10000
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 1,
+   "limits": [
+    0,
+    1000,
+    0
+   ],
+   "loss": 0,
+   "name": "w10000_level1",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 10002
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 1,
+   "limits": [
+    1,
+    1000,
+    0
+   ],
+   "loss": 0,
+   "name": "w10002_level1",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 240
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 4,
+   "limits": [
+    0,
+    0,
+    1
+   ],
+   "loss": 0,
+   "name": "d4_delete_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 160
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 4,
+   "limits": [
+    10,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "d4_no_delete_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 120
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 3,
+   "limits": [
+    0,
+    0,
+    1
+   ],
+   "loss": 0,
+   "name": "d3_delete_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 10000
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 5,
+   "limits": [
+    625,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "level5_weighs_16",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 240
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 255,
+   "limits": [
+    0,
+    0,
+    1
+   ],
+   "loss": 0,
+   "name": "level255_delete",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 50,
+   "name": "loss50_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 51,
+   "name": "loss51_maintainer",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": false,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 51,
+   "name": "loss51_owner",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-bad-signature"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "1f14e1c1a3cd824b710d5aac4a01557cb6b24e495662751a4c2c5dfc82f51b8e"
+      ]
+     ]
+    ],
+    "reasons": "0701070305136772616e742d6261642d7369676e61747572650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 10001
+   },
+   "flags": [],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    10001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "bad_signature_before_role",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     false
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-bad-signature"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "1f14e1c1a3cd824b710d5aac4a01557cb6b24e495662751a4c2c5dfc82f51b8e"
+      ]
+     ]
+    ],
+    "reasons": "0701070305136772616e742d6261642d7369676e61747572650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "bad_signature_beside_good",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "08",
+     null,
+     false
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-unsigned"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "0adc7dc22c0e95bfbcd8e0ae5bd08fd71a277f5624089b0e92d1311fda5c4efc"
+      ]
+     ]
+    ],
+    "reasons": "07010703050e6772616e742d756e7369676e65640302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "unsigned",
+   "sigs": [],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "stranger_only",
+   "sigs": [
+    [
+     "08",
+     null,
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "stranger_adds_nothing",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ],
+    [
+     "08",
+     null,
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "maintainer_key_owner_issued",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [],
+   "issued_by": "ada",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "issuer_not_a_role",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-missing"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "dc9de0d58fd3064deb6072c8cd5f6708103a67206e6567eb8128cee0353d9b4c"
+      ]
+     ]
+    ],
+    "reasons": "07010703050d6772616e742d6d697373696e670302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "absent",
+    "masked",
+    "expired"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "missing_before_all",
+   "sigs": [],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-masked"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "8fc1fdcbf49fc5fd56ea0941bd184672cb06fe7c88db4892cc45c4b0af8f1766"
+      ]
+     ]
+    ],
+    "reasons": "07010703050c6772616e742d6d61736b65640302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "masked",
+    "same_step"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "masked",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-same-step"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "8830efadb089041fdacad0aaf16d0911535f6af7e44771a1cf16d656f8cbaebb"
+      ]
+     ]
+    ],
+    "reasons": "07010703050f6772616e742d73616d652d737465700302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "same_step"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "same_step",
+   "sigs": [],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-role"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a29e8665af602de38f6371edfc7a8433d04ec9222fe510eb7bbf062451cf7ffa"
+      ]
+     ]
+    ],
+    "reasons": "07010703050a6772616e742d726f6c650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": false,
+    "w": 10001
+   },
+   "flags": [
+    "voided",
+    "expired"
+   ],
+   "issued_by": "maintainer",
+   "level": 0,
+   "limits": [
+    10001,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "role_before_voided",
+   "sigs": [
+    [
+     "04",
+     "maintainer",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-voided"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "a050817c8cae0124e320ece7dfcf33c8ec84168fc0538c1a254fbce133d09428"
+      ]
+     ]
+    ],
+    "reasons": "07010703050c6772616e742d766f696465640302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "voided",
+    "mismatch"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "voided",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-mismatch"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "9230037414e44c727e596fe84a9f4824bb458108a849040a2c10f12408e1dc20"
+      ]
+     ]
+    ],
+    "reasons": "07010703050e6772616e742d6d69736d617463680302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "mismatch",
+    "expired"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "mismatch",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-expired"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "4ee254111e85b9c2d0c2d999c0688c528659005814eae8db2b1f91dbefed4def"
+      ]
+     ]
+    ],
+    "reasons": "07010703050d6772616e742d657870697265640302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "expired",
+    "ci"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "expired_before_exceeded",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    9,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-expiring"
+    ],
+    "pending": [
+     [
+      20,
+      [
+       "abababababababababababababababababababababababababababababababab",
+       "338f986f819bb6f66703494eef21558cb3279411d571e970c7fb1a1cd1499702"
+      ]
+     ]
+    ],
+    "reasons": "07010703050e6772616e742d6578706972696e670302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "expiring",
+    "ci"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "expiring_ci",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    9,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 1
+   },
+   "flags": [
+    "expiring"
+   ],
+   "issued_by": "owner",
+   "level": 0,
+   "limits": [
+    1,
+    0,
+    0
+   ],
+   "loss": 0,
+   "name": "expiring_not_ci",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "expect": {
+    "codes": [],
+    "pending": [],
+    "reasons": "0700",
+    "small": true,
+    "w": 112
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 2,
+   "limits": [
+    3,
+    2,
+    1
+   ],
+   "loss": 7,
+   "name": "at_limits",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    3,
+    2,
+    1,
+    2,
+    7
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-exceeded-insert",
+     "grant-exceeded-modify",
+     "grant-exceeded-delete",
+     "grant-exceeded-level",
+     "grant-exceeded-loss"
+    ],
+    "pending": [
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "696e73657274"
+      ]
+     ],
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "6d6f64696679"
+      ]
+     ],
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "64656c657465"
+      ]
+     ],
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "6c6576656c"
+      ]
+     ],
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "6c6f7373"
+      ]
+     ]
+    ],
+    "reasons": "0705070305156772616e742d65786365656465642d696e736572740302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561070305156772616e742d65786365656465642d6d6f646966790302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561070305156772616e742d65786365656465642d64656c6574650302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561070305146772616e742d65786365656465642d6c6576656c0302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561070305136772616e742d65786365656465642d6c6f73730302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 112
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 2,
+   "limits": [
+    3,
+    2,
+    1
+   ],
+   "loss": 7,
+   "name": "all_five_exceeded",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    4,
+    3,
+    2,
+    3,
+    8
+   ]
+  },
+  {
+   "expect": {
+    "codes": [
+     "grant-exceeded-modify",
+     "grant-exceeded-level"
+    ],
+    "pending": [
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "6d6f64696679"
+      ]
+     ],
+     [
+      18,
+      [
+       "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+       "abababababababababababababababababababababababababababababababab",
+       "6c6576656c"
+      ]
+     ]
+    ],
+    "reasons": "0702070305156772616e742d65786365656465642d6d6f646966790302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561070305146772616e742d65786365656465642d6c6576656c0302070305075f6772616e747300054035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561",
+    "small": true,
+    "w": 112
+   },
+   "flags": [],
+   "issued_by": "owner",
+   "level": 2,
+   "limits": [
+    3,
+    2,
+    1
+   ],
+   "loss": 7,
+   "name": "two_exceeded",
+   "sigs": [
+    [
+     "01",
+     "owner",
+     true
+    ]
+   ],
+   "used": [
+    3,
+    3,
+    1,
+    3,
+    7
+   ]
+  }
+ ],
+ "note": "E8-T3b grant_decision cases. Inputs: issued_by, sigs [key byte hex x32, role, math ok], signed limits [insert, modify, delete], level, loss, used [insert, modify, delete, level, loss], flags. grant id 5a x32, session ab x32. reasons = CE(List of reason instances)."
+}

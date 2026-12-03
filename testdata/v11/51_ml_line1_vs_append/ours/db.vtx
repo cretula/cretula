@@ -1,0 +1,15 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ x
+~ b0000000000000000000000000000001
+= "x0"
+/ x
+@ body.text
+~ a1000000000000000000000000000002
+=|
+| line ONE
+| line two
+| line three
+/ body.text
+end

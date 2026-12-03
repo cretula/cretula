@@ -1,0 +1,1 @@
+cretula does not accept code pull requests for now. Please open an issue with a bug report or a question instead; see [CONTRIBUTING.md](https://github.com/cretula/cretula/blob/main/CONTRIBUTING.md). A pull request opened here will be closed without review.

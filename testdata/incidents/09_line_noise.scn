@@ -1,0 +1,121 @@
+依據：A4（換行、BOM 與字面轉義殘留偵測）
+# 期望判定：A4 low。BOM、CRLF、字面換行殘留各 exit 2。
+name: line-noise
+
+# 三種子例各從同一筆起始資料單獨跑。每一種都只有一筆，仍是 A4 的 low。
+# CRLF 用 =|：第一行末是 \r，下一行是換行後的文字。A4 看解碼後的 CR。
+# BOM 與字面反斜線仍是 low。轉義依 .vtx 文法規則。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Please wait here."
+/ body.text
+end
+---
+
+case crlf
+step 1
+actor: clerk-1
+session: S9a
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-09a
+
+patch note:east:n001
+@ body.text
+=|
+| left\r
+| right
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A4]
+  reasons_forbidden: [A11]
+  applied: false
+  canon: unchanged
+
+case bom
+step 1
+actor: clerk-1
+session: S9b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-09b
+
+patch note:east:n001
+@ body.text
+= "\u{feff}Please wait here."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A4]
+  reasons_forbidden: [A11]
+  applied: false
+  canon: unchanged
+
+case literal-n
+step 1
+actor: clerk-1
+session: S9c
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-09c
+
+patch note:east:n001
+@ body.text
+= "left\\nright"
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A4]
+  reasons_forbidden: [A11]
+  applied: false
+  canon: unchanged

@@ -1,0 +1,1000 @@
+{
+  "cases": [
+    {
+      "bytes": "8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc",
+      "expect": "ok",
+      "name": "empty_root",
+      "op": "empty_root"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "closed": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "commit": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "config": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "cursor": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "expect": "ok",
+      "files": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "gate": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "id_len": "20",
+      "name": "state_sha1",
+      "object_id": "8337365a0051279bcdbe3f4299b486df4612ddfcc7b35352b13091264d505227",
+      "op": "state_encode",
+      "open": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+      "paths": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+      "purged": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "rule_version": "2"
+    },
+    {
+      "bytes": "0420c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "closed": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "commit": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "config": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "cursor": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "expect": "ok",
+      "files": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "gate": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "id_len": "32",
+      "name": "state_sha256",
+      "object_id": "0c1176def6775ce3e62d20bfe981212ee653c9c88ebc116afdeab7e940025f1c",
+      "op": "state_encode",
+      "open": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+      "paths": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+      "purged": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "rule_version": "2"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2ac02c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "closed": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "commit": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "config": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "cursor": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "expect": "ok",
+      "files": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "gate": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "id_len": "20",
+      "name": "state_rule_300",
+      "object_id": "c077efd9d7fa44d6eb2d7a835f2df8fc85f56e84ec68bcd25b43e2fc443e53b3",
+      "op": "state_encode",
+      "open": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+      "paths": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+      "purged": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "rule_version": "300"
+    },
+    {
+      "closed": "0606060606060606060606060606060606060606060606060606060606060606",
+      "commit": "0101010101010101010101010101010101010101010101010101010101010101",
+      "config": "0202020202020202020202020202020202020202020202020202020202020202",
+      "cursor": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "expect": "invalid",
+      "files": "0303030303030303030303030303030303030303030303030303030303030303",
+      "gate": "0808080808080808080808080808080808080808080808080808080808080808",
+      "id_len": "21",
+      "name": "state_id_len_21",
+      "op": "state_encode",
+      "open": "0505050505050505050505050505050505050505050505050505050505050505",
+      "paths": "0404040404040404040404040404040404040404040404040404040404040404",
+      "purged": "0707070707070707070707070707070707070707070707070707070707070707",
+      "rule_version": "2"
+    },
+    {
+      "closed": "0606060606060606060606060606060606060606060606060606060606060606",
+      "commit": "0101010101010101010101010101010101010101010101010101010101010101",
+      "config": "0202020202020202020202020202020202020202020202020202020202020202",
+      "cursor": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "expect": "invalid",
+      "files": "0303030303030303030303030303030303030303030303030303030303030303",
+      "gate": "0808080808080808080808080808080808080808080808080808080808080808",
+      "id_len": "20",
+      "name": "state_cursor_short",
+      "op": "state_encode",
+      "open": "0505050505050505050505050505050505050505050505050505050505050505",
+      "paths": "0404040404040404040404040404040404040404040404040404040404040404",
+      "purged": "0707070707070707070707070707070707070707070707070707070707070707",
+      "rule_version": "2"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d600",
+      "expect": "corrupt",
+      "name": "state_trailing",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "expect": "corrupt",
+      "name": "state_truncated",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "",
+      "expect": "corrupt",
+      "name": "state_empty",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "04",
+      "expect": "corrupt",
+      "name": "state_just_format",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "00",
+      "expect": "corrupt",
+      "name": "state_bad_format",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "0415",
+      "expect": "corrupt",
+      "name": "state_id_len_byte",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "02",
+      "expect": "corrupt",
+      "name": "state_pointer_tag",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "03",
+      "expect": "corrupt",
+      "name": "state_checkpoint_tag",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "01",
+      "expect": "rebuild",
+      "name": "state_legacy_tag",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "0114c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "expect": "rebuild",
+      "name": "state_legacy_full",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "01ff",
+      "expect": "rebuild",
+      "name": "state_legacy_garbage",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c28200c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "expect": "corrupt",
+      "name": "state_leb_long",
+      "op": "state_decode"
+    },
+    {
+      "bytes": "01",
+      "expect": "ok",
+      "kind": "anchor",
+      "name": "key_anchor",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "03011111111111111111111111111111111111111111111111111111111111111111",
+      "code": "1",
+      "expect": "ok",
+      "kind": "stamp",
+      "name": "key_stamp_1",
+      "obj": "1111111111111111111111111111111111111111111111111111111111111111",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "03021212121212121212121212121212121212121212121212121212121212121212",
+      "code": "2",
+      "expect": "ok",
+      "kind": "stamp",
+      "name": "key_stamp_2",
+      "obj": "1212121212121212121212121212121212121212121212121212121212121212",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "03031313131313131313131313131313131313131313131313131313131313131313",
+      "code": "3",
+      "expect": "ok",
+      "kind": "stamp",
+      "name": "key_stamp_3",
+      "obj": "1313131313131313131313131313131313131313131313131313131313131313",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "03041414141414141414141414141414141414141414141414141414141414141414",
+      "code": "4",
+      "expect": "ok",
+      "kind": "stamp",
+      "name": "key_stamp_4",
+      "obj": "1414141414141414141414141414141414141414141414141414141414141414",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "03051515151515151515151515151515151515151515151515151515151515151515",
+      "code": "5",
+      "expect": "ok",
+      "kind": "stamp",
+      "name": "key_stamp_5",
+      "obj": "1515151515151515151515151515151515151515151515151515151515151515",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "042121212121212121212121212121212121212121212121212121212121212121",
+      "expect": "ok",
+      "grant": "2121212121212121212121212121212121212121212121212121212121212121",
+      "kind": "grant",
+      "name": "key_grant",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "025f6775617264006c696d697473",
+      "expect": "ok",
+      "id": "limits",
+      "kind": "control",
+      "name": "key_control",
+      "op": "key_encode",
+      "table": "_guard"
+    },
+    {
+      "bytes": "0274747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474006969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969",
+      "expect": "ok",
+      "id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+      "kind": "control",
+      "name": "key_table_100_id_512",
+      "op": "key_encode",
+      "table": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
+    },
+    {
+      "bytes": "0274006969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969",
+      "expect": "ok",
+      "id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+      "kind": "control",
+      "name": "key_id_512",
+      "op": "key_encode",
+      "table": "t"
+    },
+    {
+      "expect": "invalid",
+      "id": "x",
+      "kind": "control",
+      "name": "key_table_101",
+      "op": "key_encode",
+      "table": "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
+    },
+    {
+      "expect": "invalid",
+      "id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+      "kind": "control",
+      "name": "key_id_513",
+      "op": "key_encode",
+      "table": "t"
+    },
+    {
+      "expect": "invalid",
+      "id": "x",
+      "kind": "control",
+      "name": "key_table_empty",
+      "op": "key_encode",
+      "table": ""
+    },
+    {
+      "actor": "",
+      "change": "0101010101010101010101010101010101010101010101010101010101010101",
+      "event_ms": "1",
+      "expect": "invalid",
+      "kind": "window",
+      "name": "key_actor_empty",
+      "op": "key_encode"
+    },
+    {
+      "actor": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": "050000018bcfe5680061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161002222222222222222222222222222222222222222222222222222222222222222",
+      "change": "2222222222222222222222222222222222222222222222222222222222222222",
+      "event_ms": "1700000000000",
+      "expect": "ok",
+      "kind": "window",
+      "name": "key_actor_982",
+      "op": "key_encode"
+    },
+    {
+      "actor": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": "0101010101010101010101010101010101010101010101010101010101010101",
+      "event_ms": "1",
+      "expect": "invalid",
+      "kind": "window",
+      "name": "key_actor_983",
+      "op": "key_encode"
+    },
+    {
+      "actor": "kim",
+      "bytes": "0500000000000000096b696d003333333333333333333333333333333333333333333333333333333333333333",
+      "change": "3333333333333333333333333333333333333333333333333333333333333333",
+      "event_ms": "9",
+      "expect": "ok",
+      "kind": "window",
+      "name": "key_window",
+      "op": "key_encode"
+    },
+    {
+      "bytes": "",
+      "expect": "corrupt",
+      "name": "key_empty",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "00",
+      "expect": "corrupt",
+      "name": "key_space_00",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "06",
+      "expect": "corrupt",
+      "name": "key_space_06",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "0100",
+      "expect": "corrupt",
+      "name": "key_anchor_tail",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "025f6775617264",
+      "expect": "corrupt",
+      "name": "key_control_no_nul",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "02006964",
+      "expect": "corrupt",
+      "name": "key_control_empty_table",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "027400",
+      "expect": "corrupt",
+      "name": "key_control_empty_id",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "027400610062",
+      "expect": "corrupt",
+      "name": "key_control_id_nul",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "027474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474006964",
+      "expect": "corrupt",
+      "name": "key_control_101",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "027400696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969696969",
+      "expect": "corrupt",
+      "name": "key_id_513_raw",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "02ff006964",
+      "expect": "corrupt",
+      "name": "key_table_bad_utf8",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "03000101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_code_00",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "03060101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_code_06",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "030101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_stamp_short",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "04010101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_grant_long",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "050000000000000000000101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_window_empty_actor",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "0500000000000000006162010101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_window_no_nul",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "0500000000000000016161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000101010101010101010101010101010101010101010101010101010101010101",
+      "expect": "corrupt",
+      "name": "key_actor_983_raw",
+      "op": "key_decode"
+    },
+    {
+      "bytes": "05010100000000000013880000",
+      "carry_ms": "",
+      "counts": "1",
+      "event_ms": "5000",
+      "expect": "ok",
+      "name": "stamp_counts",
+      "op": "stamp_encode",
+      "reason": "",
+      "seal": "",
+      "verdict": "1"
+    },
+    {
+      "bytes": "05010000000000000013880b6b65792d7265766f6b656400",
+      "carry_ms": "",
+      "counts": "0",
+      "event_ms": "5000",
+      "expect": "ok",
+      "name": "stamp_reason",
+      "op": "stamp_encode",
+      "reason": "key-revoked",
+      "seal": "",
+      "verdict": "0"
+    },
+    {
+      "bytes": "05010000000000000013880b6b65792d7265766f6b65640109090909090909090909090909090909090909090909090909090909090909090000000000001388",
+      "carry_ms": "5000",
+      "counts": "1",
+      "event_ms": "5000",
+      "expect": "ok",
+      "name": "stamp_carry",
+      "op": "stamp_encode",
+      "reason": "key-revoked",
+      "seal": "0909090909090909090909090909090909090909090909090909090909090909",
+      "verdict": "0"
+    },
+    {
+      "bytes": "050100000000000000138820616161616161616161616161616161616161616161616161616161616161616100",
+      "carry_ms": "",
+      "counts": "0",
+      "event_ms": "5000",
+      "expect": "ok",
+      "name": "stamp_reason_32",
+      "op": "stamp_encode",
+      "reason": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seal": "",
+      "verdict": "0"
+    },
+    {
+      "carry_ms": "",
+      "event_ms": "0",
+      "expect": "invalid",
+      "name": "stamp_event_0",
+      "op": "stamp_encode",
+      "reason": "",
+      "seal": "",
+      "verdict": "1"
+    },
+    {
+      "carry_ms": "",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_reason_when_count",
+      "op": "stamp_encode",
+      "reason": "malformed",
+      "seal": "",
+      "verdict": "1"
+    },
+    {
+      "carry_ms": "",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_empty_reason",
+      "op": "stamp_encode",
+      "reason": "",
+      "seal": "",
+      "verdict": "0"
+    },
+    {
+      "carry_ms": "",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_bad_reason",
+      "op": "stamp_encode",
+      "reason": "Bad",
+      "seal": "",
+      "verdict": "0"
+    },
+    {
+      "carry_ms": "",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_reason_33",
+      "op": "stamp_encode",
+      "reason": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seal": "",
+      "verdict": "0"
+    },
+    {
+      "carry_ms": "5000",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_carry_on_count",
+      "op": "stamp_encode",
+      "reason": "",
+      "seal": "0909090909090909090909090909090909090909090909090909090909090909",
+      "verdict": "1"
+    },
+    {
+      "carry_ms": "4999",
+      "event_ms": "5000",
+      "expect": "invalid",
+      "name": "stamp_carry_early",
+      "op": "stamp_encode",
+      "reason": "unsigned",
+      "seal": "0909090909090909090909090909090909090909090909090909090909090909",
+      "verdict": "0"
+    },
+    {
+      "bytes": "05010200000000000013880000",
+      "expect": "corrupt",
+      "name": "stamp_verdict_2",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "05010100000000000000000000",
+      "expect": "corrupt",
+      "name": "stamp_event_0_raw",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "0501010000000000001388017800",
+      "expect": "corrupt",
+      "name": "stamp_reason_on_count_raw",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "0501000000000000001388017802",
+      "expect": "corrupt",
+      "name": "stamp_flag_2",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "0501010000000000001388000000",
+      "expect": "corrupt",
+      "name": "stamp_trailing",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "050101000000000000138800",
+      "expect": "corrupt",
+      "name": "stamp_truncated",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "05020100000000000013880000",
+      "expect": "corrupt",
+      "name": "stamp_bad_version",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "0601000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "corrupt",
+      "name": "stamp_wrong_tag",
+      "op": "stamp_decode"
+    },
+    {
+      "bytes": "050100000000000000138881007800",
+      "expect": "corrupt",
+      "name": "stamp_leb_long",
+      "op": "stamp_decode"
+    },
+    {
+      "expect": "yes",
+      "name": "stamp_same",
+      "new_carry_ms": "",
+      "new_event_ms": "10",
+      "new_reason": "unknown-actor",
+      "new_seal": "",
+      "new_verdict": "0",
+      "old_carry_ms": "",
+      "old_event_ms": "10",
+      "old_reason": "unknown-actor",
+      "old_seal": "",
+      "old_verdict": "0",
+      "op": "stamp_replace"
+    },
+    {
+      "expect": "yes",
+      "name": "stamp_fill_carry",
+      "new_carry_ms": "10",
+      "new_event_ms": "10",
+      "new_reason": "unknown-actor",
+      "new_seal": "0404040404040404040404040404040404040404040404040404040404040404",
+      "new_verdict": "0",
+      "old_carry_ms": "",
+      "old_event_ms": "10",
+      "old_reason": "unknown-actor",
+      "old_seal": "",
+      "old_verdict": "0",
+      "op": "stamp_replace"
+    },
+    {
+      "expect": "no",
+      "name": "stamp_drop_carry",
+      "new_carry_ms": "",
+      "new_event_ms": "10",
+      "new_reason": "unknown-actor",
+      "new_seal": "",
+      "new_verdict": "0",
+      "old_carry_ms": "11",
+      "old_event_ms": "10",
+      "old_reason": "unknown-actor",
+      "old_seal": "0404040404040404040404040404040404040404040404040404040404040404",
+      "old_verdict": "0",
+      "op": "stamp_replace"
+    },
+    {
+      "expect": "no",
+      "name": "stamp_change_ms",
+      "new_carry_ms": "11",
+      "new_event_ms": "11",
+      "new_reason": "unknown-actor",
+      "new_seal": "0404040404040404040404040404040404040404040404040404040404040404",
+      "new_verdict": "0",
+      "old_carry_ms": "",
+      "old_event_ms": "10",
+      "old_reason": "unknown-actor",
+      "old_seal": "",
+      "old_verdict": "0",
+      "op": "stamp_replace"
+    },
+    {
+      "bytes": "0601000000000000000100000000000000020000000000000003040000000000000005",
+      "delete": "3",
+      "expect": "ok",
+      "insert": "1",
+      "level": "4",
+      "loss": "5",
+      "modify": "2",
+      "name": "usage_small",
+      "op": "usage_encode"
+    },
+    {
+      "bytes": "0601ffffffffffffffff00000000000000000000000000000000ffffffffffffffffff",
+      "delete": "0",
+      "expect": "ok",
+      "insert": "18446744073709551615",
+      "level": "255",
+      "loss": "18446744073709551615",
+      "modify": "0",
+      "name": "usage_max",
+      "op": "usage_encode"
+    },
+    {
+      "bytes": "0601000000000000000000000000000000000000000000000000000000000000000000",
+      "delete": "0",
+      "expect": "ok",
+      "insert": "0",
+      "level": "0",
+      "loss": "0",
+      "modify": "0",
+      "name": "usage_zero",
+      "op": "usage_encode"
+    },
+    {
+      "bytes": "060100000000000000010000000000000002000000000000000304000000000000000500",
+      "expect": "corrupt",
+      "name": "usage_trailing",
+      "op": "usage_decode"
+    },
+    {
+      "bytes": "06010000000000000001000000000000000200000000000000030400000000000000",
+      "expect": "corrupt",
+      "name": "usage_truncated",
+      "op": "usage_decode"
+    },
+    {
+      "bytes": "07010000000000000007",
+      "expect": "corrupt",
+      "name": "usage_wrong_tag",
+      "op": "usage_decode"
+    },
+    {
+      "expect": "yes",
+      "name": "usage_same",
+      "new_delete": "3",
+      "new_insert": "1",
+      "new_level": "4",
+      "new_loss": "5",
+      "new_modify": "2",
+      "old_delete": "3",
+      "old_insert": "1",
+      "old_level": "4",
+      "old_loss": "5",
+      "old_modify": "2",
+      "op": "usage_replace"
+    },
+    {
+      "expect": "yes",
+      "name": "usage_grow",
+      "new_delete": "3",
+      "new_insert": "6",
+      "new_level": "4",
+      "new_loss": "5",
+      "new_modify": "2",
+      "old_delete": "3",
+      "old_insert": "1",
+      "old_level": "4",
+      "old_loss": "5",
+      "old_modify": "2",
+      "op": "usage_replace"
+    },
+    {
+      "expect": "no",
+      "name": "usage_shrink",
+      "new_delete": "3",
+      "new_insert": "1",
+      "new_level": "4",
+      "new_loss": "4",
+      "new_modify": "2",
+      "old_delete": "3",
+      "old_insert": "1",
+      "old_level": "4",
+      "old_loss": "5",
+      "old_modify": "2",
+      "op": "usage_replace"
+    },
+    {
+      "bytes": "07010000000000000007",
+      "expect": "ok",
+      "name": "window_score",
+      "op": "window_encode",
+      "score": "7"
+    },
+    {
+      "bytes": "0701ffffffffffffffff",
+      "expect": "ok",
+      "name": "window_score_max",
+      "op": "window_encode",
+      "score": "18446744073709551615"
+    },
+    {
+      "bytes": "0701000000000000000700",
+      "expect": "corrupt",
+      "name": "window_trailing",
+      "op": "window_decode"
+    },
+    {
+      "bytes": "070100000000000000",
+      "expect": "corrupt",
+      "name": "window_truncated",
+      "op": "window_decode"
+    },
+    {
+      "bytes": "07020000000000000007",
+      "expect": "corrupt",
+      "name": "window_bad_version",
+      "op": "window_decode"
+    },
+    {
+      "bytes": "05010100000000000013880000",
+      "expect": "corrupt",
+      "name": "window_wrong_tag",
+      "op": "window_decode"
+    },
+    {
+      "bytes": "04014af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf0019d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700",
+      "expect": "ok",
+      "name": "anchor_one",
+      "op": "anchor_encode",
+      "owners": "16",
+      "tail": "4af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf0"
+    },
+    {
+      "bytes": "04019bc7578845e3e16e2c360009b30fb09584785dec18e356782beced896d8ecfba029d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700be01080a037365710302047072657606204af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf00a6f776e65725f6b6579730701062011111111111111111111111111111111111111111111111111111111111111110f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700",
+      "expect": "ok",
+      "name": "anchor_two",
+      "op": "anchor_encode",
+      "owners": "16,17",
+      "tail": "9bc7578845e3e16e2c360009b30fb09584785dec18e356782beced896d8ecfba"
+    },
+    {
+      "expect": "invalid",
+      "name": "anchor_empty",
+      "op": "anchor_encode",
+      "owners": ""
+    },
+    {
+      "bytes": "0401010101010101010101010101010101010101010101010101010101010101010100",
+      "expect": "corrupt",
+      "name": "anchor_empty_raw",
+      "op": "anchor_decode"
+    },
+    {
+      "bytes": "04014af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf002be01080a037365710302047072657606204af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf00a6f776e65725f6b6579730701062011111111111111111111111111111111111111111111111111111111111111110f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e0700047369677307009d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700",
+      "expect": "corrupt",
+      "name": "anchor_swapped",
+      "op": "anchor_decode"
+    },
+    {
+      "bytes": "04014bf76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf0019d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700",
+      "expect": "corrupt",
+      "name": "anchor_bad_tail",
+      "op": "anchor_decode"
+    },
+    {
+      "bytes": "04014af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf0019d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e07000473696773070000",
+      "expect": "corrupt",
+      "name": "anchor_trailing",
+      "op": "anchor_decode"
+    },
+    {
+      "bytes": "04014af76630f322bd7fefd21d7b0a08d0e4e69c930eca156c9d62f7408f1473acf081009d01080a0373657103000470726576000a6f776e65725f6b6579730701062010101010101010101010101010101010101010101010101010101010101010100f6d61696e7461696e65725f6b65797307000c72656c656173655f6b65797307000f6175746f6d6174696f6e5f6b6579730700077265766f6b656407000d72656c656173655f666c6f6f7203000977697468647261776e070004736967730700",
+      "expect": "corrupt",
+      "name": "anchor_leb_long",
+      "op": "anchor_decode"
+    },
+    {
+      "bytes": "0201010606060606060606060606060606060606060606060606060606060606060606030303030303030303030303030303030303030303030303030303030303030304040404040404040404040404040404040404040404040404040404040404040505050505050505050505050505050505050505050505050505050505050505",
+      "checkpoints": "0303030303030303030303030303030303030303030303030303030303030303",
+      "erased": "0404040404040404040404040404040404040404040404040404040404040404",
+      "expect": "ok",
+      "imports": "0505050505050505050505050505050505050505050505050505050505050505",
+      "name": "pointer_with_state",
+      "op": "pointer_encode",
+      "state": "0606060606060606060606060606060606060606060606060606060606060606"
+    },
+    {
+      "bytes": "020100030303030303030303030303030303030303030303030303030303030303030304040404040404040404040404040404040404040404040404040404040404040505050505050505050505050505050505050505050505050505050505050505",
+      "checkpoints": "0303030303030303030303030303030303030303030303030303030303030303",
+      "erased": "0404040404040404040404040404040404040404040404040404040404040404",
+      "expect": "ok",
+      "imports": "0505050505050505050505050505050505050505050505050505050505050505",
+      "name": "pointer_no_state",
+      "op": "pointer_encode",
+      "state": ""
+    },
+    {
+      "bytes": "020100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "checkpoints": "0000000000000000000000000000000000000000000000000000000000000000",
+      "erased": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "ok",
+      "imports": "0000000000000000000000000000000000000000000000000000000000000000",
+      "name": "pointer_zero_roots",
+      "op": "pointer_encode",
+      "state": ""
+    },
+    {
+      "bytes": "0201008a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc",
+      "checkpoints": "8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc",
+      "erased": "8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc",
+      "expect": "corrupt",
+      "imports": "8a30a23ee4b8887b81f48fda2188bd0087907b343d78d2fb4e56f1a8e51ef7fc",
+      "name": "pointer_empty_roots",
+      "op": "pointer_encode",
+      "state": ""
+    },
+    {
+      "bytes": "0209",
+      "expect": "corrupt",
+      "name": "pointer_bad_version",
+      "op": "pointer_decode"
+    },
+    {
+      "bytes": "020102",
+      "expect": "corrupt",
+      "name": "pointer_bad_flag",
+      "op": "pointer_decode"
+    },
+    {
+      "bytes": "020101060606060606060606060606060606060606060606060606060606060606060603030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404050505050505050505050505050505050505050505050505050505050505050500",
+      "expect": "corrupt",
+      "name": "pointer_trailing",
+      "op": "pointer_decode"
+    },
+    {
+      "bytes": "02010106060606060606060606060606060606060606060606060606060606060606060303030303030303030303030303030303030303030303030303030303030303040404040404040404040404040404040404040404040404040404040404040405050505050505050505050505050505050505050505050505050505050505",
+      "expect": "corrupt",
+      "name": "pointer_truncated",
+      "op": "pointer_decode"
+    },
+    {
+      "bytes": "0301010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202",
+      "commit": "0202020202020202020202020202020202020202020202020202020202020202",
+      "expect": "ok",
+      "name": "checkpoint",
+      "op": "checkpoint_encode",
+      "state": "0101010101010101010101010101010101010101010101010101010101010101"
+    },
+    {
+      "bytes": "030101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020202020202020202020202020202020200",
+      "expect": "corrupt",
+      "name": "checkpoint_trailing",
+      "op": "checkpoint_decode"
+    },
+    {
+      "bytes": "03010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202",
+      "expect": "corrupt",
+      "name": "checkpoint_truncated",
+      "op": "checkpoint_decode"
+    },
+    {
+      "bytes": "0401010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202",
+      "expect": "corrupt",
+      "name": "checkpoint_tag",
+      "op": "checkpoint_decode"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "children": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1,d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2,d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3,d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4,d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5,d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "expect": "ok",
+      "name": "walk_state",
+      "op": "walk"
+    },
+    {
+      "bytes": "0114c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "children": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1,d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2,d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3,d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4,d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+      "expect": "ok",
+      "name": "walk_legacy",
+      "op": "walk"
+    },
+    {
+      "bytes": "01",
+      "expect": "corrupt",
+      "name": "walk_legacy_garbage",
+      "op": "walk"
+    },
+    {
+      "bytes": "0114c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d500",
+      "expect": "corrupt",
+      "name": "walk_legacy_tail",
+      "op": "walk"
+    },
+    {
+      "bytes": "0201010606060606060606060606060606060606060606060606060606060606060606030303030303030303030303030303030303030303030303030303030303030304040404040404040404040404040404040404040404040404040404040404040505050505050505050505050505050505050505050505050505050505050505",
+      "children": "0606060606060606060606060606060606060606060606060606060606060606,0303030303030303030303030303030303030303030303030303030303030303,0404040404040404040404040404040404040404040404040404040404040404,0505050505050505050505050505050505050505050505050505050505050505",
+      "expect": "ok",
+      "name": "walk_pointer",
+      "op": "walk"
+    },
+    {
+      "bytes": "020100030303030303030303030303030303030303030303030303030303030303030304040404040404040404040404040404040404040404040404040404040404040505050505050505050505050505050505050505050505050505050505050505",
+      "children": "0303030303030303030303030303030303030303030303030303030303030303,0404040404040404040404040404040404040404040404040404040404040404,0505050505050505050505050505050505050505050505050505050505050505",
+      "expect": "ok",
+      "name": "walk_pointer_no_state",
+      "op": "walk"
+    },
+    {
+      "bytes": "0301010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202",
+      "children": "0101010101010101010101010101010101010101010101010101010101010101,0202020202020202020202020202020202020202020202020202020202020202",
+      "expect": "ok",
+      "name": "walk_checkpoint",
+      "op": "walk"
+    },
+    {
+      "bytes": "05",
+      "expect": "corrupt",
+      "name": "walk_unknown",
+      "op": "walk"
+    },
+    {
+      "bytes": "",
+      "expect": "corrupt",
+      "name": "walk_empty",
+      "op": "walk"
+    },
+    {
+      "bytes": "0414c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c202c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+      "expect": "invalid",
+      "name": "walk_masked",
+      "op": "walk",
+      "repr": "masked"
+    }
+  ],
+  "note": "Vectors from j1_state_ref.py. tests/j1_state_vectors.rs compares each case with the engine. ASCII only; no escapes."
+}

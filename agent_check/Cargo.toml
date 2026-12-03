@@ -1,0 +1,24 @@
+[package]
+name = "cretula-agent-check"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+authors = ["h4lo-void"]
+description = "Checks from outside what each feature build of cretula can reach"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+cretula = { path = "..", default-features = false }
+
+[features]
+default = ["agent"]
+# Every cell but the install cell builds the engine's store, and checks
+# the store lines (`store` here gates those docs in `src/lib.rs`).
+agent = ["store", "cretula/agent"]
+store = ["cretula/store"]
+admin = ["store", "cretula/admin"]
+raw = ["store", "cretula/raw"]
+install = ["cretula/install"]

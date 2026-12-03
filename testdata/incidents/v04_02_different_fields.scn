@@ -1,0 +1,201 @@
+依據：撤銷歸屬模型（跨欄寫入與逐欄檢查）
+# 期望判定：逐欄通過。帶回亂碼那支是 high，舊路徑是拒絕。
+name: different-fields
+
+# S 只改 title，T 只改 weight。撤銷 S 時 title 回到 S 之前，weight 留著 T 的值。兩個欄位都沒有衝突。
+# 結果 title=alpha、weight=9 從來不是一整筆歷史版本。逐欄核對必須通過。
+# 這一支沒有亂碼，舊路徑退回一般規則仍可能允許。區分用的是後面的 mojibake case。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000006
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000007
+= "Two fields."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000008
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000009
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000a
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000b
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000c
+= 7
+/ weight
+@ body.text
+~ 0000000000000000000000000000000d
+= "Bystander note."
+/ body.text
+end
+
+record note:east:n003
+@ _origin
+~ 0000000000000000000000000000000e
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000000f
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000010
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000011
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000012
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000013
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000014
+= "caf\u{00c3}\u{00a9} note"
+/ body.text
+end
+---
+
+case different-fields
+history
+write session=S note:east:n001 title "beta"
+write session=T note:east:n001 weight 9
+
+step 1
+actor: clerk-r
+session: R2
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  conflict: none
+  reverts:
+    session: S
+    by_session: R2
+  fields:
+    note:east:n001: present
+    note:east:n001.title: "alpha"
+    note:east:n001.weight: 9
+    note:east:n002.weight: 7
+
+case bring-back-noise
+# S 把亂碼改成乾淨文字，T 只改 weight。逐欄撤銷會合成一筆歷史上沒有的整筆：舊正文加 T 的 9。
+# 逐欄路徑把 A4 的拒絕降成 high。舊路徑退回一般規則則是拒絕，確認不能放行。
+history
+write session=S note:east:n003 body.text "cafe note"
+write session=T note:east:n003 weight 9
+
+step 1
+actor: clerk-r
+session: R2b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: match
+confirm: none
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A4]
+  field_check: per_field
+  old_path: reject
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n003.body.text: "cafe note"
+    note:east:n003.weight: 9
+
+step 2
+actor: clerk-r
+session: R2b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: match
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A4]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 1
+    note.east.inserted: 0
+    _reverts._.removed: 0
+    _reverts._.changed: 0
+    _reverts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 0
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  revert_commit: new
+  field_check: per_field
+  fields:
+    note:east:n003.body.text: "caf\u{00c3}\u{00a9} note"
+    note:east:n003.weight: 9
+    note:east:n003.title: "alpha"

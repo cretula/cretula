@@ -1,0 +1,840 @@
+{
+  "a1_boundaries": [
+    {
+      "score_tenths": 0,
+      "severity": null
+    },
+    {
+      "score_tenths": 4000,
+      "severity": null
+    },
+    {
+      "score_tenths": 4001,
+      "severity": "low"
+    },
+    {
+      "score_tenths": 20000,
+      "severity": "low"
+    },
+    {
+      "score_tenths": 20001,
+      "severity": "high"
+    },
+    {
+      "score_tenths": 40000,
+      "severity": "high"
+    },
+    {
+      "score_tenths": 40001,
+      "severity": "reject"
+    }
+  ],
+  "change_digest": {
+    "digest": "272510029f69a92b8bf1cb72fb0950b85942550f95d348fb2f90e63f4080d68c",
+    "digest_reordered": "272510029f69a92b8bf1cb72fb0950b85942550f95d348fb2f90e63f4080d68c",
+    "entries": [
+      [
+        "t",
+        "b",
+        null,
+        "f998fe06afa0cfbe73e0449dc2b1698309e1b5714960f027b2858312b152c275"
+      ],
+      [
+        "t",
+        "a",
+        "33112ee14ee469c3eb52fe90322ec81dd404a0093d565a6d71ce77cbc8124e3b",
+        "97fb5f8538b89f6c1accfd19836b65a73b61fbc2e0cbf84bb858a0fffa3f1592"
+      ]
+    ]
+  },
+  "confirmations": {
+    "cases": [
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [],
+        "name": "valid"
+      },
+      {
+        "claim": {
+          "change_digest": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "change-digest-mismatch"
+        ],
+        "name": "digest-mismatch"
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "reason-not-acked:blast-radius"
+        ],
+        "name": "reason-missing"
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "severity-exceeds-max",
+          "reason-not-acked:trust-loss"
+        ],
+        "name": "severity-exceeded"
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "bounds:loss_weight"
+        ],
+        "name": "bounds-exceeded",
+        "numbers_override": {
+          "audits_invalidated": 2,
+          "export_delta_bytes": 100,
+          "groups": {
+            "t": {
+              "changed": 1,
+              "inserted": 1,
+              "removed": 1
+            }
+          },
+          "loss_weight": 3,
+          "records_dropped": 1
+        }
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "bounds:groups.other.inserted"
+        ],
+        "name": "unlisted-group-cap-zero",
+        "numbers_override": {
+          "audits_invalidated": 2,
+          "export_delta_bytes": 100,
+          "groups": {
+            "other": {
+              "changed": 0,
+              "inserted": 1,
+              "removed": 0
+            },
+            "t": {
+              "changed": 1,
+              "inserted": 1,
+              "removed": 1
+            }
+          },
+          "loss_weight": 2,
+          "records_dropped": 1
+        }
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "expires_ms": 1000,
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [],
+        "name": "expiry-before",
+        "t_ms": 999
+      },
+      {
+        "claim": {
+          "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+          "expires_ms": 1000,
+          "impact_bounds_seen": {
+            "audits_invalidated": 2,
+            "export_delta_bytes": 100,
+            "groups": {
+              "t": {
+                "changed": 1,
+                "inserted": 1,
+                "removed": 1
+              }
+            },
+            "loss_weight": 2,
+            "records_dropped": 1
+          },
+          "max_severity": "low",
+          "reasons_acked": [
+            "blast-radius"
+          ],
+          "report_hash_seen": "15d5c59556be02904a08a6b469ee4caa94df11963b39e0207acc7012c6531fa2"
+        },
+        "failures": [
+          "expired"
+        ],
+        "name": "expiry-at",
+        "t_ms": 1000
+      }
+    ],
+    "change_digest": "be5df7bbbf50c940858b5b6a58a01308df2144a5a8461207f1ac5cb53066b3a4",
+    "numbers": {
+      "audits_invalidated": 2,
+      "export_delta_bytes": 100,
+      "groups": {
+        "t": {
+          "changed": 1,
+          "inserted": 1,
+          "removed": 1
+        }
+      },
+      "loss_weight": 2,
+      "records_dropped": 1
+    }
+  },
+  "grant_expiry": [
+    {
+      "expires_ms": 1000,
+      "t_ms": 0,
+      "valid": true
+    },
+    {
+      "expires_ms": 1000,
+      "t_ms": 999,
+      "valid": true
+    },
+    {
+      "expires_ms": 1000,
+      "t_ms": 1000,
+      "valid": false
+    },
+    {
+      "expires_ms": 1000,
+      "t_ms": 1001,
+      "valid": false
+    }
+  ],
+  "impact": {
+    "audits": [
+      [
+        "t",
+        "a",
+        2
+      ]
+    ],
+    "base": [
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 1
+            }
+          }
+        ],
+        "id": "a",
+        "table": "t"
+      },
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 9
+            }
+          }
+        ],
+        "id": "gone",
+        "table": "t"
+      },
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 7
+            }
+          }
+        ],
+        "id": "same",
+        "table": "t"
+      }
+    ],
+    "level_after": [
+      [
+        "t",
+        "a",
+        1
+      ],
+      [
+        "t",
+        "new",
+        2
+      ]
+    ],
+    "level_before": [
+      [
+        "t",
+        "a",
+        3
+      ],
+      [
+        "t",
+        "gone",
+        4
+      ]
+    ],
+    "numbers": {
+      "audits_invalidated": 2,
+      "export_delta_bytes": 0,
+      "groups": {
+        "t": {
+          "changed": 1,
+          "inserted": 1,
+          "removed": 1
+        }
+      },
+      "loss_weight": 2,
+      "records_dropped": 1
+    },
+    "ops": [
+      {
+        "id": "a",
+        "op": "patch",
+        "set": [
+          [
+            "x",
+            {
+              "t": "int",
+              "v": 2
+            }
+          ]
+        ],
+        "table": "t",
+        "unset": []
+      },
+      {
+        "id": "gone",
+        "op": "delete",
+        "reason": "stale-entry",
+        "table": "t"
+      },
+      {
+        "op": "insert",
+        "record": {
+          "fields": [
+            {
+              "name": "x",
+              "nonce": "5f0f320a241bb828c4b65b1eb8786aec",
+              "value": {
+                "t": "int",
+                "v": 5
+              }
+            }
+          ],
+          "id": "new",
+          "table": "t"
+        }
+      },
+      {
+        "op": "insert",
+        "record": {
+          "fields": [
+            {
+              "name": "actor",
+              "nonce": "15b31292198e55e0ab71b6ee1d5afec1",
+              "value": {
+                "t": "str",
+                "v": "tester"
+              }
+            }
+          ],
+          "id": "35f141cf395600ac2bdc8842c3513f9efce37fb77d02c654cefabe6dce19a91a",
+          "table": "_sessions"
+        }
+      }
+    ],
+    "report": {
+      "audits_invalidated": 2,
+      "change_digest": "fbdf6ae3b6a6da2dc0f8712b4f60e31f7d3600483108fc755f05938f16719bb6",
+      "changed": [
+        [
+          "t",
+          "a"
+        ]
+      ],
+      "counts": {
+        "changed": 1,
+        "inserted": 1,
+        "removed": 1
+      },
+      "export_delta_bytes": 0,
+      "groups": {
+        "t": {
+          "after": 3,
+          "before": 3,
+          "changed": 1,
+          "inserted": 1,
+          "removed": 1
+        }
+      },
+      "inserted": [
+        [
+          "t",
+          "new"
+        ]
+      ],
+      "loss_weight": 2,
+      "records_dropped": [
+        [
+          3,
+          1,
+          1
+        ]
+      ],
+      "removed": [
+        [
+          "t",
+          "gone"
+        ]
+      ],
+      "score_tenths": 568
+    },
+    "session_hex": "35f141cf395600ac2bdc8842c3513f9efce37fb77d02c654cefabe6dce19a91a"
+  },
+  "overlay": {
+    "after": [
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 1
+            }
+          },
+          {
+            "name": "body",
+            "nonce": "3baab16a2e20c29a92474e78bac6dec5",
+            "value": {
+              "t": "map",
+              "v": [
+                [
+                  "text",
+                  {
+                    "t": "str",
+                    "v": "world"
+                  }
+                ]
+              ]
+            }
+          }
+        ],
+        "id": "a",
+        "table": "t"
+      },
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "5f0f320a241bb828c4b65b1eb8786aec",
+            "value": {
+              "t": "int",
+              "v": 2
+            }
+          }
+        ],
+        "id": "b",
+        "table": "t"
+      }
+    ],
+    "after_hashes": {
+      "t/a": "a784556d795051ba08e9566a2286c9cb6a94e11ec53971f0ed93b6f5f5ece46e",
+      "t/b": "b5729a8adb4a7b2e6dbd3462666de5b83f7b2b360b0981668617a5a0003354bc"
+    },
+    "base": [
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 1
+            }
+          },
+          {
+            "name": "body",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "map",
+              "v": [
+                [
+                  "text",
+                  {
+                    "t": "str",
+                    "v": "hello"
+                  }
+                ]
+              ]
+            }
+          }
+        ],
+        "id": "a",
+        "table": "t"
+      },
+      {
+        "fields": [
+          {
+            "name": "x",
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "value": {
+              "t": "int",
+              "v": 3
+            }
+          }
+        ],
+        "id": "c",
+        "table": "t"
+      }
+    ],
+    "ops": [
+      {
+        "id": "a",
+        "op": "patch",
+        "set": [
+          [
+            "body.text",
+            {
+              "t": "str",
+              "v": "world"
+            }
+          ]
+        ],
+        "table": "t",
+        "unset": []
+      },
+      {
+        "op": "insert",
+        "record": {
+          "fields": [
+            {
+              "name": "x",
+              "nonce": "5f0f320a241bb828c4b65b1eb8786aec",
+              "value": {
+                "t": "int",
+                "v": 2
+              }
+            }
+          ],
+          "id": "b",
+          "table": "t"
+        }
+      },
+      {
+        "id": "c",
+        "op": "delete",
+        "reason": "stale-entry",
+        "table": "t"
+      }
+    ]
+  },
+  "reason_codes": [
+    {
+      "code": "a",
+      "valid": true
+    },
+    {
+      "code": "undeclared",
+      "valid": true
+    },
+    {
+      "code": "duplicate-entry",
+      "valid": true
+    },
+    {
+      "code": "a-b-c",
+      "valid": true
+    },
+    {
+      "code": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "valid": true
+    },
+    {
+      "code": "",
+      "valid": false
+    },
+    {
+      "code": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "valid": false
+    },
+    {
+      "code": "A",
+      "valid": false
+    },
+    {
+      "code": "a1",
+      "valid": false
+    },
+    {
+      "code": "a_b",
+      "valid": false
+    },
+    {
+      "code": "a-",
+      "valid": false
+    },
+    {
+      "code": "-a",
+      "valid": false
+    },
+    {
+      "code": "a--b",
+      "valid": false
+    },
+    {
+      "code": "-",
+      "valid": false
+    },
+    {
+      "code": "a b",
+      "valid": false
+    },
+    {
+      "code": "a\nb",
+      "valid": false
+    },
+    {
+      "code": "é",
+      "valid": false
+    },
+    {
+      "code": "ok-code",
+      "valid": true
+    }
+  ],
+  "verdicts": [
+    {
+      "triggers": [],
+      "verdict": {
+        "kind": "allow",
+        "reasons": [],
+        "severity": null
+      }
+    },
+    {
+      "triggers": [
+        {
+          "detector": "A1",
+          "reason": "blast-radius",
+          "severity": "low"
+        },
+        {
+          "detector": "A7",
+          "reason": "trust-loss",
+          "severity": "high"
+        }
+      ],
+      "verdict": {
+        "kind": "needs-confirmation",
+        "reasons": [
+          "blast-radius",
+          "trust-loss"
+        ],
+        "severity": "high"
+      }
+    },
+    {
+      "triggers": [
+        {
+          "detector": "A4",
+          "reason": "mojibake",
+          "severity": "reject"
+        },
+        {
+          "detector": "A1",
+          "reason": "blast-radius",
+          "severity": "low"
+        }
+      ],
+      "verdict": {
+        "kind": "reject",
+        "reasons": [
+          "blast-radius",
+          "mojibake"
+        ],
+        "severity": null
+      }
+    },
+    {
+      "revert_class": true,
+      "revert_semantics_ok": true,
+      "triggers": [
+        {
+          "detector": "A1",
+          "reason": "blast-radius",
+          "severity": "reject"
+        },
+        {
+          "detector": "A9",
+          "reason": "canary",
+          "severity": "critical"
+        }
+      ],
+      "verdict": {
+        "kind": "needs-confirmation",
+        "reasons": [
+          "blast-radius",
+          "canary"
+        ],
+        "severity": "critical"
+      }
+    },
+    {
+      "grant_status": "within",
+      "triggers": [
+        {
+          "detector": "A1",
+          "reason": "blast-radius",
+          "severity": "high"
+        },
+        {
+          "detector": "A5",
+          "reason": "duplication",
+          "severity": "low"
+        }
+      ],
+      "verdict": {
+        "kind": "allow",
+        "reasons": [],
+        "severity": null
+      }
+    }
+  ]
+}

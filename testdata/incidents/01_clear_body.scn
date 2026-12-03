@@ -1,0 +1,195 @@
+依據：A3（清空正文偵測）
+# 期望判定：A3 low。未確認 needs_confirmation，exit 2，不落地。
+name: clear-body-text
+
+# 五筆非空 body.text 全部改成空字串。組大小 5，不到 20，A1 的組比例與 A15 不算。
+# 清空筆數 5，達到 A3 的「≥ 5」。爆炸半徑 5×1×1 = 5，不到 400。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Alpha note about the harbor."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "Beta note about the window."
+/ body.text
+end
+
+record note:east:n003
+@ _origin
+~ 0000000000000000000000000000000d
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000000e
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000f
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000010
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000011
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000012
+= "Gamma note about the stair."
+/ body.text
+end
+
+record note:east:n004
+@ _origin
+~ 00000000000000000000000000000013
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000014
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000015
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000016
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000017
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000018
+= "Delta note about the desk."
+/ body.text
+end
+
+record note:east:n005
+@ _origin
+~ 00000000000000000000000000000019
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000001a
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000001b
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000001c
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000001d
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000001e
+= "Epsilon note about the lamp."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S1
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-01
+
+patch note:east:n001
+@ body.text
+= ""
+/ body.text
+end
+
+patch note:east:n002
+@ body.text
+= ""
+/ body.text
+end
+
+patch note:east:n003
+@ body.text
+= ""
+/ body.text
+end
+
+patch note:east:n004
+@ body.text
+= ""
+/ body.text
+end
+
+patch note:east:n005
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  reasons_forbidden: [A1, A9, A10, A11, A15]
+  applied: false
+  canon: unchanged

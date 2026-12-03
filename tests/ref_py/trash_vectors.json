@@ -1,0 +1,865 @@
+{
+  "meta": {
+    "generator": "trash_ref.build_vectors",
+    "spec": "trash and erase wire format",
+    "nonce_source": "DeterministicNonce(b'trash-vectors-v1')",
+    "clock": "1_000_000 + 1000*i (monotonic rule applies)",
+    "hash_display": "v1: + 64 hex (cretula_ref.display)",
+    "assumptions": "see trash_ref.py",
+    "sessions": {
+      "alice": "72cc66e00f57e348a55b3d12808ca4d35eb348a2c8db7f3879709b5448870239",
+      "bob": "3e357068511ce6c0c94d6f7010c36d3f4e62d1b43343aaf6f4b15945feedab91"
+    }
+  },
+  "steps": [
+    {
+      "i": 0,
+      "op": "open_session",
+      "args": {
+        "actor": "alice"
+      },
+      "expect": {
+        "session": "72cc66e00f57e348a55b3d12808ca4d35eb348a2c8db7f3879709b5448870239"
+      },
+      "store": {
+        "head_seq": 0,
+        "head_op": "genesis",
+        "commit_hash": "v1:7891654baecaf0df34153279b8d080c06aa75778385cddd3c07e06f960de1a54",
+        "commit_time_ms": 1000000,
+        "db_root": "v1:f22c64ed33bfb68a3292daf9833f8ed3ddc84c528501360a121cdb42c2908ae7",
+        "state_hash": "v1:f039617a8ead448273adf9f2c59223990964a274623ce987f8380f36e7600108",
+        "file_bytes": 165,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {}
+      }
+    },
+    {
+      "i": 1,
+      "op": "open_session",
+      "args": {
+        "actor": "bob"
+      },
+      "expect": {
+        "session": "3e357068511ce6c0c94d6f7010c36d3f4e62d1b43343aaf6f4b15945feedab91"
+      },
+      "store": {
+        "head_seq": 0,
+        "head_op": "genesis",
+        "commit_hash": "v1:7891654baecaf0df34153279b8d080c06aa75778385cddd3c07e06f960de1a54",
+        "commit_time_ms": 1000000,
+        "db_root": "v1:f22c64ed33bfb68a3292daf9833f8ed3ddc84c528501360a121cdb42c2908ae7",
+        "state_hash": "v1:f039617a8ead448273adf9f2c59223990964a274623ce987f8380f36e7600108",
+        "file_bytes": 165,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {}
+      }
+    },
+    {
+      "i": 2,
+      "op": "put",
+      "args": {
+        "table": "contacts",
+        "id": "c1",
+        "by": "alice"
+      },
+      "expect": {
+        "commit_hash": "v1:794a39a16a492192f9739660af659aeb4924ddd30c7df3cab795466baf2925b8"
+      },
+      "store": {
+        "head_seq": 1,
+        "head_op": "put",
+        "commit_hash": "v1:794a39a16a492192f9739660af659aeb4924ddd30c7df3cab795466baf2925b8",
+        "commit_time_ms": 1001000,
+        "db_root": "v1:7ff2e2879b0a96ce1a11cf8ee603cb5acf2a1a3128ace0c984f06b484214721f",
+        "state_hash": "v1:618401dc6e308ae81f3fbdac362f72ed12a665fcfad914bc16ca36f21c2fe735",
+        "file_bytes": 427,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {
+          "contacts": {
+            "c1": "v1:080b2ca744360143ffb63aaf91f1726b12009d2d47dcdad7f65e8f5ac71e8de4"
+          }
+        }
+      }
+    },
+    {
+      "i": 3,
+      "op": "put",
+      "args": {
+        "table": "contacts",
+        "id": "c2",
+        "by": "alice"
+      },
+      "expect": {
+        "commit_hash": "v1:968569df582f45965f6d494f7856fec8c0bf27382ac31c6c7ccba39d76f65d59"
+      },
+      "store": {
+        "head_seq": 2,
+        "head_op": "put",
+        "commit_hash": "v1:968569df582f45965f6d494f7856fec8c0bf27382ac31c6c7ccba39d76f65d59",
+        "commit_time_ms": 1002000,
+        "db_root": "v1:052e39ae5fe62d5e364fd26533583750d5b6856779d1325f4aab1234ba4440a1",
+        "state_hash": "v1:2009e1e5a6b8176b320cf8727066cd33355ac93c32b970fc1a612473140d8231",
+        "file_bytes": 689,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {
+          "contacts": {
+            "c1": "v1:080b2ca744360143ffb63aaf91f1726b12009d2d47dcdad7f65e8f5ac71e8de4",
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 4,
+      "op": "put",
+      "args": {
+        "table": "contacts",
+        "id": "c1",
+        "change": "phone",
+        "by": "alice"
+      },
+      "expect": {
+        "commit_hash": "v1:9669693e44db9ea05f3cf6777bc59172589e7280c6ba709c0350f3057629dc87"
+      },
+      "store": {
+        "head_seq": 3,
+        "head_op": "put",
+        "commit_hash": "v1:9669693e44db9ea05f3cf6777bc59172589e7280c6ba709c0350f3057629dc87",
+        "commit_time_ms": 1003000,
+        "db_root": "v1:9e002433e9cfa18538989d7f9a5eb3dc1126c3f06f932cd0e511a0121814fc60",
+        "state_hash": "v1:c2812320cfce33106fc1f3dd5201a2c3fc6bb5010969a61064f2cc1f9c159f97",
+        "file_bytes": 951,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {
+          "contacts": {
+            "c1": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 5,
+      "op": "delete",
+      "args": {
+        "table": "contacts",
+        "id": "c1",
+        "by": "alice",
+        "reason": "wrong-entry"
+      },
+      "expect": {
+        "commit_hash": "v1:9a7efc1d1f08bc4ee122c6ca4d67e7de0e1cb3e8f449767e3150a6e85cba48ea"
+      },
+      "store": {
+        "head_seq": 4,
+        "head_op": "delete",
+        "commit_hash": "v1:9a7efc1d1f08bc4ee122c6ca4d67e7de0e1cb3e8f449767e3150a6e85cba48ea",
+        "commit_time_ms": 1004000,
+        "db_root": "v1:61f00b260603561f9a360433d1fd8dd75476ff8318d42a88ff471aa72c83aa3b",
+        "state_hash": "v1:6c3e58a12f10f57450a7058f4f16dff797cbaea4ebe05ed4f4769260689401f3",
+        "file_bytes": 1173,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 6,
+      "op": "trash",
+      "args": {},
+      "expect": {
+        "rows": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "time_ms": 1004000,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "session": "72cc66e00f57e348a55b3d12808ca4d35eb348a2c8db7f3879709b5448870239",
+            "reason": null
+          }
+        ]
+      },
+      "store": {
+        "head_seq": 4,
+        "head_op": "delete",
+        "commit_hash": "v1:9a7efc1d1f08bc4ee122c6ca4d67e7de0e1cb3e8f449767e3150a6e85cba48ea",
+        "commit_time_ms": 1004000,
+        "db_root": "v1:61f00b260603561f9a360433d1fd8dd75476ff8318d42a88ff471aa72c83aa3b",
+        "state_hash": "v1:6c3e58a12f10f57450a7058f4f16dff797cbaea4ebe05ed4f4769260689401f3",
+        "file_bytes": 1173,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 7,
+      "op": "trash_with_session_reasons",
+      "args": {},
+      "expect": {
+        "rows": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "time_ms": 1004000,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "session": "72cc66e00f57e348a55b3d12808ca4d35eb348a2c8db7f3879709b5448870239",
+            "reason": "wrong-entry"
+          }
+        ]
+      },
+      "store": {
+        "head_seq": 4,
+        "head_op": "delete",
+        "commit_hash": "v1:9a7efc1d1f08bc4ee122c6ca4d67e7de0e1cb3e8f449767e3150a6e85cba48ea",
+        "commit_time_ms": 1004000,
+        "db_root": "v1:61f00b260603561f9a360433d1fd8dd75476ff8318d42a88ff471aa72c83aa3b",
+        "state_hash": "v1:6c3e58a12f10f57450a7058f4f16dff797cbaea4ebe05ed4f4769260689401f3",
+        "file_bytes": 1173,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 8,
+      "op": "preview_undelete",
+      "args": {
+        "table": "contacts",
+        "id": "c1"
+      },
+      "expect": {
+        "table": "contacts",
+        "id": "c1",
+        "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+        "deleted_seq": 4,
+        "deleted_time_ms": 1004000,
+        "deleted_session": "72cc66e00f57e348a55b3d12808ca4d35eb348a2c8db7f3879709b5448870239",
+        "baseline_seq": 3,
+        "predicted_db_root": "v1:9e002433e9cfa18538989d7f9a5eb3dc1126c3f06f932cd0e511a0121814fc60",
+        "change_size": 419,
+        "space_budget": 627,
+        "report_hash": "v1:165969b97482bd127452ee04a69f27df287ae5e32cf542b2c00ea7b53a0c44c9"
+      },
+      "store": {
+        "head_seq": 4,
+        "head_op": "delete",
+        "commit_hash": "v1:9a7efc1d1f08bc4ee122c6ca4d67e7de0e1cb3e8f449767e3150a6e85cba48ea",
+        "commit_time_ms": 1004000,
+        "db_root": "v1:61f00b260603561f9a360433d1fd8dd75476ff8318d42a88ff471aa72c83aa3b",
+        "state_hash": "v1:6c3e58a12f10f57450a7058f4f16dff797cbaea4ebe05ed4f4769260689401f3",
+        "file_bytes": 1173,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 4,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 9,
+      "op": "undelete_apply",
+      "args": {
+        "table": "contacts",
+        "id": "c1",
+        "by": "bob"
+      },
+      "expect": {
+        "commit_hash": "v1:fd408865c93beeb96d1895a3e50a87255b0e85cf9bfbb177cbb550c869050b26",
+        "restored_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+      },
+      "store": {
+        "head_seq": 5,
+        "head_op": "undelete_apply",
+        "commit_hash": "v1:fd408865c93beeb96d1895a3e50a87255b0e85cf9bfbb177cbb550c869050b26",
+        "commit_time_ms": 1005000,
+        "db_root": "v1:9e002433e9cfa18538989d7f9a5eb3dc1126c3f06f932cd0e511a0121814fc60",
+        "state_hash": "v1:c2812320cfce33106fc1f3dd5201a2c3fc6bb5010969a61064f2cc1f9c159f97",
+        "file_bytes": 1194,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [],
+        "state": {
+          "contacts": {
+            "c1": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "c2": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        }
+      }
+    },
+    {
+      "i": 10,
+      "op": "delete",
+      "args": {
+        "table": "contacts",
+        "id": "c2",
+        "by": "alice"
+      },
+      "expect": {
+        "commit_hash": "v1:3856a611383ca11218cd54021dfb800d1864b7ceb901f7103b0c81b44dcf16ea"
+      },
+      "store": {
+        "head_seq": 6,
+        "head_op": "delete",
+        "commit_hash": "v1:3856a611383ca11218cd54021dfb800d1864b7ceb901f7103b0c81b44dcf16ea",
+        "commit_time_ms": 1006000,
+        "db_root": "v1:0eebfe936a50dc1fb03a990ea4e9434bb49153be9f3db570f981adf42765ee73",
+        "state_hash": "v1:599b391114250dae4109e8cbdfe36fb550e55c8c9d3e7601d8d050bd636004f9",
+        "file_bytes": 1416,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c1": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          }
+        }
+      }
+    },
+    {
+      "i": 11,
+      "op": "put",
+      "args": {
+        "table": "contacts",
+        "id": "c3",
+        "by": "bob"
+      },
+      "expect": {
+        "commit_hash": "v1:8f4c9cd8ae3e7a37565c274789aab35e7aa119bfc5961105e2ace44adaabd8b2"
+      },
+      "store": {
+        "head_seq": 7,
+        "head_op": "put",
+        "commit_hash": "v1:8f4c9cd8ae3e7a37565c274789aab35e7aa119bfc5961105e2ace44adaabd8b2",
+        "commit_time_ms": 1007000,
+        "db_root": "v1:e2791d61c151230a46d89ef9e719f5a174180d99fbac5bd62cb93cbca69712b2",
+        "state_hash": "v1:418b8cea26836d734e3fdf70f96ce41fd4133d7fd138b2cd13008eaee997cff0",
+        "file_bytes": 1679,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c1": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 12,
+      "op": "purge_preview",
+      "args": {
+        "target": [
+          "contacts",
+          "c1",
+          "All",
+          [
+            "phone"
+          ]
+        ]
+      },
+      "expect": {
+        "mask_versions": [
+          [
+            "contacts",
+            "c1",
+            "v1:080b2ca744360143ffb63aaf91f1726b12009d2d47dcdad7f65e8f5ac71e8de4"
+          ],
+          [
+            "contacts",
+            "c1",
+            "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          ]
+        ],
+        "copies": [
+          {
+            "table": "contacts",
+            "id": "c3",
+            "version_hash": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d",
+            "field": "phone"
+          }
+        ],
+        "nonce_reuse": [],
+        "unerasable_keys": [],
+        "allow_keep": [],
+        "space_budget": 306,
+        "other_open": false,
+        "plan_hash": "v1:452b25560feb3243a5abe427e42d61be9fe954375044df58ca134098df3bd1f7",
+        "warnings": [
+          "備份／快照／SSD 重映射可能仍留舊區塊；抹除保證的是檔案的邏輯位元組"
+        ]
+      },
+      "store": {
+        "head_seq": 7,
+        "head_op": "put",
+        "commit_hash": "v1:8f4c9cd8ae3e7a37565c274789aab35e7aa119bfc5961105e2ace44adaabd8b2",
+        "commit_time_ms": 1007000,
+        "db_root": "v1:e2791d61c151230a46d89ef9e719f5a174180d99fbac5bd62cb93cbca69712b2",
+        "state_hash": "v1:418b8cea26836d734e3fdf70f96ce41fd4133d7fd138b2cd13008eaee997cff0",
+        "file_bytes": 1679,
+        "generation": 1,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c1": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff",
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 13,
+      "op": "purge",
+      "args": {
+        "reason": "privacy",
+        "fields": [
+          "phone"
+        ],
+        "allow_keep": "c3 phone"
+      },
+      "expect": {
+        "outcome": "Done",
+        "generation": 2,
+        "allow_keep": [
+          {
+            "table": "contacts",
+            "id": "c3",
+            "version_hash": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d",
+            "field": "phone"
+          }
+        ]
+      },
+      "store": {
+        "head_seq": 8,
+        "head_op": "purge_p1",
+        "commit_hash": "v1:9578676ec5ac1688d4de41604c6b749c325a46cc7dd0e07105d68ec9cac63042",
+        "commit_time_ms": 1008000,
+        "db_root": "v1:4c5f9e186af4eab86c3f113ef23114e6fde7d32e9ad0302abfca1e305db680f7",
+        "state_hash": "v1:6379a9b2e1928e9716e11c54ffd2c40342607c855fe46585d6a5334dba4dd9f1",
+        "file_bytes": 1919,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 14,
+      "op": "read_masked_version",
+      "args": {
+        "table": "contacts",
+        "id": "c1"
+      },
+      "expect_error": {
+        "type": "Purged",
+        "message": "遮蔽版"
+      },
+      "store": {
+        "head_seq": 8,
+        "head_op": "purge_p1",
+        "commit_hash": "v1:9578676ec5ac1688d4de41604c6b749c325a46cc7dd0e07105d68ec9cac63042",
+        "commit_time_ms": 1008000,
+        "db_root": "v1:4c5f9e186af4eab86c3f113ef23114e6fde7d32e9ad0302abfca1e305db680f7",
+        "state_hash": "v1:6379a9b2e1928e9716e11c54ffd2c40342607c855fe46585d6a5334dba4dd9f1",
+        "file_bytes": 1919,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 15,
+      "op": "preview_undelete_purged",
+      "args": {
+        "table": "contacts",
+        "id": "c1"
+      },
+      "expect_error": {
+        "type": "Purged",
+        "message": "該版本已遮蔽"
+      },
+      "store": {
+        "head_seq": 8,
+        "head_op": "purge_p1",
+        "commit_hash": "v1:9578676ec5ac1688d4de41604c6b749c325a46cc7dd0e07105d68ec9cac63042",
+        "commit_time_ms": 1008000,
+        "db_root": "v1:4c5f9e186af4eab86c3f113ef23114e6fde7d32e9ad0302abfca1e305db680f7",
+        "state_hash": "v1:6379a9b2e1928e9716e11c54ffd2c40342607c855fe46585d6a5334dba4dd9f1",
+        "file_bytes": 1919,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 16,
+      "op": "recycle_status",
+      "args": {},
+      "expect": {
+        "file_bytes": 1919,
+        "max_file_bytes": 4294967296,
+        "warn_file_bytes": 2147483648,
+        "warn": false,
+        "distance_to_warn": 2147481729,
+        "distance_to_cap": 4294965377,
+        "reserve_total": 429496729,
+        "reserve_used": 627,
+        "reserve_remaining": 429496102,
+        "remedy_available": 412718886,
+        "emergency_bytes": 16777216,
+        "emergency_used": 0,
+        "emergency_remaining": 16777216,
+        "readers_blocking": false,
+        "reader_count": 0,
+        "window": {
+          "min_age_days": 30,
+          "min_bytes": 268435456,
+          "in_effect": false,
+          "note": "not in effect: nothing is pruned, nothing is overwritten",
+          "active_half": null
+        },
+        "composition": {
+          "current_data_bytes": 121,
+          "history_bytes": 1798,
+          "unreferenced_bytes": 0
+        },
+        "generation": 2,
+        "rewrite_state": "None"
+      },
+      "store": {
+        "head_seq": 8,
+        "head_op": "purge_p1",
+        "commit_hash": "v1:9578676ec5ac1688d4de41604c6b749c325a46cc7dd0e07105d68ec9cac63042",
+        "commit_time_ms": 1008000,
+        "db_root": "v1:4c5f9e186af4eab86c3f113ef23114e6fde7d32e9ad0302abfca1e305db680f7",
+        "state_hash": "v1:6379a9b2e1928e9716e11c54ffd2c40342607c855fe46585d6a5334dba4dd9f1",
+        "file_bytes": 1919,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 17,
+      "op": "update_guard_invalid_keep_since",
+      "args": {
+        "retention": {
+          "keep_since_ms": 1000
+        }
+      },
+      "expect_error": {
+        "type": "Invalid",
+        "message": "the pruning floor is min_age; a shorter keep_since has no effect"
+      },
+      "store": {
+        "head_seq": 8,
+        "head_op": "purge_p1",
+        "commit_hash": "v1:9578676ec5ac1688d4de41604c6b749c325a46cc7dd0e07105d68ec9cac63042",
+        "commit_time_ms": 1008000,
+        "db_root": "v1:4c5f9e186af4eab86c3f113ef23114e6fde7d32e9ad0302abfca1e305db680f7",
+        "state_hash": "v1:6379a9b2e1928e9716e11c54ffd2c40342607c855fe46585d6a5334dba4dd9f1",
+        "file_bytes": 1919,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d"
+          }
+        }
+      }
+    },
+    {
+      "i": 18,
+      "op": "put_clock_backward",
+      "args": {
+        "now_ms": 1
+      },
+      "expect": {
+        "commit_time_ms": 1008001
+      },
+      "store": {
+        "head_seq": 9,
+        "head_op": "put",
+        "commit_hash": "v1:d5fd28a6e964a816624c1630edc50f9e10f6d98dcb8855ac44ffb8790e480635",
+        "commit_time_ms": 1008001,
+        "db_root": "v1:88a09ae898f383ca885597356d93d323a6254049959fe21867ee2aae86d1d431",
+        "state_hash": "v1:7a7b1e19416b8c6ba37b8ca810aca9a3c38482a2a5b0489a4c1f924c62ede022",
+        "file_bytes": 2145,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d",
+            "c4": "v1:e6e275b8b00368053dc14d92077d11b4b0c2ce4c61b0fcb8ec782ae8b3b6d8fb"
+          }
+        }
+      }
+    },
+    {
+      "i": 19,
+      "op": "recycle_replaced_fifo",
+      "args": {},
+      "expect": {
+        "allocated_pages": [
+          0,
+          1,
+          2
+        ],
+        "replaced_left": 1,
+        "high_water": 12
+      },
+      "store": {
+        "head_seq": 9,
+        "head_op": "put",
+        "commit_hash": "v1:d5fd28a6e964a816624c1630edc50f9e10f6d98dcb8855ac44ffb8790e480635",
+        "commit_time_ms": 1008001,
+        "db_root": "v1:88a09ae898f383ca885597356d93d323a6254049959fe21867ee2aae86d1d431",
+        "state_hash": "v1:7a7b1e19416b8c6ba37b8ca810aca9a3c38482a2a5b0489a4c1f924c62ede022",
+        "file_bytes": 2145,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d",
+            "c4": "v1:e6e275b8b00368053dc14d92077d11b4b0c2ce4c61b0fcb8ec782ae8b3b6d8fb"
+          }
+        }
+      }
+    },
+    {
+      "i": 20,
+      "op": "recycle_window_or",
+      "args": {},
+      "expect": {
+        "protected_at_10d": true,
+        "protected_at_40d_bytes_half": true,
+        "active_half_at_10d": "days"
+      },
+      "store": {
+        "head_seq": 9,
+        "head_op": "put",
+        "commit_hash": "v1:d5fd28a6e964a816624c1630edc50f9e10f6d98dcb8855ac44ffb8790e480635",
+        "commit_time_ms": 1008001,
+        "db_root": "v1:88a09ae898f383ca885597356d93d323a6254049959fe21867ee2aae86d1d431",
+        "state_hash": "v1:7a7b1e19416b8c6ba37b8ca810aca9a3c38482a2a5b0489a4c1f924c62ede022",
+        "file_bytes": 2145,
+        "generation": 2,
+        "rewrite_state": "None",
+        "tombstones": [
+          {
+            "table": "contacts",
+            "id": "c1",
+            "seq": 8,
+            "version_hash": "v1:936cedf14786029d61bbe4dd3596c79b66ec4b31d9045487b9c518c29cacc9ff"
+          },
+          {
+            "table": "contacts",
+            "id": "c2",
+            "seq": 6,
+            "version_hash": "v1:11e54607681dfc9eca59bf50fd41aeef61265a91047d253c8d52aa51109aaff3"
+          }
+        ],
+        "state": {
+          "contacts": {
+            "c3": "v1:aded7d89515f3d4ef83e8db1975bf2cecbde7a8da3fa80cdcf2fc42df4ba484d",
+            "c4": "v1:e6e275b8b00368053dc14d92077d11b4b0c2ce4c61b0fcb8ec782ae8b3b6d8fb"
+          }
+        }
+      }
+    }
+  ]
+}

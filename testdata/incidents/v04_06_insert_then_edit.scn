@@ -1,0 +1,229 @@
+依據：撤銷歸屬模型（新增後修改與跳過重播）
+# 期望判定：S 新增後保留 T 寫入的版本，不是最後的 HEAD。
+name: insert-then-edit
+
+# S 新增後 T 改 title。T 沒有寫存在位元，存在性仍是「有」。
+# 由 T 的欄位寫入導出整筆一刪一改衝突，保留 T 寫入後的版本。
+# T 之後 S 又改時，保留的仍是 T 的版本，不是最後的 HEAD。
+# T 之後 S 又改、U 再改別欄時：底版仍是 T 的版本，再疊上 U 的改動；S 後來改的值不留（等價於跳過 S 重播）。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 7
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Bystander note."
+/ body.text
+end
+---
+
+case keep-t
+history
+insert session=S note:east:n001
+@ kind
+~ 00000000000000000000000000000007
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000008
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000009
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000a
+= 1
+/ weight
+@ title
+~ 0000000000000000000000000000000b
+= "alpha"
+/ title
+@ body.text
+~ 0000000000000000000000000000000c
+= "Inserted by S."
+/ body.text
+end
+write session=T note:east:n001 title "beta"
+
+step 1
+actor: clerk-r
+session: R6
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  attribution:
+    note:east:n001.title: last_non_s=T seq=2 value_after=beta
+  conflict: note:east:n001.exists
+  reverts:
+    session: S
+    by_session: R6
+  testimony: unchanged
+  fields:
+    note:east:n001: present
+    note:east:n001.title: "beta"
+    note:east:n001.weight: 1
+    note:east:n001.body.text: "Inserted by S."
+    note:east:n002.weight: 7
+
+case t-then-s-again
+# HEAD 的 title 是 gamma，那是 S 後來寫的。撤銷必須留下 T 的 beta，不得留下 gamma。
+history
+insert session=S note:east:n001
+@ kind
+~ 0000000000000000000000000000000d
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000e
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000f
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000010
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000011
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000012
+= "Inserted by S."
+/ body.text
+end
+write session=T note:east:n001 title "beta"
+write session=S note:east:n001 title "gamma"
+
+step 1
+actor: clerk-r
+session: R6b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  old_rule_value:
+    note:east:n001.title: "gamma"
+  attribution:
+    note:east:n001.title: last_non_s=T seq=2 value_after=beta
+  conflict: note:east:n001.exists
+  fields:
+    note:east:n001: present
+    note:east:n001.title: "beta"
+    note:east:n001.weight: 1
+    note:east:n002.weight: 7
+
+case t-then-s-then-u
+# S 新增、T 改 title、S 改 weight、U 改 body.text。底版是 T 寫入後的整筆（weight 是 S 新增時的 1），
+# 再疊上 U 的 body.text；S 後來寫的 weight 5 不留。只列 exists 衝突。
+history
+insert session=S note:east:n001
+@ kind
+~ 00000000000000000000000000000013
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000014
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000015
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000016
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000017
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000018
+= "Inserted by S."
+/ body.text
+end
+write session=T note:east:n001 title "beta"
+write session=S note:east:n001 weight 5
+write session=U note:east:n001 body.text "Edited by U."
+
+step 1
+actor: clerk-r
+session: R6c
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  commit_seq:
+    "1": S
+    "2": T
+    "3": S
+    "4": U
+  old_rule_value:
+    note:east:n001.weight: 5
+  attribution:
+    note:east:n001.title: last_non_s=T seq=2 value_after=beta
+  conflict: note:east:n001.exists
+  reverts:
+    session: S
+    by_session: R6c
+  testimony: unchanged
+  fields:
+    note:east:n001: present
+    note:east:n001.title: "beta"
+    note:east:n001.weight: 1
+    note:east:n001.body.text: "Edited by U."
+    note:east:n002.weight: 7

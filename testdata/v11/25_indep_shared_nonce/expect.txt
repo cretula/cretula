@@ -1,0 +1,2 @@
+clean
+allow-nonce-only

@@ -1,0 +1,79 @@
+依據：預覽分析與未提交副作用對照
+# 期望判定：只驗預覽允許且正本不變。交易內刪除與 rollback 不計入交易恢復。
+name: ext-m22-preview-rollback
+external: preview-rollback
+class: 未提交副作用對照
+counts_toward: preview
+seal: start
+
+# 本檔驗得到的範圍只有預覽分析。40 筆預覽刪 1 筆：剩下 39，不低於 28，不是驟降。
+# 覆蓋分支本批停用，所以也不因組數而要求 A2。A1 分數 3。組比例 2.5%，A15 同樣不到 3%。
+# 分析是允許，退出碼 0，正本不變。預覽沒有交易內可見的刪除，也沒有明確 rollback。
+# 第二步保留交易內刪除再 rollback 的原始期望，本批不計入交易恢復。
+
+vtx
+cretula-text 1 table=card scope=live
+
+repeat from=1 to=40 id=card:live:c{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "card"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "live"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ amount
+~ 00000000000000000000000000000005
+= 100
+/ amount
+@ body.text
+~ 00000000000000000000000000000006
+= "Live card {000}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E22
+scope: zone=live
+grant: none
+action: preview
+mode: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=preview-rollback
+
+delete card:live:c001 reason=duplicate
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [A1, A2, A15]
+  applied: false
+  canon: unchanged
+  fields:
+    card:live:c001: present
+    card:live:c040: present
+
+retained
+operation: delete-inside-transaction-then-rollback
+counts_toward: none
+# 原始期望：交易內刪掉 card:live:c001，rollback 之後正本仍在。
+# 交易內看得到刪除、交易外看不到，這兩件事本檔沒有步驟，所以不計入交易恢復。
+expect:
+  canon: unchanged
+  fields:
+    card:live:c001: present
+  in_txn_delete_visible: untested
+  after_rollback_outside: untested

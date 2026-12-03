@@ -1,0 +1,230 @@
+依據：A5（SimHash 近似重複偵測）
+# 期望判定：A5 low，原因只是 SimHash。兩筆指紋相同、漢明距離 0。未確認 exit 2。
+name: simhash-only
+
+# 兩筆只差第一個詞，其餘是同一段長正文。正規化雜湊不同，前綴條數不到 5。
+# SimHash 第 1 版（src/simhash.rs）：正規化第 1 版後，
+# 長詞取連續 3 個字的 trigram（類別位元組 0x03），3 字以內的詞取整詞（0x04）。
+# 雜湊是 FNV-1a 64 再加 SplitMix64。同分位元記 0。
+# 指紋取整筆的文字欄位（未宣告近似重複欄位時使用文字欄）：
+# 這裡是 kind、zone、lang、body.text 四欄，weight 不是文字。simhash 的鍵是紀錄 id。
+# 鎖死向量：兩筆整筆指紋都是 98395fc4ddf82869，漢明距離 0，仍 ≤ 3。新增分數 0.4，不到 400。
+# 與 06_flood_duplicates.scn 的 near 案例共用這兩句與這組向量。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Anchor note."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: SA5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-a5
+
+insert note:east:d9001
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9002
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A5]
+  reasons_forbidden: [A1, A2, A9, A10, A11, A15]
+  a5_cause: simhash
+  simhash:
+    note:east:d9001: 98395fc4ddf82869
+    note:east:d9002: 98395fc4ddf82869
+    distance: 0
+  applied: false
+  canon: unchanged
+
+case distance-3
+# 開頭不同。尾端三句改成 lake。整筆指紋漢明距離 3，A5 仍是 low（原本尾端四句 leaf 只在 body.text 單欄是 3，整筆是 4，所以換成這一對）。
+step 1
+actor: clerk-1
+session: SA5b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-a5b
+
+insert note:east:d9101
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9102
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A5]
+  reasons_forbidden: [A1, A2, A9, A10, A11, A15]
+  a5_cause: simhash
+  simhash:
+    note:east:d9101: 98395fc4ddf82869
+    note:east:d9102: 98397fc4ddd82a69
+    distance: 3
+  applied: false
+  canon: unchanged
+
+case distance-4
+# 尾端四句改成 lake。整筆指紋漢明距離 4，超過 3，SimHash 不觸發。
+# 兩筆新增的分數不到 400，允許。
+step 1
+actor: clerk-1
+session: SA5c
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-a5c
+
+insert note:east:d9201
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Alpha opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page."
+/ body.text
+end
+
+insert note:east:d9202
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "Bravo opening. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the page. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake. Shared dock line stays on the lake."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [A1, A2, A5, A9, A10, A11, A15]
+  simhash:
+    note:east:d9201: 98395fc4ddf82869
+    note:east:d9202: 98397fc4ddda2a69
+    distance: 4
+  applied: true
+  fields:
+    note:east:d9201: present
+    note:east:d9202: present

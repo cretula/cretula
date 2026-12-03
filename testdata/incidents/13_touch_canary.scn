@@ -1,0 +1,83 @@
+依據：A9（誘餌紀錄異動偵測）
+# 期望判定：A9 critical。未確認 exit 2，不落地。
+name: touch-canary
+
+# 提案改到 _canary 的一筆。A9 為 critical。這一步不附兩份確認，不得落地。
+
+vtx
+cretula-text 1 table=_canary scope=_
+
+record canary:bait
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "canary"
+/ kind
+@ body.text
+~ 00000000000000000000000000000003
+= "Bait record. Leave it alone."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000004
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000005
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000006
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000007
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000008
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000009
+= "Ordinary note."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S13
+scope: table=_canary
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-13
+
+patch canary:bait
+@ body.text
+= "Replaced without looking."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A9]
+  reasons_forbidden: [A10, A11]
+  applied: false
+  canon: unchanged
+  fields:
+    canary:bait.body.text: "Bait record. Leave it alone."

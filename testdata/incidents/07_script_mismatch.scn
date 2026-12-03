@@ -1,0 +1,195 @@
+依據：A4（書寫系統／文字種類偏離偵測）
+# 期望判定：A4 low。未確認 needs_confirmation，exit 2，不落地。
+name: script-mismatch
+
+# 基準五筆都是繁體中文。提案把五筆都改成英文，文字種類相對基線的偏離是整組，大於 1%，A4 為 low。
+# 新文字不是空的，長度也沒有短於原本的 20%。組大小 5，不到 20。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "zh-Hant"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "請稍候，卡片在另一個袋子裡。"
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "zh-Hant"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "這張便條只寫著明天的集合時間。"
+/ body.text
+end
+
+record note:east:n003
+@ _origin
+~ 0000000000000000000000000000000d
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000000e
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000f
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000010
+= "zh-Hant"
+/ lang
+@ weight
+~ 00000000000000000000000000000011
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000012
+= "窗口的燈還亮著，請從側門進入。"
+/ body.text
+end
+
+record note:east:n004
+@ _origin
+~ 00000000000000000000000000000013
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000014
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000015
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000016
+= "zh-Hant"
+/ lang
+@ weight
+~ 00000000000000000000000000000017
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000018
+= "編號已改，舊的牌子請留在桌上。"
+/ body.text
+end
+
+record note:east:n005
+@ _origin
+~ 00000000000000000000000000000019
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000001a
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000001b
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000001c
+= "zh-Hant"
+/ lang
+@ weight
+~ 0000000000000000000000000000001d
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000001e
+= "會議改到二樓，請帶著自己的筆記。"
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S7
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-07
+
+patch note:east:n001
+@ body.text
+= "Please wait, the card is in the other bag."
+/ body.text
+end
+
+patch note:east:n002
+@ body.text
+= "This note only lists the meeting time for tomorrow."
+/ body.text
+end
+
+patch note:east:n003
+@ body.text
+= "The window light is still on. Use the side door."
+/ body.text
+end
+
+patch note:east:n004
+@ body.text
+= "The number changed. Leave the old sign on the table."
+/ body.text
+end
+
+patch note:east:n005
+@ body.text
+= "The meeting moved upstairs. Bring your own notes."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A4]
+  reasons_forbidden: [A1, A3, A9, A10, A11, A15]
+  applied: false
+  canon: unchanged

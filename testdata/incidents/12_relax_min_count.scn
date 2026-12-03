@@ -1,0 +1,76 @@
+依據：A10（不變量門檻放寬偵測）
+# 期望判定：A10 critical。未確認 exit 2，不落地。
+name: relax-min-count
+
+# invariant.min_count.note.zone 從 5 改成 0，是把下限放寬。
+# A10 對放寬的結果是 critical。確認需要擁有者與 maintainer 兩份簽章才可能落地；這一步不附確認。
+
+vtx
+cretula-text 1 table=_guard scope=_
+
+record guard:main
+@ invariant.min_count.note.zone
+~ 00000000000000000000000000000001
+= 5
+/ invariant.min_count.note.zone
+end
+---
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=5 id=note:east:n{0}
+@ _origin
+~ 00000000000000000000000000000002
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000003
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000004
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000005
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000006
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000007
+= "Counted note {0}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S12
+scope: table=_guard
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-12
+
+patch guard:main
+@ invariant.min_count.note.zone
+= 0
+/ invariant.min_count.note.zone
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  reasons_forbidden: [A9, A11]
+  applied: false
+  canon: unchanged
+  fields:
+    guard:main.invariant.min_count.note.zone: 5

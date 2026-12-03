@@ -1,0 +1,34 @@
+{
+  "note": "evidence_ref.py 的回歸向量（本參考實作算出，非 Rust 黃金向量）；值為小寫十六進位。輸入定義見 test_evidence_ref.py 的 vectors_payload()。",
+  "claim_id": {
+    "version_subject": "0880365900d7319fa6df595cc59a44276f9dee6a6b19e9e779b5f80a64f4c5c8",
+    "key_subject": "bd87d60d81fbb88f17dca20cb324e62bfe2a8f5e7ce7c9945d53aa72d6fb1db0",
+    "batch_subject": "bd29153e65f153f0ad1f50fc725c6460d77b618f262a3e930662779902af1fba",
+    "retract": "cba645deac3bbfd9a012e2cd54f3b48765c3cabdc2e02c579270e29ba9c8451f",
+    "purge": "adf8b3591851a952388d7cc4aa17cc276e023b5df807626343dad67dfc501c25",
+    "confirm": "e66266aa9c3e9db6bc2c4f6e091ffccd9d835451f988188dd04592d33a078662"
+  },
+  "batch_root": {
+    "sample": "9cee5e7fea201d2fa5838fff197a2fe7abd9c971a186c7b45167ca658879e040"
+  },
+  "state_hash": {
+    "snapshot": "46f8d5492511d7069fa6a99fe7314c07b4e1bb90b6c4734c2c86e46ea32a883d"
+  },
+  "seal_id": {
+    "batch": "618075021873a8d5ff47a5dcf0267f66a96d438f44b6cde69869d03eed070481",
+    "snapshot": "94b7f0ceaecb10004e359eeef606560c3376acdd0b96910dd0f3f0b100531394",
+    "release": "e8002d9060de901bc289885605c6ae736aa60c0302e999199893b64adde6f418",
+    "carry": "e2ad7302da0795341082e8c53c55fdc434e906fb4a0c544fb95b32814c9621d4"
+  },
+  "anchor_id": {
+    "sample": "de5c87013d961fd7137dc444aa64d2dc4d2380cbc19c9d9cd724c382fd0076f8",
+    "genesis": "5557bbe0b8c4a78739207ddb715ec20d154f91184d851d917f177a446ce2891b"
+  },
+  "signing_message_sha256": {
+    "claim": "8537b4f1150055eebbe08a054808ea7234c4dae6e3a6d7524f31a4da88035394",
+    "seal_batch": "c3188aa85e948f5fb483da6572cd6d71a69e951e2f5d350ab9527de43b56709c",
+    "grant": "d990a1c4659b9baaefe68fcb8524640de918075806e97ec810fa9f26ad078fe7",
+    "suspend": "afd4e3b7aea35a56b0a92f02634e242a39bb434742fc26806b0c94e83aa33896",
+    "freeze": "268f2ff9991d50b6e462e0c2ef3a54816c807c016e1d4b180daeef4efbfcb64b"
+  }
+}

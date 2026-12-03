@@ -1,0 +1,99 @@
+依據：撤銷語意核對與 A4 亂碼處理
+# 期望判定：語意相符則逐欄通過並允許。不相符則核對失敗，照一般規則 A4 拒絕，exit 4。
+name: semantic-mismatch
+
+# 符合撤銷語意的一支：逐欄退回，允許。
+# 不符合的一支：呼叫端交來的結果不是歸屬算出的值，而且帶進亂碼。照一般規則拒絕，確認不能放行。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "cafe note"
+/ body.text
+end
+---
+
+case semantic-match
+history
+write session=S note:east:n001 body.text "cafe note revised"
+write session=T note:east:n001 weight 9
+
+step 1
+actor: clerk-r
+session: R11
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: match
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  conflict: none
+  fields:
+    note:east:n001.body.text: "cafe note"
+    note:east:n001.weight: 9
+
+case semantic-mismatch
+history
+write session=S note:east:n001 body.text "cafe note revised"
+write session=T note:east:n001 weight 9
+
+step 1
+actor: clerk-r
+session: R11b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: mismatch
+# supplied_body.text 是呼叫端送進重算閘門的候選。引擎自己重算，核不對就走一般規則，field_check 是 fail，不是 per_field。
+confirm: owner
+supplied_body.text: "caf\u{00c3}\u{00a9} note"
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A4]
+  max_severity: high
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [A4]
+  field_check: fail
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001.body.text: "cafe note revised"
+    note:east:n001.weight: 9

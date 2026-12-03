@@ -1,0 +1,32 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ items[k=aaaaaaaaaaaa-1]
+~ c2000000000000000000000000000001
+= {}
+/ items[k=aaaaaaaaaaaa-1]
+@ items[k=aaaaaaaaaaaa-1].title
+= "t1"
+/ items[k=aaaaaaaaaaaa-1].title
+@ items[k=aaaaaaaaaaaa-1].url
+= "https://example.org/a"
+/ items[k=aaaaaaaaaaaa-1].url
+@ items[k=cccccccccccc-3]
+= {}
+/ items[k=cccccccccccc-3]
+@ items[k=cccccccccccc-3].title
+= "R"
+/ items[k=cccccccccccc-3].title
+@ items[k=cccccccccccc-3].url
+= "https://example.org/c"
+/ items[k=cccccccccccc-3].url
+@ items[k=bbbbbbbbbbbb-2]
+= {}
+/ items[k=bbbbbbbbbbbb-2]
+@ items[k=bbbbbbbbbbbb-2].title
+= "t2"
+/ items[k=bbbbbbbbbbbb-2].title
+@ items[k=bbbbbbbbbbbb-2].url
+= "https://example.org/b"
+/ items[k=bbbbbbbbbbbb-2].url
+end

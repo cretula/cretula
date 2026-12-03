@@ -1,0 +1,86 @@
+依據：預覽與落地快照一致性
+name: d2-preview-snapshot
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 3
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Keep the other fields."
+/ body.text
+end
+---
+
+case preview-then-apply
+step 1
+actor: clerk-1
+session: P18
+scope: zone=east
+grant: none
+action: propose
+mode: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=preview-snapshot
+
+patch note:east:n001
+@ body.text
+= "Only the body was patched."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001.body.text: "Keep the other fields."
+
+step 2
+actor: clerk-1
+session: P18
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=preview-snapshot
+
+patch note:east:n001
+@ body.text
+= "Only the body was patched."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  canon: changed
+  fields:
+    note:east:n001.kind: "note"
+    note:east:n001.weight: 3
+    note:east:n001.body.text: "Only the body was patched."

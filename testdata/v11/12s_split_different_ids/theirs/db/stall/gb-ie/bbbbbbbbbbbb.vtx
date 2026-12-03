@@ -1,0 +1,12 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s003
+@ _origin
+~ b0000000000000000000000000000007
+= "bbbbbbbbbbbb"
+/ _origin
+@ y
+~ c2000000000000000000000000000002
+= 2
+/ y
+end

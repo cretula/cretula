@@ -1,0 +1,104 @@
+依據：A1、A2、A15（分組刪減比例與發佈封印漂移）
+# 期望判定：A1、A2、A15，high。未確認 exit 2；擁有者逐項確認後 exit 0。
+name: delete-zone-fraction
+seal: start
+
+# 一組 20 筆刪掉 8 筆，剩下 12。12 < 20×0.7，A2 為 low。組沒有歸零。
+# A1 組內刪改 40% > 3% 且組 ≥ 20，為 low。分數 8×3×1 = 24，不到 400。
+# 相對發佈封印的累積刪改 40% > 10%，A15 為 high。
+# 最高嚴重度是 high。確認必須同時涵蓋 A1、A2、A15。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=20 id=note:east:n{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Zone note {000} remains listed."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-05
+
+vtp_repeat action=delete from=1 to=8 id=note:east:n{000} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2, A15]
+  reasons_forbidden: [A9, A10, A11]
+  confirm_acks: [A1, A2, A15]
+  applied: false
+  canon: unchanged
+
+step 2
+actor: clerk-1
+session: S5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A1, A2, A15]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 8
+    note.east.changed: 0
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-05
+
+vtp_repeat action=delete from=1 to=8 id=note:east:n{000} reason=duplicate
+---
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 0
+  reasons_required: [A1, A2, A15]
+  confirm_acks: [A1, A2, A15]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  fields:
+    note:east:n001: absent
+    note:east:n008: absent
+    note:east:n009: present
+    note:east:n020: present

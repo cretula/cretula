@@ -1,0 +1,132 @@
+依據：撤銷歸屬模型（刪除後重建與衝突）
+# 期望判定：S 刪除後 T 重建，撤銷保留 T 的筆並記衝突。
+name: delete-then-edit
+
+# S 刪掉 n001。T 用同一個 id 重建，並寫上自己的 title 與 weight。
+# 撤銷 S 時這是「刪除之後別人又寫過」：保留 T 的那一筆，並記存在性衝突。不得把 T 的筆刪掉。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000006
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000007
+= "Before the delete."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000008
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000009
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000a
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000b
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000c
+= 7
+/ weight
+@ body.text
+~ 0000000000000000000000000000000d
+= "Bystander note."
+/ body.text
+end
+---
+
+history
+delete session=S note:east:n001
+insert session=T note:east:n001
+@ kind
+~ 0000000000000000000000000000000e
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000f
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000010
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000011
+= 9
+/ weight
+@ title
+~ 00000000000000000000000000000012
+= "beta"
+/ title
+@ body.text
+~ 00000000000000000000000000000013
+= "Rebuilt by the other session."
+/ body.text
+end
+
+step 1
+actor: clerk-r
+session: R4
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  commit_seq:
+    "1": S
+    "2": T
+  attribution:
+    note:east:n001.exists: last_non_s=T seq=2 value_after=present
+  conflict: note:east:n001.exists
+  reverts:
+    session: S
+    by_session: R4
+  testimony: unchanged
+  grade:
+    note:east:n001: 0
+  fields:
+    note:east:n001: present
+    note:east:n001.title: "beta"
+    note:east:n001.weight: 9
+    note:east:n001.body.text: "Rebuilt by the other session."
+    note:east:n002.weight: 7

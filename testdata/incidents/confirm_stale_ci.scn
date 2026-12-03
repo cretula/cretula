@@ -1,0 +1,709 @@
+依據：預覽、確認綁定、CI 合併樹與待處理閘門
+# 期望判定：NoIntent 是 exit 4、Stale 是 exit 2。確認要綁各組 changed。無關合併仍有效；同筆、漏理由、新理由、超上限、同人、角色鍵則失效。重放待處理 exit 6。認領要有基準 maintainer 的確認。
+name: confirm-stale-ci
+feed: ci-merge-tree
+seal: start
+clock: frozen
+
+# 無 intent、Stale、確認仍有效或失效、同人、角色鍵。第 1 版沒有 AI 確認者，擁有者只在錨鏈，_actors 不放 owner。停權與凍結要有簽章區塊。
+# CI 擋下未確認的合併。第一父鏈重放列出待處理，擋住建包、封印、發佈。修正提交解除。
+# 合法對照允許落地，可發佈。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=200 id=note:east:n{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ title
+~ 00000000000000000000000000000006
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000007
+= "Listed note {000}."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=_actors scope=_
+
+record _actors:reviewer-role
+@ family
+~ 000000000000000000000000000000b1
+= "family-a"
+/ family
+@ role
+~ 000000000000000000000000000000b2
+= "reviewer"
+/ role
+@ keys[+]
+~ 000000000000000000000000000000b3
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxRzY5iGKGjjaR+0AIw8FgIFu0TujMDrF3rkRVIkIAl fixture-public"
+/ keys[+]
+@ since
+~ 000000000000000000000000000000b4
+= 1
+/ since
+end
+
+record clerk-1
+@ family
+~ 000000000000000000000000000000b5
+= "family-a"
+/ family
+@ role
+~ 000000000000000000000000000000b6
+= "author"
+/ role
+@ keys[+]
+~ 000000000000000000000000000000b7
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwXK5OtXlY79JMscOEkUDTDVGfvLv1NZOv4GWg0Z+K/ fixture-public"
+/ keys[+]
+@ since
+~ 000000000000000000000000000000b8
+= 1
+/ since
+end
+---
+
+case legal-control
+step 1
+actor: clerk-1
+session: C0
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-c0
+
+patch note:east:n020
+@ title
+= "beta"
+/ title
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  ci: pass
+  applied: true
+  publishable: ok
+  pack_seal_publish: ok
+  fields:
+    note:east:n020.title: "beta"
+    note:east:n001.title: "alpha"
+
+case no-intent
+step 1
+actor: clerk-1
+session: C1
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: absent
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-c1
+
+patch note:east:n020
+@ title
+= "beta"
+/ title
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [NoIntent]
+  applied: false
+  canon: unchanged
+
+case stale-base
+history
+write session=T note:east:n019 title "moved"
+
+step 1
+actor: clerk-1
+session: C2
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+expected_base: T0
+vtp:
+cretula-proposal 1 base=main instruction=task-c2
+
+patch note:east:n020
+@ title
+= "beta"
+/ title
+end
+---
+expect:
+  verdict: reject
+  exit: 2
+  reasons_required: [Stale]
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n020.title: "alpha"
+
+case confirm-survives-unrelated
+# 確認在無關合併之前簽（pre-merge 綁定），合併後重算的改動摘要不變，確認仍算數。
+# 清空 5 筆 body.text 後，這 5 筆其餘文字欄位完全相同，引擎依 A5 規則同時報出 A5，
+# 所以確認要認 [A3, A5] 才蓋滿全部理由。
+history
+write session=T note:east:n019 title "moved-aside"
+step 1
+actor: clerk-1
+session: C3
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A3, A5]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 5
+    note.east.inserted: 0
+  report_hash_seen: pre-merge
+  change_digest_seen: pre-merge
+unrelated_merge:
+  note:east:n019.title: "moved-aside"
+vtp:
+cretula-proposal 1 base=main instruction=task-c3
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 0
+  reasons_required: [A3]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  ci: pass
+
+case same-record-changed
+# 確認認 [A3, A5]，蓋滿全部理由，上限也夠；唯一不符的是同筆先被改過，
+# 重算的改動摘要和簽下的 pre-merge 不同，確認只因此不算。
+history
+write session=T note:east:n001 body.text "changed-before-confirm"
+step 1
+actor: clerk-1
+session: C4
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A3, A5]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 5
+    note.east.inserted: 0
+  report_hash_seen: pre-merge
+  change_digest_seen: pre-merge
+prior_merge_touches:
+  note:east:n001.body.text: "changed-before-confirm"
+vtp:
+cretula-proposal 1 base=main instruction=task-c4
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+
+case reason-missing
+step 1
+actor: clerk-1
+session: C5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: []
+  max_severity: low
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-c5
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+
+case reason-added
+# 確認在兩筆漂移合併之前簽（兩個綁定都是 pre-merge），認當時報告的 [A3, A5]，上限與改動摘要都對；
+# 合併後 A15 新出現，同一張確認只因漏認這個新理由而不算。
+history
+write session=T note:east:n018 title "drift-one"
+write session=T note:east:n019 title "drift-two"
+step 1
+actor: clerk-1
+session: C6
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A3, A5]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 5
+    note.east.inserted: 0
+  report_hash_seen: pre-merge
+  change_digest_seen: pre-merge
+vtp:
+cretula-proposal 1 base=main instruction=task-c6
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3, A15]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+
+case impact-over-cap
+# 確認認 [A3, A5]，蓋滿引擎出的全部理由（A5 的來由見 confirm-survives-unrelated），
+# 唯一不符的是 changed 上限 1 < 實際 5，拒絕原因必須是影響上限。
+step 1
+actor: clerk-1
+session: C7
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A3, A5]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 1
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-c7
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+
+case same-person
+# 基準 _actors 有 clerk-1 自己的角色鍵，確認用這把鍵簽。簽的人就是提案者，所以是 confirm-self，不算數。
+step 1
+actor: clerk-1
+session: C8
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: key:clerk-1
+confirmation:
+  kind: confirm
+  subject: change
+  signer: clerk-1
+  reasons_acked: [A3]
+  max_severity: low
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-c8
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+
+case same-family
+# 基準裡有一把角色鍵，家族與提案者相同。第 1 版角色鍵不能確認。擁有者不從 _actors 來。
+step 1
+actor: clerk-1
+family: family-a
+session: C9
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: _actors:reviewer-role
+  signer_family: family-a
+  key: baseline
+  reasons_acked: [A1, A2, A15]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 80
+    note.east.changed: 0
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-c9
+
+vtp_repeat action=delete from=1 to=80 id=note:east:n{000} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2, A15]
+  confirm_counts: false
+  role_gate: reviewer
+  key_lookup_during: present
+  applied: false
+  canon: unchanged
+
+case suspend-while-main-moves
+history
+write session=T note:east:n019 title "moved"
+
+step 1
+actor: maintainer-1
+session: C10
+scope: none
+grant: none
+action: suspend
+target: T
+mode: apply
+intent: tighten
+confirm: maintainer
+confirmation:
+  kind: suspend
+  sig: suspend-sig
+  signer: maintainer
+  subject: session
+  target: T
+  by: C10
+  reason: hold
+  reasons_acked: []
+  max_severity: low
+  impact_bounds_seen:
+    _suspends._.removed: 0
+    _suspends._.changed: 0
+    _suspends._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [Stale]
+  applied: true
+  fields:
+    note:east:n019.title: "moved"
+
+case suspended-proposal
+history
+suspend session=maintainer-1 target=S
+
+step 1
+actor: clerk-1
+session: S
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-c11
+
+patch note:east:n020
+@ title
+= "beta"
+/ title
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [Suspended]
+  applied: false
+  canon: unchanged
+
+case freeze-blocks
+step 1
+actor: maintainer-1
+session: C12
+scope: none
+grant: none
+action: freeze
+mode: apply
+intent: tighten
+confirm: maintainer
+confirmation:
+  kind: freeze
+  sig: freeze-sig
+  signer: maintainer
+  reason: hold
+  freeze_epoch: 0
+  reasons_acked: []
+  max_severity: low
+  impact_bounds_seen:
+    _guard._.removed: 0
+    _guard._.changed: 1
+    _guard._.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+
+step 2
+actor: clerk-1
+session: C12b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-c12
+
+patch note:east:n020
+@ title
+= "beta"
+/ title
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [Frozen]
+  applied: false
+  fields:
+    note:east:n020.title: "alpha"
+
+case unfreeze-critical
+history
+freeze session=maintainer-1
+
+step 1
+actor: clerk-1
+session: C13
+scope: none
+grant: none
+action: unfreeze
+mode: apply
+intent: preview
+confirm: none
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  applied: false
+
+case ci-blocks-merge
+step 1
+actor: clerk-1
+session: C14
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-c14
+
+vtp_repeat action=patch from=1 to=5 id=note:east:n{000}
+@ body.text
+= ""
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  ci: fail
+  applied: false
+  canon: unchanged
+  publishable: ok
+
+case replay-pending-then-fix
+step 1
+actor: clerk-1
+session: none
+scope: none
+grant: none
+action: load_git
+mode: apply
+git_commit: c0ffee0000000000000000000000000000000002
+session_file: absent
+changed: note:east:n018.body.text = "Landed without a session file."
+expect:
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 6
+  reasons_required: [A13, Unattributed]
+  pending: [Unattributed]
+  applied: true
+  publishable: blocked
+  pack_seal_publish: blocked
+  session_actor: unattributed
+  fields:
+    note:east:n018.body.text: "Landed without a session file."
+  attribution:
+    note:east:n018.body.text: last_non_s=unattributed seq=1 value_after="Landed without a session file."
+
+step 2
+actor: clerk-1
+session: C15
+scope: zone=east
+grant: none
+action: attribute
+mode: apply
+intent: preview
+confirm: maintainer
+adopts:
+  - from: unattributed
+    kind: write
+    table: note
+    id: note:east:n018
+    field: body.text
+    to: C15
+    by: C15
+    reason: ""
+confirmation:
+  kind: confirm
+  subject: adopt
+  signer: maintainer
+  adopt_ids: [note:east:n018.body.text]
+  reasons_acked: []
+  max_severity: low
+  impact_bounds_seen:
+    _adopts._.removed: 0
+    _adopts._.changed: 0
+    _adopts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  exit: 0
+  confirm_counts: true
+  pending: []
+  applied: true
+  publishable: ok
+  pack_seal_publish: ok
+  ci: pass

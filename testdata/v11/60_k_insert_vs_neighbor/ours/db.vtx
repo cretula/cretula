@@ -1,0 +1,23 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ items[k=111111111111-1]
+~ a1000000000000000000000000000001
+= {}
+/ items[k=111111111111-1]
+@ items[k=111111111111-1].url
+= "https://example.org/a"
+/ items[k=111111111111-1].url
+@ items[k=111111111111-1].note
+= "n1"
+/ items[k=111111111111-1].note
+@ items[k=222222222222-2]
+= {}
+/ items[k=222222222222-2]
+@ items[k=222222222222-2].url
+= "https://example.org/b"
+/ items[k=222222222222-2].url
+@ items[k=222222222222-2].note
+= "n0"
+/ items[k=222222222222-2].note
+end

@@ -1,0 +1,105 @@
+依據：A2（小分組驟降偵測）
+# 期望判定：只有 A2 low。組未滿 20。未確認 exit 2，不落地。
+name: small-group-drop
+seal: start
+
+# 一組 10 筆，不到 20，刪掉 4 筆，剩下 6。6 < 10×0.7，A2 為 low，沒有歸零。
+# 分數 4×3 = 12，不到 400。組不到 20，A1 的組比例與 A15 都不算。
+# 漏掉 A2 時這一步會變成允許。確認必須涵蓋 A2。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=10 id=note:east:n{00}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Small group note {00}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: SA2
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-a2
+
+vtp_repeat action=delete from=1 to=4 id=note:east:n{00} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A2]
+  reasons_forbidden: [A1, A9, A10, A11, A15]
+  confirm_acks: [A2]
+  applied: false
+  canon: unchanged
+
+case no-scope-confirmed
+# 工作階段沒有 scope 也沒有憑證：依預設越界規則直接是 A12 low（FORMAT.md 第 6 節）。A2 與 A12 都簽，maintainer 一人確認即可落地。
+step 1
+actor: clerk-1
+session: SA2b
+scope: none
+grant: none
+action: propose
+mode: apply
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A2, A12]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 4
+    note.east.changed: 0
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-a2b
+
+vtp_repeat action=delete from=1 to=4 id=note:east:n{00} reason=duplicate
+---
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 0
+  reasons_required: [A2, A12]
+  reasons_forbidden: [A1, A9, A10, A11, A15]
+  confirm_acks: [A2, A12]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  fields:
+    note:east:n01: absent
+    note:east:n04: absent
+    note:east:n05: present

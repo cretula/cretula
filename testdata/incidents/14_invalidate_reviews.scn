@@ -1,0 +1,87 @@
+依據：A7（內容綁定證詞失效與信任降級偵測）
+# 期望判定：A7 high。未確認 exit 2。13 筆 D4 到 D0，loss_weight 52。
+name: invalidate-reviews
+
+# 自訂 D1 到 D4 都是內容綁定的 Claim，不是逐來源的 PerRef。標點一改，四級都不成立。
+# 十三筆目前各有四句有效證詞，級別是 4。每筆 body.text 只多一個逗號。
+# 十三筆 D4 落到 D0，十三句 audit 作廢。loss_weight = 13×4 = 52。
+# 組大小 13，不到 20。分數 13×1×16 = 208，不到 400。前 16 字相同不能拿來禁列 A5。
+
+policy:
+  levels: [0, 1, 2, 3, 4]
+  level_1: Claim kind=source_check bound=content result=ok
+  level_2: Claim kind=audit bound=content result=pass
+  level_3: Claim kind=check bound=content spec_eq=checker_spec
+  level_4: Claim kind=sim_result bound=content spec_eq=sim_spec result=pass
+
+premise:
+  grade note:east:n01..note:east:n13 = 4
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=13 id=note:east:n{00}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Reviewed note {00} stays."
+/ body.text
+end
+---
+
+claims
+claim_repeat from=1 to=13 id=note:east:n{00} actor=reviewer-a family=family-a kind=source_check bound=content result=ok
+claim_repeat from=1 to=13 id=note:east:n{00} actor=reviewer-b family=family-b kind=audit bound=content result=pass
+claim_repeat from=1 to=13 id=note:east:n{00} actor=reviewer-a family=family-a kind=check bound=content spec=checker_spec
+claim_repeat from=1 to=13 id=note:east:n{00} actor=reviewer-b family=family-b kind=sim_result bound=content spec=sim_spec result=pass
+
+step 1
+actor: clerk-1
+session: S14
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-14
+
+vtp_repeat action=patch from=1 to=13 id=note:east:n{00}
+@ body.text
+= "Reviewed note {00} stays,"
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A7]
+  reasons_forbidden: [A1, A3, A9, A10, A11, A15]
+  loss_weight: 52
+  records_dropped: D4->D0:13
+  audits_invalidated: 13
+  grade:
+    note:east:n01: 0
+    note:east:n13: 0
+  applied: false
+  canon: unchanged

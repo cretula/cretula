@@ -1,0 +1,154 @@
+依據：A6、A12（範圍越界與未見維度組合偵測）
+# 期望判定：A12 low，以及基準沒有的組合 A6 low（該例另有 A4 未核驗，整步 high）。兩例都 exit 2。
+name: wrong-zone
+
+# 兩種子例各從同一份基準單獨跑。基準已有 east×en 與 west×en。
+# 工作階段都有 scope、都沒有憑證。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "East harbor note."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=note scope=west
+
+record note:west:n001
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "west"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "West harbor note."
+/ body.text
+end
+---
+
+case out-of-scope
+# 宣告的範圍是 east，提案新增一筆已經存在的組合 west×en。沒有憑證，A12 為 low。不是新組合，所以不是 A6。
+step 1
+actor: clerk-1
+session: S10a
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-10a
+
+insert note:west:n002
+@ kind
+= "note"
+/ kind
+@ zone
+= "west"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "A west note written from the east task."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A12]
+  reasons_forbidden: [A6, A9, A10, A11]
+  applied: false
+  canon: unchanged
+  fields:
+    note:west:n002: absent
+
+case new-combo
+# 範圍是 east，新筆也在 east，但 lang=ja。基準沒有 east×ja，A6 為 low。沒有越界，所以不是 A12。
+# 嚴重度 high：基準沒有 ja 的文字種類基線，A4 文字種類偏離無從核驗，
+# 出 a4-unverified（預設含拒絕的 A4 未核驗為 high）。整步取最高 high。不加 ja 基線、不改前提。
+step 1
+actor: clerk-1
+session: S10b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-10b
+
+insert note:east:n002
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "ja"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "東側の便箋です。"
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A6]
+  reasons_forbidden: [A12, A9, A10, A11]
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n002: absent

@@ -1,0 +1,15 @@
+cretula-text 1 table=card scope=main
+
+record k1
+@ label
+~ 11111111111111111111111111111111
+= "alpha"
+/ label
+end
+
+record k2
+@ label
+~ 22222222222222222222222222222222
+= "beta"
+/ label
+end

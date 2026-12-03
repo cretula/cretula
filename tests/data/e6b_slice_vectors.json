@@ -1,0 +1,10 @@
+{
+  "domain": "cretula/v1/release-profile",
+  "nul_terminated": true,
+  "top_keys": ["version", "tree", "tables"],
+  "table_keys": ["name", "schema_version", "columns", "cut_prefixes", "cut_fields"],
+  "note": "合成／待驗",
+  "slcw_max": 65536,
+  "formal_minor": 1,
+  "empty_level_root": "f22c64ed33bfb68a3292daf9833f8ed3ddc84c528501360a121cdb42c2908ae7"
+}

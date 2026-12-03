@@ -1,0 +1,156 @@
+依據：撤銷歸屬模型（同值寫入與等值元素）
+# 期望判定：同值回寫留在 1。無效寫入退回 0。兩個等值元素按元素鍵分開。
+name: same-value-rewrite
+
+# 同值回寫仍是寫入：T 寫成 2 再寫回 1，撤銷 S 留在 1，不得退回 0。
+# 同值到同值不是寫入。兩個值相同的元素依元素鍵分開歸屬。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ marks[k=aaaaaaaaaaaa-1]
+~ 00000000000000000000000000000006
+= {}
+/ marks[k=aaaaaaaaaaaa-1]
+@ marks[k=aaaaaaaaaaaa-1].n
+= 0
+/ marks[k=aaaaaaaaaaaa-1].n
+@ marks[k=aaaaaaaaaaaa-2]
+= {}
+/ marks[k=aaaaaaaaaaaa-2]
+@ marks[k=aaaaaaaaaaaa-2].n
+= 0
+/ marks[k=aaaaaaaaaaaa-2].n
+@ body.text
+~ 00000000000000000000000000000007
+= "Same value rewrite."
+/ body.text
+end
+---
+
+case scalar-and-one-element
+history
+write session=S note:east:n001 weight 1
+write session=S note:east:n001 marks[k=aaaaaaaaaaaa-1].n 1
+write session=T note:east:n001 weight 2
+write session=T note:east:n001 marks[k=aaaaaaaaaaaa-1].n 2
+write session=T note:east:n001 weight 1
+write session=T note:east:n001 marks[k=aaaaaaaaaaaa-1].n 1
+
+step 1
+actor: clerk-r
+session: R3
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  commit_seq:
+    "1": S
+    "2": S
+    "3": T
+    "4": T
+    "5": T
+    "6": T
+  attribution:
+    note:east:n001.weight: last_non_s=T seq=5 value_after=1
+    note:east:n001.marks[k=aaaaaaaaaaaa-1].n: last_non_s=T seq=6 value_after=1
+  conflict: note:east:n001.weight
+  conflict: note:east:n001.marks[k=aaaaaaaaaaaa-1].n
+  reverts:
+    session: S
+    by_session: R3
+  testimony: unchanged
+  grade:
+    note:east:n001: 0
+  fields:
+    note:east:n001: present
+    note:east:n001.weight: 1
+    note:east:n001.marks[k=aaaaaaaaaaaa-1].n: 1
+
+case no-op-write
+# T 把 1 再寫成 1。前後相同，不是 FieldWrites。撤銷 S 退回 0，沒有衝突。
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 1
+
+step 1
+actor: clerk-r
+session: R3b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  conflict: none
+  fields:
+    note:east:n001.weight: 0
+
+case two-equal-elements
+# 兩個元素都被 S 寫成 1。T 只對第一個元素做 1→2→1。身分是元素鍵。
+# 撤銷後第一個留 1 並記衝突，第二個退回 0，不得因為值一度相同就當成同一個元素。
+history
+write session=S note:east:n001 marks[k=aaaaaaaaaaaa-1].n 1
+write session=S note:east:n001 marks[k=aaaaaaaaaaaa-2].n 1
+write session=T note:east:n001 marks[k=aaaaaaaaaaaa-1].n 2
+write session=T note:east:n001 marks[k=aaaaaaaaaaaa-1].n 1
+
+step 1
+actor: clerk-r
+session: R3c
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  attribution:
+    note:east:n001.marks[k=aaaaaaaaaaaa-1].n: last_non_s=T seq=4 value_after=1
+  conflict: note:east:n001.marks[k=aaaaaaaaaaaa-1].n
+  fields:
+    note:east:n001.marks[k=aaaaaaaaaaaa-1].n: 1
+    note:east:n001.marks[k=aaaaaaaaaaaa-2].n: 0

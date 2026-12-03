@@ -1,0 +1,15 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ x
+~ b0000000000000000000000000000001
+= "x0"
+/ x
+@ body.text
+~ c2000000000000000000000000000002
+=|
+| backslash \\ stays
+| carriage \r here
+| quote " \u{0009} END
+/ body.text
+end

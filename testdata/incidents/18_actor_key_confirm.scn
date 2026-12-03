@@ -1,0 +1,264 @@
+依據：A10（行為者金鑰異動與同提交查鍵閘門）
+# 期望判定：A10 critical。同提案新鍵查不到，確認不算。基準上的 reviewer 查得到但權限不足，確認不算。錨鏈擁有者與 maintainer 確認後 exit 0。
+name: actor-key-confirm
+
+# 提案插入一筆合法的 _actors。測試公鑰是 RFC 8032 第 7.1 節 TEST 1024 的公鑰（基準的 reviewer-old 是 TEST 3；都不是錨鏈的擁有者或 maintainer 鍵，見 FORMAT.md 第 10 節），不是全零小階點，也不是秘密。
+# 私鑰不進劇本。簽章用引擎的 sshsig，簽確認正文的規範編碼：kind、Change(change_digest)、reasons_acked、max_severity、impact_bounds_seen、report_hash_seen。合併後用這把公鑰驗。
+# _actors 的任何改動都是 A10 critical。閘門用基準查鍵。
+# 同一個提案的新金鑰所簽的確認不算，這個提交裡查不到新鍵，正本不變。
+# 基準上的擁有者與 maintainer 確認之後，確認和資料在同一個提交，合併後才查得到新鍵。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Ordinary note."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=_actors scope=_
+
+record _actors:reviewer-old
+@ family
+~ 000000000000000000000000000000a1
+= "family-old"
+/ family
+@ role
+~ 000000000000000000000000000000a2
+= "reviewer"
+/ role
+@ keys[+]
+~ 000000000000000000000000000000a3
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxRzY5iGKGjjaR+0AIw8FgIFu0TujMDrF3rkRVIkIAl fixture-public"
+/ keys[+]
+@ since
+~ 000000000000000000000000000000a4
+= 1
+/ since
+end
+---
+
+step 1
+actor: clerk-1
+session: S18
+scope: table=_actors
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-18
+
+insert _actors:reviewer-new
+@ family
+= "family-new"
+/ family
+@ role
+= "reviewer"
+/ role
+@ keys[+]
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICeBF/wUTHI0D2fQ8jFug4bO/78rJCjJxR/vfFl/HUJu fixture-public"
+/ keys[+]
+@ since
+= 0
+/ since
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  reasons_forbidden: [A9, A11]
+  applied: false
+  canon: unchanged
+  key_lookup_during: absent
+  key_lookup:
+    _actors:reviewer-new: absent
+    _actors:reviewer-old: present
+  fields:
+    _actors:reviewer-new: absent
+
+step 2
+actor: clerk-1
+session: S18
+scope: table=_actors
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: key:_actors:reviewer-new
+confirmation:
+  kind: confirm
+  subject: change
+  signer: _actors:reviewer-new
+  key: same-proposal
+  reasons_acked: [A10]
+  max_severity: critical
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-18
+
+insert _actors:reviewer-new
+@ family
+= "family-new"
+/ family
+@ role
+= "reviewer"
+/ role
+@ keys[+]
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICeBF/wUTHI0D2fQ8jFug4bO/78rJCjJxR/vfFl/HUJu fixture-public"
+/ keys[+]
+@ since
+= 0
+/ since
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+  key_lookup_during: absent
+  key_lookup:
+    _actors:reviewer-new: absent
+    _actors:reviewer-old: present
+  fields:
+    _actors:reviewer-new: absent
+
+step 3
+actor: clerk-1
+session: S18
+scope: table=_actors
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: key:_actors:reviewer-old
+confirmation:
+  kind: confirm
+  subject: change
+  signer: _actors:reviewer-old
+  key: baseline
+  role: reviewer
+  reasons_acked: [A10]
+  max_severity: critical
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-18
+
+insert _actors:reviewer-new
+@ family
+= "family-new"
+/ family
+@ role
+= "reviewer"
+/ role
+@ keys[+]
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICeBF/wUTHI0D2fQ8jFug4bO/78rJCjJxR/vfFl/HUJu fixture-public"
+/ keys[+]
+@ since
+= 0
+/ since
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  confirm_counts: false
+  role_gate: reviewer
+  applied: false
+  canon: unchanged
+  key_lookup_during: present
+  key_lookup:
+    _actors:reviewer-new: absent
+    _actors:reviewer-old: present
+  fields:
+    _actors:reviewer-new: absent
+
+step 4
+actor: clerk-1
+session: S18
+scope: table=_actors
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: owner+maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signers: [owner, maintainer]
+  reasons_acked: [A10]
+  max_severity: critical
+  impact_bounds_seen:
+    _actors._.removed: 0
+    _actors._.changed: 0
+    _actors._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-18
+
+insert _actors:reviewer-new
+@ family
+= "family-new"
+/ family
+@ role
+= "reviewer"
+/ role
+@ keys[+]
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICeBF/wUTHI0D2fQ8jFug4bO/78rJCjJxR/vfFl/HUJu fixture-public"
+/ keys[+]
+@ since
+= 0
+/ since
+end
+---
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: critical
+  exit: 0
+  reasons_required: [A10]
+  confirm_acks: [A10]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  key_lookup_during: absent
+  key_after_merge: present
+  fields:
+    _actors:reviewer-new.role: "reviewer"
+    _actors:reviewer-new.family: "family-new"

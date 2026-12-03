@@ -1,0 +1,142 @@
+依據：A2、A15（合併樹累積漂移偵測）
+# 期望判定：第一個 PR 允許。第二個 PR 的 A15 low；未確認 exit 2；確認正文綁定後 exit 0。
+name: cumulative-drift
+feed: ci-merge-tree
+seal: start
+clock: frozen
+
+# 發佈封印等於起始快照，這一組有 100 筆。A2 的 p 初值 0.3，驟降要剩下不到七成。
+# 覆蓋組數變少這一支本批停用。第二個 PR 在第一個 PR 已合併的 CI 合併樹上判。
+# 第一個 PR 刪 2 筆，剩下 98，不是驟降，也沒有歸零。組比例 2% 不大於 3%，分數 6。A15 累積 2% 不大於 3%。允許並落地。
+# 第二個 PR 再刪 2 筆。它自己是 2/98，約 2.0%，A1 不觸發；剩下 96，仍不是驟降。
+# 相對封印的累積刪改是 4/100 = 4%，大於 3%、不大於 10%，A15 為 low。maintainer 確認後才合併。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=100 id=note:east:n{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Listed note {000}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: P1
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-17a
+
+delete note:east:n001 reason=duplicate
+end
+
+delete note:east:n002 reason=duplicate
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [A1, A2, A15]
+  applied: true
+  fields:
+    note:east:n001: absent
+    note:east:n002: absent
+    note:east:n003: present
+
+step 2
+actor: clerk-2
+session: P2
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-17
+
+delete note:east:n003 reason=duplicate
+end
+
+delete note:east:n004 reason=duplicate
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A15]
+  reasons_forbidden: [A1, A2, A9, A10, A11]
+  applied: false
+
+step 3
+actor: clerk-2
+session: P2
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signer: maintainer
+  reasons_acked: [A15]
+  max_severity: low
+  impact_bounds_seen:
+    note.east.removed: 4
+    note.east.changed: 4
+    note.east.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+vtp:
+cretula-proposal 1 base=main instruction=task-17
+
+delete note:east:n003 reason=duplicate
+end
+
+delete note:east:n004 reason=duplicate
+end
+---
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 0
+  reasons_required: [A15]
+  confirm_acks: [A15]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  fields:
+    note:east:n001: absent
+    note:east:n002: absent
+    note:east:n003: absent
+    note:east:n004: absent
+    note:east:n005: present
+    note:east:n100: present

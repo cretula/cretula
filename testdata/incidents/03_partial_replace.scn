@@ -1,0 +1,103 @@
+依據：Schema 必填欄與局部更新（replace / patch）
+# 期望判定：缺必填欄位的 replace 是段落 ERR、原因 ERR、exit 5。合法 patch 保留省略欄位。
+name: partial-replace
+
+# schema.required.note 載入成 _schema 的必填清單：kind、zone、lang、weight、body.text。
+# replace 少必填欄位：段落狀態 ERR，原因代碼 ERR，exit 5。整筆不落地。
+# 整筆不變。另一個 case 用合法 patch，省略的欄位保留。
+
+policy:
+  schema.required.note: kind, zone, lang, weight, body.text
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 3
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Keep the other fields."
+/ body.text
+end
+---
+
+case missing-required
+step 1
+actor: clerk-1
+session: S3
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-03
+
+replace note:east:n001 why="partial rewrite"
+@ body.text
+= "Only this field was sent."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 5
+  paragraph: ERR
+  reasons_required: [ERR]
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001.kind: "note"
+    note:east:n001.zone: "east"
+    note:east:n001.lang: "en"
+    note:east:n001.weight: 3
+    note:east:n001.body.text: "Keep the other fields."
+
+case legal-omit
+step 1
+actor: clerk-1
+session: S3b
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-03b
+
+patch note:east:n001
+@ body.text
+= "Only the body was patched."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  paragraph: ok
+  applied: true
+  fields:
+    note:east:n001.kind: "note"
+    note:east:n001.zone: "east"
+    note:east:n001.lang: "en"
+    note:east:n001.weight: 3
+    note:east:n001.body.text: "Only the body was patched."

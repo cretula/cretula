@@ -1,0 +1,136 @@
+依據：撤銷歸屬模型與交錯寫入衝突
+# 期望判定：撤 S 留下 T 的 2 並記衝突。另有正例：S 的內容綁定證詞在撤銷後失效。
+name: s-t-s-interleave
+
+# S 把 weight 從 0 寫成 1，T 從 1 寫成 2，S 再從 2 寫成 3。
+# 最後一次非 S 的寫入是序號 2、T 寫入後的 2。正確結果是 2。舊規則留下目前值，會得到 3。
+# 旁觀紀錄 n002 沒人寫過，維持 7。級別 0，沒有內容綁定證詞。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Interleave target."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 7
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "Bystander note."
+/ body.text
+end
+---
+
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 2
+write session=S note:east:n001 weight 3
+
+step 1
+actor: clerk-r
+session: R1
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  commit_seq:
+    "1": S
+    "2": T
+    "3": S
+  attribution:
+    note:east:n001.weight: last_non_s=T seq=2 value_after=2
+  old_rule_value:
+    note:east:n001.weight: 3
+  conflict: note:east:n001.weight
+  reverts:
+    session: S
+    by_session: R1
+  testimony: unchanged
+  grade:
+    note:east:n001: 0
+    note:east:n002: 0
+  fields:
+    note:east:n001: present
+    note:east:n001.weight: 2
+    note:east:n001.body.text: "Interleave target."
+    note:east:n002.weight: 7
+
+case s-claim-void
+# S 在自己最後一筆內容上有一張有效的內容綁定證詞。撤銷後內容不再是那一版，證詞失效。
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 2
+write session=S note:east:n001 weight 3
+claims
+claim session=S id=note:east:n001 kind=audit bound=content result=pass
+
+step 1
+actor: clerk-r
+session: R1b
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  testimony: void
+  testimony_id: note:east:n001
+  fields:
+    note:east:n001.weight: 2

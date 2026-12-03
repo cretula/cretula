@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs:
+#   actions/checkout v7.0.1           3d3c42e5aac5ba805825da76410c181273ba90b1
+#   dtolnay/rust-toolchain 1.97.0     fa51344246423bb1896f389ae2a83b9784ddb363
+#     (head of the action's 1.97.0 branch; installs Rust 1.97.0, the channel
+#     in rust-toolchain.toml)
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+        features:
+          - ""
+          # The test roots that build stores through the low-level API
+          # declare `required-features = ["raw"]` (Cargo.toml).
+          - "--features raw"
+          - "--no-default-features --features raw"
+          # The device install entry point and its directory tests.
+          - "--features raw,install"
+          - "--features raw,accel"
+          - "--features raw,accel,fault-injection"
+    name: test (${{ matrix.os }}, ${{ matrix.features || 'default' }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+        with:
+          components: clippy
+      # Writing a store needs the operating system's random source, which the
+      # engine reads on Unix only; on Windows the tests are built, not run.
+      - name: Tests
+        if: runner.os != 'Windows'
+        run: cargo test --release ${{ matrix.features }}
+      - name: Build tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release --no-run ${{ matrix.features }}
+      - name: Clippy
+        if: runner.os != 'Windows'
+        run: cargo clippy --release --all-targets ${{ matrix.features }} -- -D warnings
+      # Many tests are Unix-only, so their helpers look unused on Windows.
+      - name: Clippy (Windows, library and binary)
+        if: runner.os == 'Windows'
+        run: cargo clippy --release --lib --bins ${{ matrix.features }} -- -D warnings
+
+  # What each feature build can reach, checked from outside by the
+  # `agent_check` crate (compile_fail doc tests per cell).
+  agent-boundary:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: What each build reaches (compile_fail doc tests per cell)
+        working-directory: agent_check
+        run: |
+          cargo test --release --doc
+          for cell in store admin raw admin,raw install; do
+            cargo test --release --doc --no-default-features --features "$cell"
+          done
+      - name: An agent build with the installer stops with its own error
+        run: |
+          if cargo check --no-default-features --features agent,install 2> agent-install.txt; then
+            echo "agent,install built"; exit 1
+          fi
+          cat agent-install.txt
+          grep -F 'an agent build does not install packs: enable `agent` without `install`' agent-install.txt
+      - name: Clippy (agent library)
+        run: cargo clippy --release --no-default-features --features agent --lib -- -D warnings

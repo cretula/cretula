@@ -1,0 +1,101 @@
+依據：撤銷降級例外（A9 維持 critical）
+# 期望判定：A9 維持 critical。單簽即使 max_severity 是 critical 也不落地。兩個不同簽者才 exit 0。
+name: revert-canary-stays-critical
+
+# S 改過誘餌。撤銷語意成立時，別的 critical 會降成 high，A9 仍是 critical。
+# 只有擁有者不算數。擁有者與 maintainer 兩份確認後才落地，誘餌回到改之前。
+
+vtx
+cretula-text 1 table=_canary scope=_
+
+record canary:bait
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "canary"
+/ kind
+@ body.text
+~ 00000000000000000000000000000003
+= "Bait record. Leave it alone."
+/ body.text
+end
+---
+
+history
+write session=S canary:bait body.text "Bait record. Touched."
+
+case owner-alone
+step 1
+actor: clerk-r
+session: R10
+scope: table=_canary
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: match
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A9]
+  max_severity: critical
+  impact_bounds_seen:
+    _canary._.removed: 0
+    _canary._.changed: 1
+    _canary._.inserted: 0
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A9]
+  confirm_counts: false
+  applied: false
+  canon: unchanged
+  fields:
+    canary:bait.body.text: "Bait record. Touched."
+
+case both-signatures
+step 1
+actor: clerk-r
+session: R10
+scope: table=_canary
+grant: none
+action: revert_session
+target: S
+mode: apply
+semantic: match
+confirm: owner+maintainer
+confirmation:
+  kind: confirm
+  subject: change
+  signers: [owner, maintainer]
+  reasons_acked: [A9]
+  max_severity: critical
+  impact_bounds_seen:
+    _canary._.removed: 0
+    _canary._.changed: 1
+    _canary._.inserted: 0
+    _reverts._.removed: 0
+    _reverts._.changed: 0
+    _reverts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: critical
+  exit: 0
+  reasons_required: [A9]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  revert_commit: new
+  fields:
+    canary:bait.body.text: "Bait record. Leave it alone."

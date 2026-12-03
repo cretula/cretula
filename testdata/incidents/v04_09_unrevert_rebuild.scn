@@ -1,0 +1,181 @@
+依據：反撤銷、A10 降級與 Git 重建一致性
+# 期望判定：反撤銷的 A10 經撤銷降級規則降成 high。刪掉 S 的舊標記，並新增撤銷 R9 的標記。再次撤 S 留下 2。
+name: unrevert-rebuild
+
+# 先撤銷 S，留下 T 的 2，並寫一筆 _reverts。
+# 再撤銷那次撤銷會刪掉「R9 撤 S」那筆，並新增「R9b 撤 R9」那筆。放寬的 A10 原是 critical，語意相符時降成 high。擁有者一人確認即可。
+# 反撤銷還原出的 3 歸回 S，所以 3 不是非 S 寫入。R9 寫下的 2 仍算執行者 R9 的寫入。再次撤 S 留下 2，最後一次非 S 是 R9 序號 4。
+# git 重建後再撤一次，標記與證詞和主序列相同。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Target."
+/ body.text
+end
+---
+
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 2
+write session=S note:east:n001 weight 3
+
+step 1
+actor: clerk-r
+session: R9
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  old_rule_value:
+    note:east:n001.weight: 3
+  reverts:
+    session: S
+    by_session: R9
+  fields:
+    note:east:n001.weight: 2
+
+step 2
+actor: clerk-r
+session: R9b
+scope: zone=east
+grant: none
+action: revert_session
+target: R9
+mode: apply
+confirm: none
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A10]
+  severity_before_cap: critical
+  applied: false
+  fields:
+    note:east:n001.weight: 2
+
+step 3
+actor: clerk-r
+session: R9b
+scope: zone=east
+grant: none
+action: revert_session
+target: R9
+mode: apply
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A10]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 0
+    note.east.changed: 1
+    note.east.inserted: 0
+    _reverts._.removed: 1
+    _reverts._.changed: 0
+    _reverts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 0
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  revert_commit: new
+  write_session:
+    note:east:n001.weight: S
+  reverts:
+    session: R9
+    by_session: R9b
+  reverts_removed:
+    session: S
+  testimony: unchanged
+  fields:
+    note:east:n001.weight: 3
+
+step 4
+actor: clerk-r
+session: R9c
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  replay_control: skip-S
+  attribution:
+    note:east:n001.weight: last_non_s=R9 seq=4 value_after=2
+  conflict: note:east:n001.weight
+  fields:
+    note:east:n001.weight: 2
+
+case rebuild
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 2
+write session=S note:east:n001 weight 3
+
+step 1
+actor: clerk-r
+session: R9d
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+replay_from: git-rebuild
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  replay_control: skip-S
+  old_rule_value:
+    note:east:n001.weight: 3
+  reverts:
+    session: S
+    by_session: R9d
+  testimony: unchanged
+  fields:
+    note:east:n001.weight: 2

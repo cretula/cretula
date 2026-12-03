@@ -1,0 +1,271 @@
+{
+  "meta": {
+    "module": "versions_ref",
+    "spec": "version history wire format",
+    "hash": "SHA-256，網域字串見參考實作",
+    "note": "nonce／時間／工作階段全部固定（實際系統的 nonce 是 OS 亂數）；驗法：照 meta 裡的網域字串重算每一個雜湊。"
+  },
+  "u64_inverted": {
+    "1": "fffffffffffffffe",
+    "2": "fffffffffffffffd",
+    "63": "ffffffffffffffc0",
+    "1000": "fffffffffffffc17"
+  },
+  "path_id": {
+    "existence": {
+      "path_bytes": "00",
+      "path_id": "94f0c851ef7c2954d345a3f29bb7d78e"
+    },
+    "field_score": {
+      "path_bytes": "0173636f7265",
+      "path_id": "775d20dde6bd1009645fee89b4b762bc"
+    },
+    "element_tags_e1": {
+      "path_bytes": "020474616773652d31",
+      "path_id": "b96f51e8447cd03e6eaba61ed35202ff"
+    }
+  },
+  "element_commitment": {
+    "tags_e1_at_r2v1": "c116f7990a513188cab4e05e709935e7b18e3a86cdaae36ec85a76c219f197a2",
+    "tags_e1_at_r2v2": "cebd96f17b961cd3fabc15b5781d7cb470ca6b73dcf2d8dc18e5cd9e28e5b14e"
+  },
+  "data_root_object": {
+    "tables": {
+      "_sessions": "09c81322e84b331e7e16b1bb9d2bd8c2f95e7b6737100c9f6675eb7f08b7e888",
+      "players": "f63353e87e16ce5042d233523b8932772e0e46b10c346be03f80015ee099d56f"
+    },
+    "bytes": "095f73657373696f6e7309c81322e84b331e7e16b1bb9d2bd8c2f95e7b6737100c9f6675eb7f08b7e88807706c6179657273f63353e87e16ce5042d233523b8932772e0e46b10c346be03f80015ee099d56f",
+    "db_root": "8098d423eb412586571aa2dcaae24d4cf95882bca04b6e1830dc8d80d475ba64",
+    "cross_check": "等於 prolly_ref.db_root(同樣的表)"
+  },
+  "commits": {
+    "c1": {
+      "seq": 1,
+      "time_ms": 1000,
+      "commit_hash": "16672bda289b24cce4c0ef1226141f2bccd7aaf3095c1e22760ec77b2e683749",
+      "db_root": "8098d423eb412586571aa2dcaae24d4cf95882bca04b6e1830dc8d80d475ba64",
+      "state_hash": "b0032e4f9e19c350d7b99bf211b323aa86615b1dceed129d92191069a95ec463",
+      "parents": [],
+      "object_bytes": "01008098d423eb412586571aa2dcaae24d4cf95882bca04b6e1830dc8d80d475ba6400e8076f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd00000000"
+    },
+    "c2": {
+      "seq": 2,
+      "time_ms": 2000,
+      "commit_hash": "65933024650d9f49d7d5e175947d695db2c855c29c4d76f465b72e6ae6978a05",
+      "db_root": "da1e7cede014e080c313145a2159109ca5d2808d135576a46d101eba79d0f39e",
+      "state_hash": "d8154f157c321b759fecba3c076df2b73e7038b62d83ba29492af4524b4e388b",
+      "parents": [
+        "16672bda289b24cce4c0ef1226141f2bccd7aaf3095c1e22760ec77b2e683749"
+      ],
+      "object_bytes": "010116672bda289b24cce4c0ef1226141f2bccd7aaf3095c1e22760ec77b2e683749da1e7cede014e080c313145a2159109ca5d2808d135576a46d101eba79d0f39e00d00f6f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd00000000"
+    },
+    "c3": {
+      "seq": 3,
+      "time_ms": 3000,
+      "commit_hash": "21ae37a0d8c8cf54b5be2c507fbf7a691f9e1b2e149df4e3540d0238d315bfef",
+      "db_root": "6986a6bb9189d076c09c2d8041be8daf55c580732b65112e3f96d99f8497d5fe",
+      "state_hash": "d91add445d956c5e3f83c666633a478c1bd6dbeef66ac82120f45a07d71888a0",
+      "parents": [
+        "65933024650d9f49d7d5e175947d695db2c855c29c4d76f465b72e6ae6978a05"
+      ],
+      "object_bytes": "010165933024650d9f49d7d5e175947d695db2c855c29c4d76f465b72e6ae6978a056986a6bb9189d076c09c2d8041be8daf55c580732b65112e3f96d99f8497d5fe00b81777892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea00000000"
+    },
+    "c4": {
+      "seq": 4,
+      "time_ms": 4000,
+      "commit_hash": "2691cbb639c3815b86b7b9255f69a7128633a1d805496d8a504944ea7fdd94ee",
+      "db_root": "b4d0b01876d866bbef7347ecdc08fac9964dd3b54d30ba765aeeb8ac684a4775",
+      "state_hash": "fff2ae3c3aabf4aebf447abdb0b78b2ac953771642cb784e01857008c9b5725a",
+      "parents": [
+        "21ae37a0d8c8cf54b5be2c507fbf7a691f9e1b2e149df4e3540d0238d315bfef"
+      ],
+      "object_bytes": "010121ae37a0d8c8cf54b5be2c507fbf7a691f9e1b2e149df4e3540d0238d315bfefb4d0b01876d866bbef7347ecdc08fac9964dd3b54d30ba765aeeb8ac684a477500a01f77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea00000000"
+    },
+    "c5": {
+      "seq": 5,
+      "time_ms": 5000,
+      "commit_hash": "11518d534dc09bbf39c261d0b29a891ca144d4909dedfa136663ed0970e8f172",
+      "db_root": "b9f62e0d9c658e143791b10d70e54fecc11e56c9a50be7d5bdce296c9ad8c42e",
+      "state_hash": "cdff0f2cfb289586f5990dfaff5737f482392683c4bedec337a93db791fafa41",
+      "parents": [
+        "2691cbb639c3815b86b7b9255f69a7128633a1d805496d8a504944ea7fdd94ee"
+      ],
+      "object_bytes": "01012691cbb639c3815b86b7b9255f69a7128633a1d805496d8a504944ea7fdd94eeb9f62e0d9c658e143791b10d70e54fecc11e56c9a50be7d5bdce296c9ad8c42e0088276f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd0179207a13fb392924ee5fe92300bac5e24abdf564e044110588101a9bda966a99000000",
+      "attribution": "79207a13fb392924ee5fe92300bac5e24abdf564e044110588101a9bda966a99"
+    }
+  },
+  "attribution_object": {
+    "bytes": "010107706c61796572730270320474616773cfab2bfaadf70489b6b6e4626fcd12dc447813ca6dcbf5913d8d91099361a568",
+    "attrib_hash": "79207a13fb392924ee5fe92300bac5e24abdf564e044110588101a9bda966a99"
+  },
+  "state_hash": {
+    "c5_empty_levels": "cdff0f2cfb289586f5990dfaff5737f482392683c4bedec337a93db791fafa41",
+    "c5_with_level_1": "9bd455a7e1560699a51ed5b2f690ad97ac13e0361f33ada396bbfb33cbad3160"
+  },
+  "history": {
+    "players/p1": [
+      {
+        "seq": 4,
+        "version": null,
+        "session": "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea"
+      },
+      {
+        "seq": 3,
+        "version": "80185c90879f92018ddcd197a3992d95f9366798448b89afbb32641ce2cd80a6",
+        "session": "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea"
+      },
+      {
+        "seq": 2,
+        "version": "ea078aa79514b5f4b18c95014690114b46467eac8d2e8b04e259f398301d66d5",
+        "session": "6f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd"
+      },
+      {
+        "seq": 1,
+        "version": "292c0cd4d3592c29ae0a97d96e0f76a265428289b75d330e8e7cdb864978a15d",
+        "session": "6f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd"
+      }
+    ],
+    "players/p2": [
+      {
+        "seq": 5,
+        "version": "0afbf084b333af38b45e4d741ed8301e74e5f730d8f22105fd779c008df34261",
+        "session": "6f44f996f381fd64c08b1d4e5473c097003124ac9067fd712681508e5dafb4cd"
+      },
+      {
+        "seq": 4,
+        "version": "e486b489f6219b384a7a34722d8879566f140f812654b1b05d132ac5a8782b44",
+        "session": "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea"
+      }
+    ]
+  },
+  "as_of": {
+    "p1_at_1500": "292c0cd4d3592c29ae0a97d96e0f76a265428289b75d330e8e7cdb864978a15d",
+    "p1_at_4500": null,
+    "p1_at_10000": null,
+    "p2_at_seq4": "e486b489f6219b384a7a34722d8879566f140f812654b1b05d132ac5a8782b44",
+    "p2_at_0": "Corrupt(seq<1)"
+  },
+  "field_writes_players_p2": [
+    {
+      "seq": 5,
+      "path_id": "18d87a01bf5ef9902457a26bb0a8157f",
+      "session": "cfab2bfaadf70489b6b6e4626fcd12dc447813ca6dcbf5913d8d91099361a568",
+      "before": "58bb16020409aeb69ea94c3c77698dbac00b47ae5b1a38d5280d19cbb25e858d",
+      "after": "3cf234a2b11e60d2731552a861536af446f422e57f59cb1ae21a881fe4b0a6ab",
+      "path_bytes": "0174616773"
+    },
+    {
+      "seq": 4,
+      "path_id": "94f0c851ef7c2954d345a3f29bb7d78e",
+      "session": "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea",
+      "before": null,
+      "after": "e486b489f6219b384a7a34722d8879566f140f812654b1b05d132ac5a8782b44",
+      "path_bytes": "00"
+    },
+    {
+      "seq": 5,
+      "path_id": "b96f51e8447cd03e6eaba61ed35202ff",
+      "session": "cfab2bfaadf70489b6b6e4626fcd12dc447813ca6dcbf5913d8d91099361a568",
+      "before": "c116f7990a513188cab4e05e709935e7b18e3a86cdaae36ec85a76c219f197a2",
+      "after": "cebd96f17b961cd3fabc15b5781d7cb470ca6b73dcf2d8dc18e5cd9e28e5b14e",
+      "path_bytes": "020474616773652d31"
+    }
+  ],
+  "queries": {
+    "last_write_not_by_SB_p2": {
+      "seq": 5,
+      "path_id": "18d87a01bf5ef9902457a26bb0a8157f",
+      "session": "cfab2bfaadf70489b6b6e4626fcd12dc447813ca6dcbf5913d8d91099361a568",
+      "before": "58bb16020409aeb69ea94c3c77698dbac00b47ae5b1a38d5280d19cbb25e858d",
+      "after": "3cf234a2b11e60d2731552a861536af446f422e57f59cb1ae21a881fe4b0a6ab",
+      "path_bytes": "0174616773"
+    },
+    "last_write_not_by_SX_p2": {
+      "seq": 4,
+      "path_id": "94f0c851ef7c2954d345a3f29bb7d78e",
+      "session": "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea",
+      "before": null,
+      "after": "e486b489f6219b384a7a34722d8879566f140f812654b1b05d132ac5a8782b44",
+      "path_bytes": "00"
+    },
+    "first_write_after_not_by_SB_p2_from_4": {
+      "seq": 5,
+      "path_id": "18d87a01bf5ef9902457a26bb0a8157f",
+      "session": "cfab2bfaadf70489b6b6e4626fcd12dc447813ca6dcbf5913d8d91099361a568",
+      "before": "58bb16020409aeb69ea94c3c77698dbac00b47ae5b1a38d5280d19cbb25e858d",
+      "after": "3cf234a2b11e60d2731552a861536af446f422e57f59cb1ae21a881fe4b0a6ab",
+      "path_bytes": "0174616773"
+    }
+  },
+  "diff_c1_c4": {
+    "tables": {
+      "added": [],
+      "removed": [],
+      "changed": [
+        "_sessions",
+        "players"
+      ],
+      "same": []
+    },
+    "records": {
+      "_sessions": {
+        "added": [
+          "77892bc21412825d482c01eb9c3870435276e3dc51494881644e321e1fca57ea"
+        ],
+        "removed": [],
+        "changed": []
+      },
+      "players": {
+        "added": [
+          "p2"
+        ],
+        "removed": [
+          "p1"
+        ],
+        "changed": []
+      }
+    }
+  },
+  "retention": {
+    "policy": {
+      "keep_last": 2,
+      "keep_tags": true,
+      "keep_sealed": true,
+      "keep_since": null,
+      "min_age_ms": 10000,
+      "now_ms": 5000
+    },
+    "kept": [
+      "11518d534dc09bbf39c261d0b29a891ca144d4909dedfa136663ed0970e8f172",
+      "16672bda289b24cce4c0ef1226141f2bccd7aaf3095c1e22760ec77b2e683749",
+      "21ae37a0d8c8cf54b5be2c507fbf7a691f9e1b2e149df4e3540d0238d315bfef",
+      "2691cbb639c3815b86b7b9255f69a7128633a1d805496d8a504944ea7fdd94ee",
+      "65933024650d9f49d7d5e175947d695db2c855c29c4d76f465b72e6ae6978a05"
+    ],
+    "reasons": {
+      "11518d534dc09bbf39c261d0b29a891ca144d4909dedfa136663ed0970e8f172": [
+        "keep_last",
+        "min_age"
+      ],
+      "16672bda289b24cce4c0ef1226141f2bccd7aaf3095c1e22760ec77b2e683749": [
+        "min_age"
+      ],
+      "21ae37a0d8c8cf54b5be2c507fbf7a691f9e1b2e149df4e3540d0238d315bfef": [
+        "min_age",
+        "tag"
+      ],
+      "2691cbb639c3815b86b7b9255f69a7128633a1d805496d8a504944ea7fdd94ee": [
+        "keep_last",
+        "min_age"
+      ],
+      "65933024650d9f49d7d5e175947d695db2c855c29c4d76f465b72e6ae6978a05": [
+        "min_age"
+      ]
+    },
+    "prunable": []
+  },
+  "archive_name": {
+    "t_1735689600123": "local-archive/20250101T000000.123Z",
+    "collision": "local-archive/20250101T000000.123Z-2"
+  }
+}

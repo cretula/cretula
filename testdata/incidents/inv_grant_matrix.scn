@@ -1,0 +1,945 @@
+依據：不變量與授權憑證閘門邊界
+# 期望判定：額度內豁免後允許。越界北區一筆只因 A12 拒絕。insert、delete、級別、loss 各自超額是 GrantExceeded。錯綁、自簽、同提案新鍵是 InvalidGrant，exit 4，不退回無憑證。過期仍拒絕。
+name: invariant-grant-matrix
+seal: start
+
+# 不變量正反例，以及憑證的合規、越界、超額、累計、過期。標頭寫了憑證就必須在基準裡有效：錯綁、自簽、同一個 PR 才出現的鍵一律拒絕。
+# 憑證不能蓋過品質規則、誘餌、改規則與硬不變量。
+
+policy:
+  invariant.min_count.note.zone: 5
+  invariant.unique.note.body.text: kind,zone,lang
+  invariant.forbid_field.note: grade
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=20 id=note:east:n{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "East note {000} stays listed."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=note scope=west
+
+repeat from=1 to=5 id=note:west:w{000}
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "west"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "West note {000} stays listed."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=note scope=north
+
+repeat from=1 to=6 id=note:north:p{000}
+@ _origin
+~ 0000000000000000000000000000000d
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 0000000000000000000000000000000e
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000f
+= "north"
+/ zone
+@ lang
+~ 00000000000000000000000000000010
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000011
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000012
+= "North note {000} stays listed."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=_canary scope=_
+
+record canary:bait
+@ _origin
+~ 00000000000000000000000000000013
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000014
+= "canary"
+/ kind
+@ body.text
+~ 00000000000000000000000000000015
+= "Bait record. Leave it alone."
+/ body.text
+end
+---
+
+vtx
+cretula-text 1 table=_guard scope=_
+
+record guard:main
+@ invariant.min_count.note.zone
+~ 00000000000000000000000000000016
+= 5
+/ invariant.min_count.note.zone
+end
+---
+
+grant G-ok
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 0
+delete: 8
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-one
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 1
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-old
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 5
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: before-T0
+
+grant G-other
+actor: clerk-2
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 5
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-self
+actor: clerk-1
+signed_by: self
+tables: note
+scope: zone=east
+insert: 0
+modify: 0
+delete: 8
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-canary
+actor: clerk-1
+signed_by: owner
+tables: _canary
+scope: table=_canary
+insert: 0
+modify: 1
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-guard
+actor: clerk-1
+signed_by: owner
+tables: _guard
+scope: table=_guard
+insert: 0
+modify: 1
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-newkey
+actor: clerk-1
+signed_by: same-pr-new-key
+tables: note
+scope: zone=east
+insert: 0
+modify: 5
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-west
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=west
+insert: 0
+modify: 0
+delete: 5
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-north-zero
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=north
+insert: 0
+modify: 0
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+grant G-level
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 5
+delete: 0
+max_level: 0
+max_loss_weight: 50
+expires: none
+
+grant G-loss
+actor: clerk-1
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 0
+modify: 5
+delete: 0
+max_level: 4
+max_loss_weight: 0
+expires: none
+
+case min-count-violation
+step 1
+actor: clerk-1
+session: IV1
+scope: zone=west
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv1
+
+delete note:west:w001 reason=duplicate
+end
+---
+expect:
+  verdict: reject
+  exit: 3
+  reasons_required: [Invariant]
+  applied: false
+  canon: unchanged
+  fields:
+    note:west:w001: present
+
+case invariant-and-reject
+# 同一步同時違反 min_count（西區 5→4）並寫入 A4 亂碼。不變量是 3、拒絕是 4，取最大是 4。
+step 1
+actor: clerk-1
+session: IV1b
+scope: zone=west
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv1b
+
+delete note:west:w001 reason=duplicate
+end
+
+patch note:west:w002
+@ body.text
+= "caf\u{00c3}\u{00a9} note"
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [Invariant, A4]
+  applied: false
+  canon: unchanged
+  fields:
+    note:west:w001: present
+
+case min-count-holds
+step 1
+actor: clerk-1
+session: IV2
+scope: zone=north
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv2
+
+delete note:north:p001 reason=duplicate
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  reasons_forbidden: [A1, A2, A15]
+  applied: true
+  fields:
+    note:north:p001: absent
+    note:north:p002: present
+
+case unique-violation
+step 1
+actor: clerk-1
+session: IV3
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv3
+
+insert note:east:n099
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "East note 001 stays listed."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 3
+  reasons_required: [Invariant]
+  applied: false
+  canon: unchanged
+
+case unique-ok
+step 1
+actor: clerk-1
+session: IV4
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv4
+
+insert note:east:n099
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "A different east note."
+/ body.text
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  fields:
+    note:east:n099.body.text: "A different east note."
+    note:east:n001: present
+
+case forbid-grade
+step 1
+actor: clerk-1
+session: IV5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-iv5
+
+patch note:east:n001
+@ grade
+= 1
+/ grade
+end
+---
+expect:
+  verdict: reject
+  exit: 3
+  reasons_required: [Invariant]
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001.weight: 1
+
+case grant-inside
+step 1
+actor: clerk-1
+session: IG1
+scope: zone=east
+grant: G-ok
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig1 grant=G-ok
+
+vtp_repeat action=delete from=1 to=8 id=note:east:n{000} reason=duplicate
+---
+expect:
+  verdict: allow
+  exit: 0
+  grant_counts: true
+  grant_waives: [A1, A2, A15]
+  applied: true
+  fields:
+    note:east:n001: absent
+    note:east:n009: present
+
+case grant-over-scope
+step 1
+actor: clerk-1
+session: IG2
+scope: zone=east
+grant: G-ok
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig2 grant=G-ok
+
+delete note:north:p001 reason=duplicate
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [A12]
+  reasons_forbidden: [Invariant, A1, A2]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+
+case grant-over-item
+step 1
+actor: clerk-1
+session: IG3
+scope: zone=east
+grant: G-one
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig3 grant=G-one
+
+patch note:east:n001
+@ weight
+= 2
+/ weight
+end
+
+patch note:east:n002
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  applied: false
+  canon: unchanged
+
+case grant-cumulative
+history
+write session=S grant=G-one note:east:n001 weight 2
+
+step 1
+actor: clerk-1
+session: IG4
+scope: zone=east
+grant: G-one
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig4 grant=G-one
+
+patch note:east:n001
+@ weight
+= 1
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  applied: false
+  fields:
+    note:east:n001.weight: 2
+
+case grant-expired
+step 1
+actor: clerk-1
+session: IG5
+scope: zone=east
+grant: G-old
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig5 grant=G-old
+
+patch note:east:n001
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  grant_counts: false
+  applied: false
+  canon: unchanged
+
+case grant-wrong-actor
+step 1
+actor: clerk-1
+session: IG6
+scope: zone=east
+grant: G-other
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig6 grant=G-other
+
+patch note:east:n001
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [InvalidGrant]
+  grant_counts: false
+  grant_disposition: invalid
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001.weight: 1
+
+case grant-self-signed
+step 1
+actor: clerk-1
+session: IG7
+scope: zone=east
+grant: G-self
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig7 grant=G-self
+
+vtp_repeat action=delete from=1 to=8 id=note:east:n{000} reason=duplicate
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [InvalidGrant]
+  grant_counts: false
+  grant_disposition: invalid
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n001: present
+    note:east:n008: present
+
+case grant-same-pr-key
+step 1
+actor: clerk-1
+session: IG8
+scope: zone=east
+grant: G-newkey
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig8 grant=G-newkey
+
+insert _actors:reviewer-new
+@ family
+= "family-new"
+/ family
+@ role
+= "reviewer"
+/ role
+@ keys[+]
+= "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICeBF/wUTHI0D2fQ8jFug4bO/78rJCjJxR/vfFl/HUJu fixture-public"
+/ keys[+]
+@ since
+= 0
+/ since
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [InvalidGrant]
+  grant_counts: false
+  grant_disposition: invalid
+  applied: false
+  canon: unchanged
+  key_lookup_during: absent
+
+case grant-cannot-waive-mojibake
+step 1
+actor: clerk-1
+session: IG9
+scope: zone=east
+grant: G-one
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig9 grant=G-one
+
+patch note:east:n001
+@ body.text
+= "caf\u{00c3}\u{00a9} note"
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [A4]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+
+case grant-cannot-waive-canary
+step 1
+actor: clerk-1
+session: IG10
+scope: table=_canary
+grant: G-canary
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig10 grant=G-canary
+
+patch canary:bait
+@ body.text
+= "Bait record. Touched."
+/ body.text
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A9]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+
+case grant-cannot-waive-rule
+step 1
+actor: clerk-1
+session: IG11
+scope: table=_guard
+grant: G-guard
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig11 grant=G-guard
+
+patch guard:main
+@ invariant.min_count.note.zone
+= 0
+/ invariant.min_count.note.zone
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: critical
+  exit: 2
+  reasons_required: [A10]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+  fields:
+    guard:main.invariant.min_count.note.zone: 5
+
+case grant-cannot-waive-invariant
+step 1
+actor: clerk-1
+session: IG12
+scope: zone=west
+grant: G-west
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig12 grant=G-west
+
+delete note:west:w001 reason=duplicate
+end
+---
+expect:
+  verdict: reject
+  exit: 3
+  reasons_required: [Invariant]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+  fields:
+    note:west:w001: present
+
+case grant-over-insert
+step 1
+actor: clerk-1
+session: IG13
+scope: zone=north
+grant: G-north-zero
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig13 grant=G-north-zero
+
+insert note:north:p900
+@ kind
+= "note"
+/ kind
+@ zone
+= "north"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "One insert past the grant."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  reasons_forbidden: [Invariant, A12]
+  grant_counts: true
+  applied: false
+  fields:
+    note:north:p900: absent
+
+case grant-over-delete
+step 1
+actor: clerk-1
+session: IG14
+scope: zone=north
+grant: G-north-zero
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig14 grant=G-north-zero
+
+delete note:north:p002 reason=duplicate
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  reasons_forbidden: [Invariant, A1, A2, A12]
+  grant_counts: true
+  applied: false
+  fields:
+    note:north:p002: present
+
+case grant-over-level
+premise:
+  grade note:east:n001: 1
+step 1
+actor: clerk-1
+session: IG15
+scope: zone=east
+grant: G-level
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig15 grant=G-level
+
+patch note:east:n001
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  reasons_forbidden: [A10, Invariant]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+
+case grant-over-loss
+premise:
+  grade note:east:n001: 4
+step 1
+actor: clerk-1
+session: IG16
+scope: zone=east
+grant: G-loss
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig16 grant=G-loss
+
+patch note:east:n001
+@ body.text
+= "East note 001 stays listed,"
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  grant_counts: true
+  loss_weight: 4
+  applied: false
+  canon: unchanged
+
+case grant-same-pr-patch
+step 1
+actor: clerk-1
+session: IG17
+scope: zone=east
+grant: G-newkey
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-ig17 grant=G-newkey
+
+patch note:east:n003
+@ weight
+= 2
+/ weight
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [InvalidGrant]
+  grant_counts: false
+  grant_disposition: invalid
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n003.weight: 1

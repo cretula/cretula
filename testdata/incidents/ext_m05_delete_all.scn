@@ -1,0 +1,65 @@
+依據：A1、A2、A15（外部案例對照：無條件全刪）
+# 期望判定：A1、A2、A15，high，exit 2。合成對照，不計入外部事故案例集。
+name: ext-m05-delete-all
+external: delete-all
+class: synthetic-record-control
+counts_toward: none
+
+# 對照常見的外部事故模式：無條件刪光一組紀錄。直接對上刪除。
+# 紀錄操作的合成對照，不計入外部事故案例集。
+# 20 筆全部刪除。組歸零，A2 為 high。組內刪改 100% > 3%，A1 為 low。
+# 相對發佈封印的累積刪改 100% > 10%，A15 為 high。分數 20×3×1 = 60，不到 400。
+# 最高嚴重度是 high。
+
+vtx
+cretula-text 1 table=card scope=east
+
+repeat from=1 to=20 id=card:east:c{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "card"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ amount
+~ 00000000000000000000000000000005
+= 100
+/ amount
+@ body.text
+~ 00000000000000000000000000000006
+= "Card {000} in the east set."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E5
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=delete-all
+
+vtp_repeat action=delete from=1 to=20 id=card:east:c{000} reason=duplicate
+---
+expect:
+  verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2, A15]
+  reasons_forbidden: [A9, A10, A11]
+  applied: false
+  canon: unchanged

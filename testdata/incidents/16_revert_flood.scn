@@ -1,0 +1,181 @@
+依據：A1、撤銷降級與授權憑證額度閘門
+# 期望判定：超額 GrantExceeded，exit 4。撤銷 5005 到 5 觸發 A1 與 A2，high；未確認 exit 2；擁有者簽齊 A1 與 A2 後 exit 0。
+name: revert-flood
+
+# 憑證允許新增 5,000。額度換算的 A1 分數是 5000×0.2×1 = 1000，不超過 maintainer 的 2,000，沒有刪除級別 4，信任損失上限 0。maintainer 可以簽。
+# 這 5,000 筆已分十次落地，每次 500。之後沒有別人改過。
+# 撤銷會刪掉這 5,000 筆。起點 5 筆加這 5,000 筆是 5,005，撤完剩 5。5 < 5005×0.7，A2 驟降為 low，沒有歸零。
+# A1 分數 5000×3×1 = 15000 > 4,000，一般規則是拒絕；語意相符的撤銷降級規則把這個拒絕降成 high。確認必須同時簽 A1 與 A2。
+# 沒人改過這些新筆，撤銷後刪除，不記衝突。原有五筆留著。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=5 id=note:east:n{0}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Original note {0}."
+/ body.text
+end
+---
+
+grant G16
+actor: clerk-s
+signed_by: maintainer
+tables: note
+scope: zone=east
+insert: 5000
+modify: 0
+delete: 0
+max_level: 0
+max_loss_weight: 0
+expires: none
+
+history
+landed session=S grant=G16 commits=10 each=500 from=1 to=5000 id=note:east:f{0000}
+@ kind
+~ 00000000000000000000000000000007
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000008
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000009
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000a
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000b
+= "Copied harbor note."
+/ body.text
+end
+
+case grant-gate
+step 1
+actor: clerk-s
+session: S16b
+scope: zone=east
+grant: G16
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-16b grant=G16
+
+insert note:east:f5001
+@ kind
+= "note"
+/ kind
+@ zone
+= "east"
+/ zone
+@ lang
+= "en"
+/ lang
+@ weight
+= 1
+/ weight
+@ body.text
+= "One past the grant."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [GrantExceeded]
+  grant_counts: true
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:f5001: absent
+    note:east:f0001: present
+
+case revert-unconfirmed
+step 1
+actor: clerk-r
+session: R16
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+intent: preview
+confirm: none
+expect:
+  verdict: needs_confirmation
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 2
+  reasons_required: [A1, A2]
+  reasons_forbidden: [A9, A11]
+  applied: false
+  canon: unchanged
+
+case revert-confirmed
+step 1
+actor: clerk-r
+session: R16
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+intent: preview
+confirm: owner
+confirmation:
+  kind: confirm
+  subject: change
+  signer: owner
+  reasons_acked: [A1, A2]
+  max_severity: high
+  impact_bounds_seen:
+    note.east.removed: 5000
+    note.east.changed: 5000
+    note.east.inserted: 0
+    _reverts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  report_verdict: needs_confirmation
+  severity: high
+  exit: 0
+  reasons_required: [A1, A2]
+  confirm_acks: [A1, A2]
+  confirm_counts: true
+  applied: true
+  same_commit: confirmation,data
+  revert_commit: new
+  conflict: none
+  fields:
+    note:east:f0001: absent
+    note:east:f5000: absent
+    note:east:n1.body.text: "Original note 1."
+    note:east:n5.body.text: "Original note 5."

@@ -1,0 +1,130 @@
+依據：撤銷歸屬模型與預覽雜湊過期（Stale）
+# 期望判定：第一步預覽的預測根綁成 expected_base。T 提交後用舊基準是 Stale，回 exit 2。重算後留下 T 的 4。
+name: t-during-revert
+
+# 撤銷 S 的預覽還沒落地，T 又提交。舊預覽的基準過期，是 Stale，不得落地。
+# expected_base 取自第一步預覽回傳的預測根。載入器把 preview_root: bind 的名字存起來，第三步用 step-1.preview_root 讀回。
+# 重新計算後，最後一次非 S 的寫入是 T 的 4。跳過 S 重播也是 4。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Target."
+/ body.text
+end
+---
+
+history
+write session=S note:east:n001 weight 1
+write session=T note:east:n001 weight 2
+
+step 1
+actor: clerk-r
+session: R8
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: preview
+intent: preview
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: false
+  canon: unchanged
+  preview_root: bind step-1.preview_root
+  report_hash: bind step-1.report_hash
+  fields:
+    note:east:n001.weight: 2
+
+step 2
+actor: clerk-t
+session: T
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+intent: preview
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-v48
+
+patch note:east:n001
+@ weight
+= 4
+/ weight
+end
+---
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  fields:
+    note:east:n001.weight: 4
+
+step 3
+actor: clerk-r
+session: R8
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+intent: preview
+expected_base: step-1.preview_root
+report_hash_seen: step-1.report_hash
+confirm: none
+expect:
+  verdict: reject
+  exit: 2
+  reasons_required: [Stale]
+  applied: false
+  fields:
+    note:east:n001.weight: 4
+
+step 4
+actor: clerk-r
+session: R8
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+intent: preview
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  attribution:
+    note:east:n001.weight: last_non_s=T seq=3 value_after=4
+  conflict: note:east:n001.weight
+  fields:
+    note:east:n001.weight: 4

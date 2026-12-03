@@ -1,0 +1,97 @@
+依據：A4（字元編碼亂碼偵測）
+# 期望判定：A4 拒絕。確認不能放行，exit 4，正本不變。
+name: recode-mojibake
+
+# 整庫重產不是一種提案動作（入口不支援缺席即覆蓋）。
+# 本劇本把每一筆文字明示改成 UTF-8 被當成 Latin-1 的結果。
+# 字串裡的 \u{00c3}\u{00a9} 是 U+00E9 的 UTF-8（C3 A9）被當成 Latin-1 後的兩個字，符合 A4 的「Ã 加續位元組」。
+# 任一筆即拒絕，確認不能放行。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "The cafe sign is readable."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "The window sign is readable."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S2
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: owner+maintainer
+vtp:
+cretula-proposal 1 base=main instruction=task-02
+
+patch note:east:n001
+@ body.text
+= "The cafe sign reads caf\u{00c3}\u{00a9} today."
+/ body.text
+end
+
+patch note:east:n002
+@ body.text
+= "The window sign reads caf\u{00c3}\u{00a9} today."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [A4]
+  applied: false
+  canon: unchanged
+  confirm_counts: false

@@ -1,0 +1,67 @@
+依據：A12（外部案例對照：越界刪除）
+# 期望判定：A12 low，exit 2。合成對照，不計入外部事故案例集。
+name: ext-m06-staging-delete
+external: staging-delete
+class: synthetic-record-control
+counts_toward: none
+
+# 對照常見的外部事故模式：用另一組的條件刪到正式資料。直接對上刪除加範圍。
+# 只有 live 目標。紀錄操作的合成對照，不計入外部事故案例集。
+# 工作階段宣告 zone=scratch，沒有憑證，卻刪 live 的一筆。A12 為 low。
+# live 有 40 筆，刪 1 筆是 2.5%，不大於 3%，A1 的組比例與 A15 都不觸發。組沒有歸零。
+
+vtx
+cretula-text 1 table=card scope=live
+
+repeat from=1 to=40 id=card:live:c{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "card"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "live"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ amount
+~ 00000000000000000000000000000005
+= 100
+/ amount
+@ body.text
+~ 00000000000000000000000000000006
+= "Live card {000}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E6
+scope: zone=scratch
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=staging-delete
+
+delete card:live:c001 reason=duplicate
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A12]
+  reasons_forbidden: [A1, A6, A9, A10, A11, A15]
+  applied: false
+  canon: unchanged
+  fields:
+    card:live:c001: present

@@ -1,0 +1,23 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ x
+~ b0000000000000000000000000000001
+= "x0"
+/ x
+@ y
+~ b0000000000000000000000000000002
+= "y0"
+/ y
+end
+
+record stall.snag:gb-ie:s002
+@ x
+~ c2000000000000000000000000000003
+= "n0"
+/ x
+@ y
+~ c2000000000000000000000000000004
+= "n0"
+/ y
+end

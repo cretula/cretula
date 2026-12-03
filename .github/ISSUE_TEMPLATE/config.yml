@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Commercial license
+    url: mailto:licensing@gleesying.com
+    about: Questions about a commercial license or about the AGPL go to this address, not to a public issue.
+  - name: Security report
+    url: https://github.com/cretula/cretula/security/advisories/new
+    about: Report a vulnerability in private. Do not open a public issue for a security problem.

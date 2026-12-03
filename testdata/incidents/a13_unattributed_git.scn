@@ -1,0 +1,107 @@
+依據：A13（未歸屬 Git 重放與認領解除）
+# 期望判定：A13 low。重放仍提交，待處理 Unattributed，exit 6，不可發佈。認領後解除，exit 0。
+name: unattributed-git
+clock: frozen
+
+# git 提交改了紀錄，沒有工作階段檔。重放歸到行為者 unattributed，A13 為 low。
+# load_git 仍提交，並記待處理 Unattributed。有待處理時不能建包、封印、發佈。
+# 重放已提交並只記待處理，exit 是 6，不寫 2。歸屬的行為者是合成工作階段 unattributed，value_after 是改後文字。
+# 認領要有基準 maintainer 對這筆 _adopts 的確認。被認領的改動是 low，所以不用擁有者簽。重判不是拒絕，待處理才解除。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Before the git edit."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: none
+scope: none
+grant: none
+action: load_git
+mode: apply
+intent: preview
+confirm: none
+git_commit: c0ffee0000000000000000000000000000000001
+session_file: absent
+changed: note:east:n001.body.text = "Edited without a session file."
+expect:
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 6
+  reasons_required: [A13, Unattributed]
+  applied: true
+  pending: [Unattributed]
+  publishable: blocked
+  pack_seal_publish: blocked
+  fields:
+    note:east:n001.body.text: "Edited without a session file."
+  attribution:
+    note:east:n001.body.text: last_non_s=unattributed seq=1 value_after="Edited without a session file."
+  session_actor: unattributed
+
+step 2
+actor: clerk-1
+session: S13
+scope: zone=east
+grant: none
+action: attribute
+mode: apply
+intent: preview
+confirm: maintainer
+adopts:
+  - from: unattributed
+    kind: write
+    table: note
+    id: note:east:n001
+    field: body.text
+    to: S13
+    by: S13
+    reason: ""
+confirmation:
+  kind: confirm
+  subject: adopt
+  signer: maintainer
+  adopt_ids: [note:east:n001.body.text]
+  reasons_acked: []
+  max_severity: low
+  impact_bounds_seen:
+    _adopts._.removed: 0
+    _adopts._.changed: 0
+    _adopts._.inserted: 1
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  exit: 0
+  confirm_counts: true
+  applied: true
+  pending: []
+  publishable: ok
+  pack_seal_publish: ok

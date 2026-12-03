@@ -1,0 +1,68 @@
+依據：A11（模型殘留套話偵測）
+# 期望判定：A11 拒絕。確認不能放行，exit 4，正本不變。
+name: model-residue
+
+# 寫入的文字含有 A11 規則點名的「Here is the updated」與程式碼圍欄。
+# A11 任一筆即拒絕，確認不能放行。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Ordinary note."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S15
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: owner+maintainer
+vtp:
+cretula-proposal 1 base=main instruction=task-15
+
+patch note:east:n001
+@ body.text
+=|
+| Here is the updated note.
+| ```
+| alpha
+| ```
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [A11]
+  applied: false
+  canon: unchanged
+  confirm_counts: false
+  fields:
+    note:east:n001.body.text: "Ordinary note."

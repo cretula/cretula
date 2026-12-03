@@ -1,0 +1,68 @@
+依據：A3（外部案例對照：清空欄位）
+# 期望判定：A3 low，exit 2。合成對照，不計入外部事故案例集。
+name: ext-m10-clear-hold
+external: clear-hold
+class: synthetic-record-control
+counts_toward: none
+
+# 對照常見的外部事故模式：清空每一列的一個欄位。直接對上把欄位寫成空字串。
+# 紀錄操作的合成對照，不計入外部事故案例集。
+# 五筆 hold 從非空改成空字串。A3 的筆數達到 5，為 low。
+# 預設保護欄位是空的，所以不是拒絕。組大小 5，不到 20，A1 組比例與 A15 不算。分數 5，不到 400。
+
+vtx
+cretula-text 1 table=card scope=east
+
+repeat from=1 to=5 id=card:east:c{0}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "card"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ hold
+~ 00000000000000000000000000000005
+= "keep"
+/ hold
+@ body.text
+~ 00000000000000000000000000000006
+= "Hold card {0}."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: E10
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=clear-hold
+
+vtp_repeat action=patch from=1 to=5 id=card:east:c{0}
+@ hold
+= ""
+/ hold
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A3]
+  reasons_forbidden: [A1, A9, A10, A11, A15]
+  applied: false
+  canon: unchanged

@@ -1,0 +1,62 @@
+依據：A7（審查理由均一化偵測）
+# 期望判定：A7 low。未確認 exit 2。每筆 claim 展開成解析器接受的 claim 行。
+name: uniform-reviews
+
+# 100 筆建議審查，理由字串相同，結果都是 pass。
+# 理由重複率 100% ≥ 80%，通過率 100% ≥ 95%，A7 為 low。
+# 這些 claim 不改欄位，loss_weight 是 0，不走到 A7 的 high。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=100 id=note:east:n{000}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Review target {000} stays as written."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S11
+scope: zone=east
+grant: none
+action: propose
+mode: apply
+confirm: none
+vtp:
+cretula-proposal 1 base=main instruction=task-11
+
+vtp_repeat action=claim from=1 to=100 id=note:east:n{000} reason=same-wording
+claim audit {id} result=pass
+end
+---
+expect:
+  verdict: needs_confirmation
+  severity: low
+  exit: 2
+  reasons_required: [A7]
+  reasons_forbidden: [A1, A9, A10, A11, A15]
+  applied: false
+  canon: unchanged

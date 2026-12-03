@@ -1,0 +1,578 @@
+{
+  "prefix": "cretula",
+  "defaults": {
+    "as_of_ms": 5000,
+    "valid_ms": 1000,
+    "first_seen_ms": 1000,
+    "session": 3,
+    "subject": ["version", "notes", "n1", 11],
+    "anchor_keys": {"owner": 1, "owner_revoked": 5, "maintainer": 4, "automation": 9, "ada": 2, "ada_revoked": 7, "bob": 6},
+    "automation_window_ms": 2592000000
+  },
+  "comparison": {
+    "reason_only": [
+      "audit-no-first-seen",
+      "automation-audit-kind-covers-nobody",
+      "automation-items-check-batch",
+      "automation-sessions-check-batch"
+    ],
+    "check_batch_stricter_than_harness_effective": [
+      "automation-audit-kind-covers-nobody",
+      "automation-items-check-batch",
+      "automation-missing-claim",
+      "automation-sessions-check-batch",
+      "mixed-batch-covers-nobody"
+    ]
+  },
+  "vectors": [
+    {
+      "name": "single-sig-counts",
+      "why": "same-actor single signature counts",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "unsigned-alone",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "expect": {"reason": {"10": "unsigned"}}
+    },
+    {
+      "name": "batch-same-actor",
+      "why": "no single signature, same-actor batch covers it",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "ada", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "ada", "sig": ["ok", 2]}],
+      "expect": {"reason": {"10": null}, "batch_covers": [10], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "batch-other-actor",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "bob", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "bob", "sig": ["ok", 6]}],
+      "expect": {"reason": {"10": "unsigned"}, "batch_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "owner-batch-rejected",
+      "why": "owner never takes a batch; check_batch still ok because the new rule is automation-only",
+      "claims": [{"n": 10, "kind": "audit", "actor": "owner", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "owner", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "unsigned"}, "batch_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": false}}
+    },
+    {
+      "name": "key-revoked",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]}],
+      "expect": {"reason": {"10": "key-revoked"}}
+    },
+    {
+      "name": "revoked-saved-by-batch",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]}],
+      "batches": [{"n": 100, "actor": "ada", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "ada", "sig": ["ok", 2]}],
+      "expect": {"reason": {"10": null}, "batch_covers": [10]}
+    },
+    {
+      "name": "revoked-saved-by-carry",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]}],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 10, "hash": 10}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": null}, "carry_covers": [10], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "carry-bad-math",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["bad", 7]}],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 10, "hash": 10}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "bad-signature"}, "carry_covers": [], "effective": {"200": true}}
+    },
+    {
+      "name": "carry-unknown-key",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 8]}],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 10, "hash": 10}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "bad-signature"}, "carry_covers": []}
+    },
+    {
+      "name": "carry-unsigned-stays",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 10, "hash": 10}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "unsigned"}, "carry_covers": []}
+    },
+    {
+      "name": "batch-seal-key-revoked",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "ada", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "ada", "sig": ["ok", 7]}],
+      "expect": {"reason": {"10": "unsigned"}, "batch_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": false}}
+    },
+    {
+      "name": "retract-invalid-target",
+      "why": "a retract of a bad signature still counts; the target keeps bad-signature",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["bad", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "bad-signature", "11": null}}
+    },
+    {
+      "name": "retract-of-retract",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}},
+        {"n": 12, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 5, "subject": ["claim", 11], "supersedes": 11, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null, "12": "malformed"}}
+    },
+    {
+      "name": "retract-session-reverted",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "reverts": [4],
+      "expect": {"reason": {"10": null, "11": "session-reverted"}}
+    },
+    {
+      "name": "unrevert-terminates",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null}}
+    },
+    {
+      "name": "purge-retract-by-other",
+      "claims": [
+        {"n": 10, "kind": "purge", "actor": "owner", "sig": ["ok", 1], "subject": ["change", 12], "body": {"reason": "noise", "targets": [["notes", "n1", 11]]}},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": null, "11": "malformed"}}
+    },
+    {
+      "name": "purge-retract-by-owner",
+      "claims": [
+        {"n": 10, "kind": "purge", "actor": "owner", "sig": ["ok", 1], "subject": ["change", 12], "body": {"reason": "noise", "targets": [["notes", "n1", 11]]}},
+        {"n": 11, "kind": "retract", "actor": "owner", "sig": ["ok", 1], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null}}
+    },
+    {
+      "name": "suspends-ignored",
+      "suspends": [3],
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "automation-no-expiry",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "body": {}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "automation-window-too-long",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "body": {"expires_ms": 1000000000000}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "automation-window-edge-ok",
+      "why": "expires == first_seen + 30 days is still inside the window",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 2592001000}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "automation-window-edge-bad",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 2592001001}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "automation-valid-ms-ignored",
+      "why": "valid_ms is far ahead of first_seen; the 30-day cap still uses first_seen",
+      "as_of_ms": 1500,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "valid_ms": 10000000000000, "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "automation-expired",
+      "as_of_ms": 2000,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "expect": {"reason": {"10": "confirmation-expired"}}
+    },
+    {
+      "name": "automation-not-yet-expired",
+      "as_of_ms": 1999,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "expired-correction-still-terminates",
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "ada", "sig": ["ok", 2], "body": {}},
+        {"n": 11, "kind": "confirm", "actor": "ada", "sig": ["ok", 2], "session": 4, "supersedes": 10, "body": {"expires_ms": 100}}
+      ],
+      "expect": {"reason": {"10": "superseded", "11": "confirmation-expired"}}
+    },
+    {
+      "name": "automation-retract-other",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "automation", "sig": ["ok", 9], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": null, "11": "malformed"}}
+    },
+    {
+      "name": "automation-retract-absent",
+      "why": "target not in the input: shape is legal and the retract counts, but it ends nothing",
+      "claims": [
+        {"n": 11, "kind": "retract", "actor": "automation", "sig": ["ok", 9], "subject": ["claim", 99], "supersedes": 99, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"11": null}}
+    },
+    {
+      "name": "automation-retract-own",
+      "as_of_ms": 1500,
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 2000}},
+        {"n": 11, "kind": "retract", "actor": "automation", "sig": ["ok", 9], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null}}
+    },
+    {
+      "name": "malformed-before-unknown",
+      "claims": [{"n": 10, "kind": "Nope", "actor": "zed", "sig": ["bad", 2]}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "unknown-before-bad-sig",
+      "claims": [{"n": 10, "kind": "audit", "actor": "zed", "sig": ["bad", 2]}],
+      "expect": {"reason": {"10": "unknown-actor"}}
+    },
+    {
+      "name": "retracted-over-superseded",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}},
+        {"n": 12, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "session": 5, "supersedes": 10}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null, "12": null}}
+    },
+    {
+      "name": "self-supersede-counts",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "supersedes": 10}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "audit-no-first-seen",
+      "why": "design ignores a missing first_seen on a non-automation claim; the harness marks it malformed",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "first_seen_ms": null}],
+      "expect": {"reason": {"10": null}, "harness_reason": {"10": "malformed"}}
+    },
+    {
+      "name": "zero-session",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "session": 0}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "valid-ms-zero",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "valid_ms": 0}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "confirm-bad-expires",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "ada", "sig": ["ok", 2], "body": {"expires_ms": 0}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "void-by-owner",
+      "claims": [{"n": 10, "kind": "void", "actor": "owner", "sig": ["ok", 1], "subject": ["key", "void", "claim:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "body": {}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "void-by-other",
+      "claims": [{"n": 10, "kind": "void", "actor": "ada", "sig": ["ok", 2], "subject": ["key", "void", "claim:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "body": {}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "carry-killed-by-purge",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]},
+        {"n": 20, "kind": "purge", "actor": "owner", "sig": ["ok", 1], "subject": ["change", 12], "body": {"reason": "noise", "targets": [["notes", "n1", 11]]}}
+      ],
+      "batches": [{"n": 100, "actor": "owner", "items": [
+        {"table": "_claims", "row": 20, "hash": 20},
+        {"table": "_claims", "row": 10, "hash": 10}
+      ]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "key-revoked", "20": null}, "carry_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": false}}
+    },
+    {
+      "name": "carry-grants-item-ok",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]}],
+      "batches": [{"n": 100, "actor": "owner", "items": [
+        {"table": "_grants", "row": 50, "hash": 50},
+        {"table": "_claims", "row": 10, "hash": 10}
+      ]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": null}, "carry_covers": [10], "effective": {"200": true}}
+    },
+    {
+      "name": "mixed-batch-covers-nobody",
+      "why": "one foreign claim voids the automation cover; check_batch is bad-scope while batch_seal_ok stays true",
+      "as_of_ms": 1500,
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}},
+        {"n": 11, "kind": "audit", "actor": "ada", "sig": ["ok", 2]}
+      ],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10, 11]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {
+        "reason": {"10": "unsigned", "11": null},
+        "batch_covers": [],
+        "check_batch": {"200": "bad-scope"},
+        "effective": {"200": true}
+      }
+    },
+    {
+      "name": "automation-audit-kind-covers-nobody",
+      "why": "an automation audit in the batch fails check_batch, so the seal covers nobody; the harness still covers both",
+      "as_of_ms": 1500,
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}},
+        {"n": 11, "kind": "audit", "actor": "automation", "sig": ["ok", 9]}
+      ],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10, 11]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {
+        "reason": {"10": "unsigned", "11": "malformed"},
+        "harness_reason": {"10": null, "11": "malformed"},
+        "batch_covers": [],
+        "harness_batch_covers": [10, 11],
+        "check_batch": {"200": "bad-scope"},
+        "effective": {"200": true}
+      }
+    },
+    {
+      "name": "automation-items-check-batch",
+      "as_of_ms": 1500,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10], "items": [{"table": "_grants", "row": 1, "hash": 1}]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {"reason": {"10": "unsigned"}, "harness_reason": {"10": null}, "batch_covers": [], "harness_batch_covers": [10], "check_batch": {"200": "bad-scope"}, "effective": {"200": true}}
+    },
+    {
+      "name": "automation-sessions-check-batch",
+      "as_of_ms": 1500,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10], "sessions": [8]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {"reason": {"10": "unsigned"}, "harness_reason": {"10": null}, "batch_covers": [], "harness_batch_covers": [10], "check_batch": {"200": "bad-scope"}, "effective": {"200": true}}
+    },
+    {
+      "name": "automation-missing-claim",
+      "as_of_ms": 1500,
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}}],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10, 99]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {"reason": {"10": "unsigned"}, "batch_covers": [], "check_batch": {"200": "bad-scope"}, "effective": {"200": true}}
+    },
+    {
+      "name": "release-seal-does-not-cover",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "seals": [{"n": 200, "scope": "release", "root": 100, "actor": "release", "seq": 1, "chain_release": true, "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "unsigned"}, "batch_covers": []}
+    },
+    {
+      "name": "key-revoked-before-revert",
+      "reverts": [3],
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 7]}],
+      "expect": {"reason": {"10": "key-revoked"}}
+    },
+    {
+      "name": "unsigned-before-reverted",
+      "reverts": [3],
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}],
+      "expect": {"reason": {"10": "unsigned"}}
+    },
+    {
+      "name": "shared-key-poison",
+      "actors": [
+        {"name": "ada", "family": "ed", "role": "reviewer", "keys": [2, 3], "revoked": []},
+        {"name": "bob", "family": "other", "role": "author", "keys": [3], "revoked": []}
+      ],
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "bob", "sig": ["ok", 3]},
+        {"n": 11, "kind": "audit", "actor": "ada", "sig": ["ok", 3]},
+        {"n": 12, "kind": "audit", "actor": "ada", "sig": ["ok", 2]}
+      ],
+      "expect": {"reason": {"10": "unknown-actor", "11": "bad-signature", "12": null}}
+    },
+    {
+      "name": "anchor-key-not-actor-key",
+      "actors": [
+        {"name": "ada", "family": "ed", "role": "reviewer", "keys": [1, 2], "revoked": []}
+      ],
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 1]},
+        {"n": 11, "kind": "audit", "actor": "owner", "sig": ["ok", 1]}
+      ],
+      "expect": {"reason": {"10": "bad-signature", "11": null}}
+    },
+    {
+      "name": "n37-kind-hidden",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "readable": false, "kind_hidden": true}],
+      "expect": {"reason": {"10": null}, "facts": {"10": {"counts": true, "readable": false, "kind": null}}}
+    },
+    {
+      "name": "n37-body-masked",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "readable": false, "kind_hidden": false}],
+      "expect": {"reason": {"10": null}, "facts": {"10": {"counts": true, "readable": false, "kind": "audit"}}}
+    },
+    {
+      "name": "held-unreadable",
+      "held": [10],
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]}],
+      "expect": {"reason": {"10": null}, "facts": {"10": {"counts": true, "readable": false, "kind": "audit"}}}
+    },
+    {
+      "name": "writers-superset",
+      "actors": [
+        {"name": "ada", "family": "ed", "role": "reviewer", "keys": [2], "revoked": [7]},
+        {"name": "bob", "family": "other", "role": "author", "keys": [6], "revoked": []},
+        {"name": "cy", "family": "", "role": "reviewer", "keys": [8], "revoked": []}
+      ],
+      "sessions": [
+        {"n": 31, "actor": "ada", "touched": [["notes", "n1"]]},
+        {"n": 32, "actor": "ada", "touched": [["notes", "n2"]]},
+        {"n": 33, "actor": "ghost", "touched": [["notes", "n5"]]},
+        {"n": 34, "actor": "cy", "touched": [["notes", "n6"]]}
+      ],
+      "reverts": [32],
+      "adopts": [
+        {"table": "notes", "id": "n3", "to": "unattributed"},
+        {"table": "notes", "id": "n4", "to": "bob"}
+      ],
+      "expect": {
+        "writers": [
+          ["notes", "n1", ["ed"]],
+          ["notes", "n3", null],
+          ["notes", "n4", ["other"]],
+          ["notes", "n5", null],
+          ["notes", "n6", null]
+        ],
+        "writers_absent": [["notes", "n2"], ["notes", "n9"]]
+      }
+    },
+    {
+      "name": "duplicate-claim",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["none"]}
+      ],
+      "expect": {"structural": "duplicate-claim"}
+    },
+    {
+      "name": "nonauto-no-expiry",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "ada", "sig": ["ok", 2], "body": {}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "target-absent-correction",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "supersedes": 99}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "maintainer-batch",
+      "claims": [{"n": 10, "kind": "audit", "actor": "maintainer", "sig": ["none"]}],
+      "batches": [{"n": 100, "actor": "maintainer", "claims": [10]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "maintainer", "sig": ["ok", 4]}],
+      "expect": {"reason": {"10": null}, "batch_covers": [10], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "retract-before-expiry",
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "ada", "sig": ["ok", 2], "body": {"expires_ms": 100}},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "expect": {"reason": {"10": "retracted", "11": null}}
+    },
+    {
+      "name": "automation-missing-first-seen",
+      "claims": [{"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": null, "body": {"expires_ms": 2000}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "canonical-false",
+      "claims": [{"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2], "canonical": false}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "purge-unsorted",
+      "claims": [{"n": 10, "kind": "purge", "actor": "owner", "sig": ["ok", 1], "subject": ["change", 12], "body": {"reason": "noise", "targets": [["notes", "n2", 12], ["notes", "n1", 11]]}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "purge-not-owner",
+      "claims": [{"n": 10, "kind": "purge", "actor": "ada", "sig": ["ok", 2], "subject": ["change", 12], "body": {"reason": "noise", "targets": [["notes", "n1", 11]]}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "retract-bad-reason",
+      "why": "a1 matches CODE_RE from evidence_ref and fails systables::reason_code",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 2], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "a1"}}
+      ],
+      "expect": {"reason": {"10": null, "11": "malformed"}}
+    },
+    {
+      "name": "carry-skips-a-foreign-retraction",
+      "why": "ada's revoked key retracts bob's present claim: malformed, so the carry does not take it",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "bob", "sig": ["ok", 6]},
+        {"n": 11, "kind": "retract", "actor": "ada", "sig": ["ok", 7], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 11, "hash": 11}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": null, "11": "malformed"}, "carry_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "carry-skips-a-long-automation-confirm",
+      "why": "automation confirm by a revoked key past 30 days: malformed, not carried",
+      "anchor": {"owners": [1], "owner_revoked": [5], "maintainers": [4], "automation": [9], "automation_revoked": []},
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "automation", "sig": ["ok", 9], "first_seen_ms": 1000, "body": {"expires_ms": 31536001000}}
+      ],
+      "batches": [{"n": 100, "actor": "owner", "items": [{"table": "_claims", "row": 10, "hash": 10}]}],
+      "seals": [{"n": 200, "scope": "carry", "root": 100, "actor": "owner", "sig": ["ok", 1]}],
+      "expect": {"reason": {"10": "malformed"}, "carry_covers": [], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    },
+    {
+      "name": "void-name-outside-the-table",
+      "claims": [{"n": 10, "kind": "void", "actor": "owner", "sig": ["ok", 1], "subject": ["key", "void", "audit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "body": {}}],
+      "expect": {"reason": {"10": null}}
+    },
+    {
+      "name": "void-numeric-name",
+      "claims": [{"n": 10, "kind": "void", "actor": "owner", "sig": ["ok", 1], "subject": ["key", "void", "1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "body": {}}],
+      "expect": {"reason": {"10": "malformed"}}
+    },
+    {
+      "name": "cross-actor-correction",
+      "claims": [
+        {"n": 10, "kind": "audit", "actor": "ada", "sig": ["ok", 2]},
+        {"n": 11, "kind": "audit", "actor": "bob", "sig": ["ok", 6], "session": 4, "supersedes": 10}
+      ],
+      "expect": {"reason": {"10": null, "11": "malformed"}}
+    },
+    {
+      "name": "automation-confirm-and-retract-batch",
+      "as_of_ms": 1500,
+      "claims": [
+        {"n": 10, "kind": "confirm", "actor": "automation", "sig": ["none"], "first_seen_ms": 1000, "body": {"expires_ms": 2000}},
+        {"n": 11, "kind": "retract", "actor": "automation", "sig": ["none"], "session": 4, "subject": ["claim", 10], "supersedes": 10, "body": {"reason": "noise"}}
+      ],
+      "batches": [{"n": 100, "actor": "automation", "claims": [10, 11]}],
+      "seals": [{"n": 200, "scope": "batch", "root": 100, "actor": "automation", "sig": ["ok", 9]}],
+      "expect": {"reason": {"10": "retracted", "11": null}, "batch_covers": [10, 11], "check_batch": {"200": "ok"}, "effective": {"200": true}}
+    }
+  ]
+}

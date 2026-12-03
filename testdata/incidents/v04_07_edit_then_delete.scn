@@ -1,0 +1,104 @@
+依據：撤銷歸屬模型（修改後刪除與衝突）
+# 期望判定：S 修改後 T 刪除，撤銷保持刪除並記衝突。
+name: edit-then-delete
+
+# S 把 weight 從 0 改成 4。T 接著刪掉整筆。
+# 撤銷 S 時這是「改完之後被人刪除」：保持不存在，並記衝突。不得把 S 之前的版本救回來。
+
+vtx
+cretula-text 1 table=note scope=east
+
+record note:east:n001
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 0
+/ weight
+@ title
+~ 00000000000000000000000000000006
+= "alpha"
+/ title
+@ body.text
+~ 00000000000000000000000000000007
+= "Before S edited it."
+/ body.text
+end
+
+record note:east:n002
+@ _origin
+~ 00000000000000000000000000000008
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000009
+= "note"
+/ kind
+@ zone
+~ 0000000000000000000000000000000a
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000b
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000c
+= 7
+/ weight
+@ body.text
+~ 0000000000000000000000000000000d
+= "Bystander note."
+/ body.text
+end
+---
+
+history
+write session=S note:east:n001 weight 4
+delete session=T note:east:n001
+
+step 1
+actor: clerk-r
+session: R7
+scope: zone=east
+grant: none
+action: revert_session
+target: S
+mode: apply
+confirm: none
+expect:
+  verdict: allow
+  exit: 0
+  applied: true
+  revert_commit: new
+  field_check: per_field
+  replay_control: skip-S
+  commit_seq:
+    "1": S
+    "2": T
+  attribution:
+    note:east:n001.exists: last_non_s=T seq=2 value_after=absent
+  conflict: note:east:n001.exists
+  reverts:
+    session: S
+    by_session: R7
+  testimony: unchanged
+  grade:
+    note:east:n002: 0
+  fields:
+    note:east:n001: absent
+    note:east:n002.weight: 7

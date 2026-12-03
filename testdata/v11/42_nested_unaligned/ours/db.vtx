@@ -1,0 +1,20 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ mix[+]
+~ a1000000000000000000000000000001
+= "ie"
+/ mix[+]
+@ mix[+]
+= []
+/ mix[+]
+@ mix[+][+]
+= "a"
+/ mix[+][+]
+@ mix[k=444444444444-1]
+= {}
+/ mix[k=444444444444-1]
+@ mix[k=444444444444-1].name
+= "n"
+/ mix[k=444444444444-1].name
+end

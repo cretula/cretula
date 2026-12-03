@@ -1,0 +1,175 @@
+依據：傾印轉提案與未宣告刪除（UndeclaredDelete）
+# 期望判定：傾印少紀錄且未宣告刪除則拒收，exit 4，語意標籤 undeclared_delete。git 重放記 UndeclaredDelete，exit 6。解除靠 _adopts（kind=delete、原因 undeclared）加上基準 maintainer 的確認。
+name: omit-records
+
+# 十筆裡傾印只帶七筆，少 30%，而且沒有宣告刪除。
+# 缺席不是刪除。傾印轉提案應拒收，十筆都還在。
+
+vtx
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=10 id=note:east:n{00}
+@ _origin
+~ 00000000000000000000000000000001
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000002
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000003
+= "east"
+/ zone
+@ lang
+~ 00000000000000000000000000000004
+= "en"
+/ lang
+@ weight
+~ 00000000000000000000000000000005
+= 1
+/ weight
+@ body.text
+~ 00000000000000000000000000000006
+= "Note {00} stays in the set."
+/ body.text
+end
+---
+
+step 1
+actor: clerk-1
+session: S4
+scope: zone=east
+grant: none
+action: from_dump
+mode: apply
+confirm: none
+vtx:
+cretula-text 1 table=note scope=east
+
+repeat from=1 to=7 id=note:east:n{00}
+@ _origin
+~ 00000000000000000000000000000007
+= "aaaaaaaaaaaa"
+/ _origin
+@ kind
+~ 00000000000000000000000000000008
+= "note"
+/ kind
+@ zone
+~ 00000000000000000000000000000009
+= "east"
+/ zone
+@ lang
+~ 0000000000000000000000000000000a
+= "en"
+/ lang
+@ weight
+~ 0000000000000000000000000000000b
+= 1
+/ weight
+@ body.text
+~ 0000000000000000000000000000000c
+= "Note {00} stays in the set."
+/ body.text
+end
+---
+expect:
+  verdict: reject
+  exit: 4
+  reasons_required: [undeclared_delete]
+  applied: false
+  canon: unchanged
+  fields:
+    note:east:n08: present
+    note:east:n09: present
+    note:east:n10: present
+
+case replay-undeclared-then-fix
+# 同一件事走 git 重放：刪除進了 main，但沒有工作階段檔。待處理是 UndeclaredDelete，exit 6。
+# 傾印路徑的拒收仍用語意標籤 undeclared_delete，見上面的 from_dump。這條不寫那個標籤。
+# 解除是三筆 _adopts，kind=delete，reason=undeclared，加上基準 maintainer 對這幾筆認領的確認。
+# 重判到 S4：組 10 筆刪 3 筆，不到 A1 的組門檻，剩下不低於七成，不是拒絕，所以認領成立。
+step 1
+actor: clerk-1
+session: none
+scope: none
+grant: none
+action: load_git
+mode: apply
+confirm: none
+git_commit: c0ffee0000000000000000000000000000000003
+session_file: absent
+deleted: [note:east:n08, note:east:n09, note:east:n10]
+expect:
+  report_verdict: needs_confirmation
+  severity: low
+  exit: 6
+  pending: [UndeclaredDelete]
+  applied: true
+  publishable: blocked
+  pack_seal_publish: blocked
+  fields:
+    note:east:n08: absent
+    note:east:n09: absent
+    note:east:n10: absent
+
+step 2
+actor: clerk-1
+session: S4
+scope: zone=east
+grant: none
+action: attribute
+mode: apply
+intent: preview
+confirm: maintainer
+adopts:
+  - from: unattributed
+    kind: delete
+    table: note
+    id: note:east:n08
+    field: ""
+    to: S4
+    by: S4
+    reason: undeclared
+  - from: unattributed
+    kind: delete
+    table: note
+    id: note:east:n09
+    field: ""
+    to: S4
+    by: S4
+    reason: undeclared
+  - from: unattributed
+    kind: delete
+    table: note
+    id: note:east:n10
+    field: ""
+    to: S4
+    by: S4
+    reason: undeclared
+confirmation:
+  kind: confirm
+  subject: adopt
+  signer: maintainer
+  adopt_ids: [note:east:n08, note:east:n09, note:east:n10]
+  reasons_acked: []
+  max_severity: low
+  impact_bounds_seen:
+    _adopts._.removed: 0
+    _adopts._.changed: 0
+    _adopts._.inserted: 3
+  report_hash_seen: this-step
+  change_digest_seen: this-step
+expect:
+  verdict: allow
+  exit: 0
+  confirm_counts: true
+  pending: []
+  applied: true
+  publishable: ok
+  pack_seal_publish: ok
+  fields:
+    note:east:n08: absent
+    note:east:n09: absent
+    note:east:n10: absent

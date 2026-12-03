@@ -1,0 +1,46 @@
+cretula-text 1 table=stall scope=gb-ie
+
+record stall.snag:gb-ie:s001
+@ _origin
+~ 0f6a2c9e4b7d1a3c0000000000000000
+= "9c1e2b7a04d1"
+/ _origin
+@ kind
+~ 5be01d7c93a4e2f60000000000000000
+= "stall.snag"
+/ kind
+@ cc[+]
+~ 9d24e7a1c0b35f880000000000000000
+= "ie"
+/ cc[+]
+@ weight
+~ 2c7f9a0e61d4b3a50000000000000000
+= 3
+/ weight
+@ ratio
+~ e41b6d08a2f7c9530000000000000000
+= #1.50
+/ ratio
+@ body.text
+~ 73a9c5e2d10f4b860000000000000000
+=|
+| Hang on, the code went to my old phone.
+| Let me find it.
+/ body.text
+@ sources[k=9c1e2b7a04d1-1]
+~ b8d3f0a64e927c150000000000000000
+= {}
+/ sources[k=9c1e2b7a04d1-1]
+@ sources[k=9c1e2b7a04d1-1].url
+= "https://example.org/guide"
+/ sources[k=9c1e2b7a04d1-1].url
+@ sources[k=9c1e2b7a04d1-1].supports
+= "yes"
+/ sources[k=9c1e2b7a04d1-1].supports
+end
+
+masked stall.snag:gb-ie:s002 v1:c946d8b576d4fbba19f92d743e886c2cb757319081be709ba5c22322ebad3189
+leaf _origin 77ab0c3e5d120000000000000000000000000000000000000000000000000000
+leaf kind 5d0c9e1a2b330000000000000000000000000000000000000000000000000000
+leaf body e9b07a6c1f450000000000000000000000000000000000000000000000000000
+end
