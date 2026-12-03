@@ -188,6 +188,10 @@ impl Vfs for OsVfs {
                 o.write(true).create_new(true);
             }
         }
+        // A file this creates is the owner's alone; an existing file keeps
+        // its mode.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         Ok(OsFile {
             file: o.open(path)?,
             #[cfg(windows)]
@@ -1079,6 +1083,25 @@ mod tests {
         let second = OsVfs.open(&path, OpenMode::Create).expect("open");
         assert!(second.try_lock().expect("lock"), "the copy kept the dropped handle's lock");
         drop((second, copy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file the store creates is the owner's alone; opening an existing
+    /// file leaves its mode as it is.
+    #[test]
+    fn created_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cretula-vfs-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let mode = |name: &str| fs::metadata(dir.join(name)).expect("metadata").permissions().mode() & 0o777;
+        drop(OsVfs.open(&dir.join("s.vlog"), OpenMode::Create).expect("create"));
+        drop(OsVfs.open(&dir.join("s.vidx.tmp"), OpenMode::CreateNew).expect("create new"));
+        assert_eq!(mode("s.vlog"), 0o600);
+        assert_eq!(mode("s.vidx.tmp"), 0o600);
+        fs::set_permissions(dir.join("s.vlog"), fs::Permissions::from_mode(0o640)).expect("chmod");
+        drop(OsVfs.open(&dir.join("s.vlog"), OpenMode::Create).expect("reopen"));
+        assert_eq!(mode("s.vlog"), 0o640);
         let _ = fs::remove_dir_all(&dir);
     }
 }

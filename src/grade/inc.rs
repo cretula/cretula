@@ -411,6 +411,7 @@ fn plan(
         check_sigs(&jobs, &|k| cache.contains(k), opts.threads)
     };
     let (new_ok, verifications) = new_ok;
+    store::note_verified(&new_ok);
     let gone: Vec<Hash> = settled_gone
         .iter()
         .filter_map(|(_, s)| s.signing_message().ok().map(|m| sig_cache_key(&s.sig, &m)))

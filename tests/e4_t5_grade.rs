@@ -892,6 +892,95 @@ fn store_without_anchor_is_trust_unavailable() {
     assert_eq!(grade::read_stamp(&*txn).expect("stamp").expect("some").status, Status::TrustUnavailable);
 }
 
+/// A verification cache row written into the store file by someone who can
+/// edit it (here through the backend, which writes the frame and its CRC
+/// as an edit with a recomputed CRC would) does not make a forged signature
+/// count after a reopen, and the next full recompute drops the row.
+#[test]
+fn a_planted_cache_row_does_not_pass_a_forged_signature() {
+    let _g = locked();
+    let w = world();
+    // Bob's audit of n2 with a signature that does not verify: n2 stays at D1.
+    let mut forged = audit(&w.n2, "bob", BOB, 40);
+    let mut bad = forged.sig.as_ref().expect("sig").sig().to_vec();
+    bad[0] ^= 1;
+    forged.sig = Some(Sig::new(key(BOB), &bad).expect("sig"));
+    let msg = forged.claim.signing_message().expect("msg");
+    let planted = sig_cache_key(forged.sig.as_ref().expect("sig"), &msg);
+    let mut recs = vec![session_rec()];
+    recs.extend(w.recs.iter().cloned());
+    recs.push(claim_rec(&forged));
+    let dir = std::env::temp_dir().join(format!("e4t5-planted-{}", std::process::id()));
+    let reopen = || {
+        cretula::storage::log::LogBackend::open(
+            cretula::storage::vfs::OsVfs,
+            &dir,
+            "p",
+            replay::engine_config([5; 16], anchor().genesis),
+        )
+        .expect("reopen")
+    };
+    let n1 = vec![("notes".to_owned(), "n1".to_owned())];
+    {
+        let mut b = s1(&dir, "p");
+        let mut txn = begin_dyn(&mut b);
+        step(&mut *txn, &recs, &[], NOW);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+        assert_eq!(grade::ids(&*b.snapshot().expect("snap"), "grade=2").expect("ids"), n1);
+    }
+    {
+        let mut b = reopen();
+        let mut txn = begin_dyn(&mut b);
+        let mut k = vec![grade::KEY_CACHE];
+        k.extend_from_slice(&planted.0);
+        txn.kv_put(Kv::Upper(grade::GRADE_UPPER_ID), &k, &[0x01]).expect("plant");
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    {
+        let mut b = reopen();
+        let mut txn = begin_dyn(&mut b);
+        // A delete is not an incremental step: the whole head is recomputed.
+        step(&mut *txn, &[], &[("notes", "n3")], NOW + 1000);
+        assert!(grade::last_maintained().expect("ran").full());
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+        let s = b.snapshot().expect("snap");
+        assert_eq!(grade::ids(&*s, "grade=2").expect("ids"), n1, "the planted row made the forged audit count");
+        assert_eq!(grade::stored_entries(&*s).expect("stored"), grade::grade_head(&*s).expect("grade").entries());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file of a store on disk is the owner's alone.
+#[cfg(unix)]
+#[test]
+fn store_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = locked();
+    let w = world();
+    let dir = std::env::temp_dir().join(format!("e4t5-mode-{}", std::process::id()));
+    {
+        let mut b = s1(&dir, "m");
+        let mut recs = vec![session_rec()];
+        recs.extend(w.recs.iter().cloned());
+        let mut txn = begin_dyn(&mut b);
+        step(&mut *txn, &recs, &[], NOW);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let mut seen = 0;
+    for e in std::fs::read_dir(&dir).expect("dir") {
+        let e = e.expect("entry");
+        let mode = e.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", e.path().display());
+        seen += 1;
+    }
+    assert!(seen >= 2, "{seen} files");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- publish ticket
 
 fn rec_of(table: &str, id: &str, fields: Vec<(&str, Value)>) -> Record {

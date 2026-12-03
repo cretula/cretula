@@ -33,7 +33,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    AnchorInput, Body, GradeState, KEY_CACHE, KEY_STAMP, LevelTree, Options, Parts, Row, RowGrade, Snap, Stamp, Status,
+    AnchorInput, Body, GradeState, KEY_STAMP, LevelTree, Options, Parts, Row, RowGrade, Snap, Stamp, Status,
     grade_inner, pins_of, tag_prefix, trust_view,
 };
 use crate::ce::Value;
@@ -173,6 +173,30 @@ static WARM: Mutex<Option<Box<Warm>>> = Mutex::new(None);
 
 /// Record versions seen masked in this process, in any store.
 static MASKED_SEEN: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+
+/// Verification cache keys of signatures whose arithmetic passed in this
+/// process: what a full recompute takes as verified. The table's cache rows
+/// are never read back as verified: anyone who can write the store file can
+/// write one. The last full recompute replaces the set with its own keys,
+/// so it holds one store's signatures.
+static VERIFIED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+
+fn verified_here() -> BTreeSet<Hash> {
+    VERIFIED.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+fn keep_verified(keys: &BTreeSet<Hash>) {
+    if let Ok(mut v) = VERIFIED.lock() {
+        v.clone_from(keys);
+    }
+}
+
+/// Adds the keys of signatures an incremental step verified.
+pub(super) fn note_verified<'a>(keys: impl IntoIterator<Item = &'a Hash>) {
+    if let Ok(mut v) = VERIFIED.lock() {
+        v.extend(keys);
+    }
+}
 
 pub(super) fn note_masked(hashes: impl IntoIterator<Item = Hash>) {
     if let Ok(mut m) = MASKED_SEEN.lock() {
@@ -541,19 +565,6 @@ fn scan_all(r: &dyn BackendRead) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
     Ok(out)
 }
 
-pub(super) fn stored_cache_keys(r: &dyn BackendRead) -> Result<BTreeSet<Hash>> {
-    let mut keys = BTreeSet::new();
-    let start = [KEY_CACHE];
-    let end = [KEY_CACHE + 1];
-    r.kv_scan(GRADE, KeyRange::new(Some(&start), Some(&end)), &mut |k, _| {
-        if let Ok(h) = <[u8; 32]>::try_from(&k[1..]) {
-            keys.insert(Hash(h));
-        }
-        ScanStep::Continue
-    })?;
-    Ok(keys)
-}
-
 /// How a [`maintain`] brought the table up to date.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Path {
@@ -672,10 +683,11 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
         }
     };
     let warm = Options {
-        warm: Some(Arc::new(SigCache::with(stored_cache_keys(&*txn)?))),
+        warm: Some(Arc::new(SigCache::with(verified_here()))),
         ..opts
     };
     let (g, parts) = grade_store_parts(&*txn, &warm, anchor.as_ref(), true, true)?;
+    keep_verified(&g.cache);
     if let Some((p, view)) = parts {
         put_warm(Box::new(Warm {
             stamp: g.stamp.clone(),

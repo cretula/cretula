@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Security: grading no longer takes the verification cache rows stored in the grade table as verified signatures (anyone who could write the store file could plant one); only checks run in the current process are reused. On Unix, store files and device pack-state files and directories are now created owner-only (0600, 0700).
+
 ## 0.1.0
 
 - First release of cretula as a standalone crate, split out of an application repository.

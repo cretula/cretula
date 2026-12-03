@@ -12,7 +12,8 @@
 //! `pack-state.tmp`, and `<pack_hash hex>-<seal_id hex>`. Anything else,
 //! including a path part, is refused. Directory sync is a call on Unix. The
 //! standard library has no directory sync elsewhere, so there it does nothing
-//! and the rename alone is the order.
+//! and the rename alone is the order. On Unix the files and directories it
+//! creates are the owner's alone (mode 0600 and 0700).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
@@ -157,7 +158,7 @@ impl FsDir {
         // Outermost first: each new directory's entry is synced before the
         // next one is made inside it.
         for dir in made.iter().rev() {
-            match fs::create_dir(dir) {
+            match make_dir(dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(StateFault::Io("io-open")),
@@ -195,8 +196,26 @@ fn device_name(name: &str) -> bool {
         && raw.iter().enumerate().all(|(at, byte)| if at == 64 { *byte == b'-' } else { matches!(byte, b'0'..=b'9' | b'a'..=b'f') })
 }
 
+/// Options that create a file only the owner may read or write (Unix; the
+/// platform default elsewhere). An existing file keeps its mode.
+fn owner_only(o: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
+    o
+}
+
+/// Makes the directory `dir`, only the owner's on Unix.
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    let b = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(b, 0o700);
+    b.create(dir)
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StateFault> {
-    let mut file = File::create(path).map_err(|_| StateFault::Io("io-write"))?;
+    let mut file = owner_only(OpenOptions::new().write(true).create(true).truncate(true))
+        .open(path)
+        .map_err(|_| StateFault::Io("io-write"))?;
     file.write_all(bytes).map_err(|_| StateFault::Io("io-write"))?;
     file.sync_all().map_err(|_| StateFault::Io("io-file-sync"))
 }
@@ -254,10 +273,7 @@ impl Durable for FsDir {
         if self.held.is_some() {
             return Err(StateFault::Locked);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let file = owner_only(OpenOptions::new().create(true).truncate(false).write(true))
             .open(self.root.join(LOCK_NAME))
             .map_err(|_| StateFault::Io("io-lock"))?;
         match file.try_lock() {
@@ -341,5 +357,35 @@ impl Durable for FsDir {
         } else {
             false
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Directories the open makes and every file the device writes are the
+    /// owner's alone.
+    #[test]
+    fn made_directories_and_written_files_are_owner_only() {
+        let base = std::env::temp_dir().join(format!("cretula-install-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("a").join("b");
+        let mut dir = FsDir::open(&root).expect("open");
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+        for made in [&base, &base.join("a"), &root] {
+            assert_eq!(mode(made), 0o700, "{}", made.display());
+        }
+        let pack = format!("{}-{}", "a".repeat(64), "b".repeat(64));
+        dir.write_sync(STATE_TEMP, b"state", Cut::StateTempSync).expect("state");
+        dir.write_sync(&pack, b"pack", Cut::PackSync).expect("pack");
+        dir.lock().expect("lock");
+        for name in [STATE_TEMP, pack.as_str(), LOCK_NAME] {
+            assert_eq!(mode(&root.join(name)), 0o600, "{name}");
+        }
+        dir.unlock();
+        let _ = fs::remove_dir_all(&base);
     }
 }
