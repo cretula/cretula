@@ -1,0 +1,50 @@
+name: release
+
+# Publishes to crates.io when a tag vX.Y.Z is pushed. The job waits in the
+# `release` environment for the maintainer's approval, then gets a short-lived
+# crates.io token through Trusted Publishing; no token is stored in this repository.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs:
+#   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
+#   dtolnay/rust-toolchain 1.97.0              fa51344246423bb1896f389ae2a83b9784ddb363
+#   rust-lang/crates-io-auth-action v1.0.6     3268eb413133e2960fa4ae0e963ca76380c54cd9
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: The tag matches Cargo.toml and is on main
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "tag $TAG does not match Cargo.toml version $version"; exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $TAG is not on main"; exit 1
+          fi
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
