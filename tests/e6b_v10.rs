@@ -591,6 +591,14 @@ fn the_store_and_the_body_land_together_and_never_replace_an_output() {
     cretula::storage::open_snapshot(cretula::storage::vfs::OsVfs, &out, "mainline", cretula::j1_ci::backend_config(ci_common::genesis()))
         .expect("the store opens in place");
     assert!(names(&dir.0).iter().all(|n| !n.starts_with(".ddpub-") && !n.starts_with(".j1ci-")), "no staging is left: {:?}", names(&dir.0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&out), 0o700, "the output directory is the owner's alone");
+        assert_eq!(mode(&out.join(BODY_FILE)), 0o600, "the body is the owner's alone");
+        assert_eq!(mode(&out.join("mainline.vlog")), 0o600, "the store is the owner's alone");
+    }
     let before = fs::read(out.join(BODY_FILE)).expect("body");
     let err = land(&repo, &out).expect_err("an existing output");
     assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists), "{err}");

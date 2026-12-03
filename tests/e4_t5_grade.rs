@@ -978,6 +978,24 @@ fn store_files_are_owner_only() {
         seen += 1;
     }
     assert!(seen >= 2, "{seen} files");
+    // An existing file keeps the mode its owner gave it: opening and writing
+    // a store never changes the permissions of its log.
+    let vlog = dir.join("m.vlog");
+    std::fs::set_permissions(&vlog, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    {
+        let mut b = cretula::storage::log::LogBackend::open(
+            cretula::storage::vfs::OsVfs,
+            &dir,
+            "m",
+            replay::engine_config([5; 16], anchor().genesis),
+        )
+        .expect("reopen");
+        let mut txn = begin_dyn(&mut b);
+        step(&mut *txn, &[record("notes", "n9", vec![("text", sv("nine"))])], &[], NOW + 1000);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    assert_eq!(std::fs::metadata(&vlog).expect("metadata").permissions().mode() & 0o777, 0o644);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
