@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-labelledby="t d">
+  <title id="t">cretula</title>
+  <desc id="d">A clay seal stamped with a hash tree, next to the name cretula and the line: storage you can prove.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0c1224"/>
+      <stop offset="1" stop-color="#141d3a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.14" cy="0.5" r="0.55">
+      <stop offset="0" stop-color="#e07a4d" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#e07a4d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="clay" cx="0.36" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#f0a274"/>
+      <stop offset="0.55" stop-color="#d9713f"/>
+      <stop offset="1" stop-color="#a84a25"/>
+    </radialGradient>
+    <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#7aa2f7" fill-opacity="0.16"/>
+    </pattern>
+    <clipPath id="card">
+      <rect width="1200" height="340" rx="22"/>
+    </clipPath>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+  </style>
+
+  <g clip-path="url(#card)">
+    <rect width="1200" height="340" fill="url(#bg)"/>
+    <rect width="1200" height="340" fill="url(#dots)"/>
+    <rect width="1200" height="340" fill="url(#glow)"/>
+
+    <!-- hash tree in the background, right side -->
+    <g fill="none" stroke="#7aa2f7" stroke-opacity="0.3" stroke-width="2" stroke-linecap="round">
+      <path d="M1010 64 L946 128 M1010 64 L1074 128"/>
+      <path d="M946 128 L914 192 M946 128 L978 192 M1074 128 L1042 192 M1074 128 L1106 192"/>
+      <path d="M914 192 L898 256 M914 192 L930 256 M978 192 L962 256 M978 192 L994 256 M1042 192 L1026 256 M1042 192 L1058 256 M1106 192 L1090 256 M1106 192 L1122 256"/>
+    </g>
+    <g fill="#141d3a" stroke="#7aa2f7" stroke-opacity="0.55" stroke-width="2">
+      <rect x="996" y="50" width="28" height="28" rx="7"/>
+      <rect x="934" y="116" width="24" height="24" rx="6"/>
+      <rect x="1062" y="116" width="24" height="24" rx="6"/>
+      <rect x="904" y="182" width="20" height="20" rx="5"/>
+      <rect x="968" y="182" width="20" height="20" rx="5"/>
+      <rect x="1032" y="182" width="20" height="20" rx="5"/>
+      <rect x="1096" y="182" width="20" height="20" rx="5"/>
+    </g>
+    <g fill="#7aa2f7" fill-opacity="0.5">
+      <circle cx="898" cy="258" r="5"/><circle cx="930" cy="258" r="5"/>
+      <circle cx="962" cy="258" r="5"/><circle cx="994" cy="258" r="5"/>
+      <circle cx="1026" cy="258" r="5"/><circle cx="1058" cy="258" r="5"/>
+      <circle cx="1090" cy="258" r="5"/><circle cx="1122" cy="258" r="5"/>
+    </g>
+    <rect x="996" y="50" width="28" height="28" rx="7" fill="#e07a4d" fill-opacity="0.9" stroke="#f0a274" stroke-width="2"/>
+    <!-- one proven path, root to leaf -->
+    <path d="M1010 78 L946 116 M946 140 L978 182 M978 202 L962 252" fill="none" stroke="#e07a4d" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="962" cy="258" r="6.5" fill="#e07a4d"/>
+
+    <!-- the seal -->
+    <g>
+      <path d="M22 98 C 70 120, 118 150, 150 170 S 240 226, 286 252" fill="none" stroke="#c9a57e" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round"/>
+      <path d="M26 250 C 74 224, 118 194, 150 170 S 232 110, 282 86" fill="none" stroke="#c9a57e" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round"/>
+      <path d="M150 82 C 178 80, 206 92, 222 114 C 238 134, 244 162, 236 188 C 228 216, 206 240, 176 250 C 150 258, 120 254, 98 238 C 74 222, 60 194, 62 166 C 64 136, 80 108, 106 94 C 120 86, 134 82, 150 82 Z" fill="url(#clay)"/>
+      <path d="M150 82 C 178 80, 206 92, 222 114 C 238 134, 244 162, 236 188 C 228 216, 206 240, 176 250 C 150 258, 120 254, 98 238 C 74 222, 60 194, 62 166 C 64 136, 80 108, 106 94 C 120 86, 134 82, 150 82 Z" fill="none" stroke="#f6c19c" stroke-opacity="0.45" stroke-width="2"/>
+      <circle cx="150" cy="168" r="66" fill="#7a3216" fill-opacity="0.16" stroke="#6f2c12" stroke-opacity="0.5" stroke-width="3"/>
+      <g fill="none" stroke="#5b230d" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M150 132 L120 166 M150 132 L180 166"/>
+        <path d="M120 166 L104 200 M120 166 L136 200 M180 166 L164 200 M180 166 L196 200"/>
+      </g>
+      <g fill="#5b230d">
+        <rect x="138" y="118" width="24" height="24" rx="6"/>
+        <rect x="110" y="156" width="20" height="20" rx="5"/>
+        <rect x="170" y="156" width="20" height="20" rx="5"/>
+        <circle cx="104" cy="202" r="7"/><circle cx="136" cy="202" r="7"/>
+        <circle cx="164" cy="202" r="7"/><circle cx="196" cy="202" r="7"/>
+      </g>
+      <path d="M92 124 C 104 106, 124 96, 146 94" fill="none" stroke="#ffe1c8" stroke-opacity="0.5" stroke-width="4" stroke-linecap="round"/>
+    </g>
+
+    <!-- name and lines -->
+    <text x="312" y="170" class="sans" font-size="96" font-weight="700" letter-spacing="-2" fill="#f5efe6">cretula</text>
+    <text x="316" y="222" class="sans" font-size="29" font-weight="500" fill="#d5ddef">Storage you can prove.</text>
+    <text x="316" y="264" class="mono" font-size="17" fill="#8fa0c2">content-addressed · history-independent</text>
+    <text x="316" y="290" class="mono" font-size="17" fill="#8fa0c2">offline proofs · guarded writes · Rust std only</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1199" height="339" rx="22" fill="none" stroke="#2a3760"/>
+</svg>

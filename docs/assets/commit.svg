@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="t d">
+  <title id="t">Where the commit point is</title>
+  <desc id="d">A commit takes the writer lock, appends its frames to the log in one write, syncs, writes one of two superblock slots, and syncs again. That second sync is the commit point. The index file is brought forward afterwards. Power loss anywhere leaves the previous state or the new one, whole.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0c1224"/>
+      <stop offset="1" stop-color="#141d3a"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+    .card { fill: #101830; stroke: #25325c; }
+    .dot { fill: #141d3a; stroke: #8fa0c2; stroke-width: 2; }
+    .num { font-size: 15px; font-weight: 700; fill: #d5ddef; text-anchor: middle; }
+    .what { font-size: 15px; font-weight: 700; fill: #e8eefb; text-anchor: middle; }
+    .how { font-size: 13px; fill: #8fa0c2; text-anchor: middle; }
+    .note { font-size: 13.5px; fill: #c3cee6; }
+  </style>
+
+  <rect width="1200" height="400" rx="22" fill="url(#bg)"/>
+  <rect x="0.5" y="0.5" width="1199" height="399" rx="22" fill="none" stroke="#2a3760"/>
+
+  <text x="40" y="52" class="sans" font-size="25" font-weight="700" fill="#f5efe6">Where the commit point is</text>
+  <text x="1160" y="50" class="mono" font-size="14" fill="#8fa0c2" text-anchor="end">append log, two superblock slots</text>
+
+  <g class="mono">
+    <rect x="60" y="88" width="1080" height="34" rx="17" fill="#7aa2f7" fill-opacity="0.1" stroke="#7aa2f7" stroke-opacity="0.5"/>
+    <text x="600" y="110" font-size="14" fill="#a9c1fb" text-anchor="middle">power loss anywhere on this line leaves the previous state or the new one, whole</text>
+  </g>
+
+  <path d="M110 176 L870 176" stroke="#8fa0c2" stroke-width="3" stroke-linecap="round"/>
+  <path d="M870 176 L1060 176" stroke="#7ee2a8" stroke-width="3" stroke-linecap="round"/>
+
+  <g class="mono">
+    <circle class="dot" cx="110" cy="176" r="18"/><text class="num" x="110" y="181">1</text>
+    <text class="what" x="110" y="228">begin</text>
+    <text class="how" x="110" y="249">writer lock, budget</text>
+
+    <circle class="dot" cx="300" cy="176" r="18"/><text class="num" x="300" y="181">2</text>
+    <text class="what" x="300" y="228">append</text>
+    <text class="how" x="300" y="249">frames, one write</text>
+
+    <circle class="dot" cx="490" cy="176" r="18"/><text class="num" x="490" y="181">3</text>
+    <text class="what" x="490" y="228">sync</text>
+    <text class="how" x="490" y="249">the frames are down</text>
+
+    <circle class="dot" cx="680" cy="176" r="18"/><text class="num" x="680" y="181">4</text>
+    <text class="what" x="680" y="228">write slot</text>
+    <text class="how" x="680" y="249">superblock txn % 2</text>
+
+    <circle cx="870" cy="176" r="30" fill="#e9825a" fill-opacity="0.18"/>
+    <circle cx="870" cy="176" r="21" fill="#e9825a" stroke="#f6c19c" stroke-width="2"/>
+    <text class="num" x="870" y="181" fill="#0c1224">5</text>
+    <text class="what" x="870" y="228" fill="#f0a274">sync</text>
+    <text class="how" x="870" y="249" fill="#f0a274">the commit point</text>
+
+    <circle class="dot" cx="1060" cy="176" r="18" stroke="#7ee2a8"/><text class="num" x="1060" y="181">6</text>
+    <text class="what" x="1060" y="228">catch up</text>
+    <text class="how" x="1060" y="249">.vidx, then unlock</text>
+  </g>
+
+  <g class="mono">
+    <rect class="card" x="40" y="284" width="360" height="84" rx="12"/>
+    <rect x="40" y="296" width="5" height="60" rx="2.5" fill="#f08fb0"/>
+    <text class="note" x="62" y="320">A failed final sync is CommitUncertain:</text>
+    <text class="note" x="62" y="342">check commit_landed() before a retry.</text>
+
+    <rect class="card" x="420" y="284" width="360" height="84" rx="12"/>
+    <rect x="420" y="296" width="5" height="60" rx="2.5" fill="#ecd06f"/>
+    <text class="note" x="442" y="320">.vidx is only a cache: lose it and the</text>
+    <text class="note" x="442" y="342">log replays to the same contents.</text>
+
+    <rect class="card" x="800" y="284" width="360" height="84" rx="12"/>
+    <rect x="800" y="296" width="5" height="60" rx="2.5" fill="#4fd1c5"/>
+    <text class="note" x="822" y="320">Readers need no registry: committed</text>
+    <text class="note" x="822" y="342">bytes are never written again.</text>
+  </g>
+</svg>
