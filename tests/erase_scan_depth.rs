@@ -1103,6 +1103,46 @@ fn stored_in(table: &str, field: &str, value: Value) -> Record {
     rec
 }
 
+/// Fourth recheck N2-a: a confirmation's `max_severity`, a reserved actor
+/// as a session's, grant's, suspension's, or adoption's actor, and the kind
+/// of a suspension or adoption are key positions; the same word elsewhere
+/// still hits.
+#[test]
+fn confirmation_severity_reserved_actors_and_kinds_are_key_positions() {
+    let two = |table: &str, a: (&str, Value), b: (&str, Value)| Record {
+        table: table.to_owned(),
+        id: "sys".to_owned(),
+        fields: vec![
+            Field { name: a.0.to_owned(), nonce: [0x5a; 16], value: a.1 },
+            Field { name: b.0.to_owned(), nonce: [0x5b; 16], value: b.1 },
+        ],
+    };
+    let sv = |t: &str| Value::Str(t.to_owned());
+    let severity = |kind: &str| two("_claims", ("kind", sv(kind)), ("body", Value::Map(vec![("max_severity".to_owned(), sv("high"))])));
+    let none: Vec<String> = Vec::new();
+    let cases: Vec<(&str, Record, Vec<String>)> = vec![
+        ("high", severity("confirm"), none.clone()),
+        ("High", severity("confirm"), none.clone()),
+        ("high", severity("note"), vec!["body".to_owned()]),
+        ("owner", stored_in("_sessions", "actor", sv("owner")), none.clone()),
+        ("owner", stored_in("_grants", "actor", sv("owner")), none.clone()),
+        ("owner", stored_in("_grants", "issued_by", sv("owner")), none.clone()),
+        ("owner", stored_in("_suspends", "by", sv("owner")), none.clone()),
+        ("owner", stored_in("_adopts", "by", sv("owner")), none.clone()),
+        ("suspend", stored_in("_suspends", "kind", sv("suspend")), none.clone()),
+        ("write", stored_in("_adopts", "kind", sv("write")), none.clone()),
+        ("owner", stored_in("_grants", "scope", sv("owner")), vec!["scope".to_owned()]),
+        ("suspend", stored_in("_suspends", "reason", sv("suspend")), vec!["reason".to_owned()]),
+        ("write", stored_in("_adopts", "field", sv("write")), vec!["field".to_owned()]),
+        ("suspend", stored_in("other", "kind", sv("suspend")), vec!["kind".to_owned()]),
+        ("alice-ops", stored_in("_sessions", "actor", sv("alice-ops")), vec!["actor".to_owned()]),
+    ];
+    for (word, rec, want) in cases {
+        let cred = credential_over(Value::Str(word.to_owned()));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), want, "{word} in {}", rec.table);
+    }
+}
+
 /// Engine codes are key positions only where the engine writes them: a
 /// session header's `kind`; a claim's engine `kind`, reserved `actor`, and
 /// subject tag. The same word in any other field of the same records, in

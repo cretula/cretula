@@ -25,7 +25,7 @@ use cretula::evidence::{
     ActorKey, AnchorStatement, Claim, NAMESPACE, PublicKey, Sig, SignedClaim, Subject, TrustView, verify_anchor_chain,
 };
 use cretula::guard::gate::{Extras, GateJudge, HeadView, Intent};
-use cretula::guard::{self, ConfirmBody, GroupKey, Levels, Verdict, authorization};
+use cretula::guard::{self, ConfirmBody, GroupKey, Levels, Severity, Verdict, authorization};
 use cretula::hash::sha256::sha256;
 use cretula::hashing::{StoreNodes, write_nodes};
 use cretula::history;
@@ -280,6 +280,13 @@ fn intent(pv: &PurgePreview) -> Intent<'_> {
 fn approve(pv: &PurgePreview) -> Vec<SignedClaim> {
     let report = pv.report.as_ref().expect("report");
     let Verdict::Confirm(sev) = report.verdict else { return Vec::new() };
+    approve_up_to(pv, sev, "owner")
+}
+
+/// The confirmation of the preview's report by `actor` (signed with the
+/// owner key) with ceiling `sev`.
+fn approve_up_to(pv: &PurgePreview, sev: Severity, actor: &str) -> Vec<SignedClaim> {
+    let report = pv.report.as_ref().expect("report");
     let own = GroupKey::new("_sessions", Some(vec![]));
     let impacts = authorization::report_impacts(report, Some(&own)).expect("impacts");
     let body = ConfirmBody {
@@ -289,7 +296,7 @@ fn approve(pv: &PurgePreview) -> Vec<SignedClaim> {
         reasons_acked: report.reasons.iter().filter(|r| r.effective.confirmable()).map(|r| r.instance.key().expect("k")).collect(),
         report_hash_seen: pv.report_hash.expect("hash"),
     };
-    let c = guard::confirm_claim(Subject::Change(report.change_digest), "owner", 1_000, h(0xa3), &body).expect("claim");
+    let c = guard::confirm_claim(Subject::Change(report.change_digest), actor, 1_000, h(0xa3), &body).expect("claim");
     let msg = c.signing_message().expect("msg");
     vec![SignedClaim {
         sig: Some(sig_over(OWN, &msg)),
@@ -661,5 +668,52 @@ fn a_p1_that_grew_before_the_lock_is_stale_and_writes_nothing() {
         let again = preview(&b, &req, j);
         let out = apply(&mut b, &req, &again, j, &PurgeOptions::new(NOW));
         assert!(matches!(out, Ok(PurgeOutcome::Done { .. })), "{out:?}");
+    });
+}
+
+/// Fourth recheck N2-a: a target equal to the `max_severity` the owner's
+/// confirmation signs (`high`), or to a reserved actor (`owner`, also an
+/// earlier session's actor), purges through the full confirmation flow.
+#[test]
+fn a_target_equal_to_a_confirmation_code_purges_with_its_confirmation() {
+    for word in ["high", "owner"] {
+        let mut b = mem();
+        let (a, bb, z) = (t_rec("a", "ann", "alpha"), t_rec("b", "ben", "beta"), t_rec("z", word, "gamma"));
+        raw(&mut b, "init", &[("t", "a", Some(&a)), ("t", "b", Some(&bb)), ("t", "z", Some(&z))]);
+        raw(&mut b, "owner", &[]);
+        raw(&mut b, "lead", &[]);
+        with_judge(|j| {
+            let req = request(&b, &z, &["name"]);
+            let pv = preview(&b, &req, j);
+            assert!(matches!(pv.report.as_ref().expect("report").verdict, Verdict::Confirm(_)), "{word}: the verdict asks for a confirmation");
+            // The owner signs a ceiling of `high` (at least what the verdict asks).
+            let confirms = approve_up_to(&pv, Severity::High, "owner");
+            let severity = confirms[0].claim.body.iter().find(|(k, _)| k == "max_severity").map(|(_, v)| v.clone());
+            assert_eq!(severity, Some(s("high")), "{word}: the confirmation signs high");
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &purge_claim(&req, pv.plan_hash), &intent(&pv), &confirms, j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { .. })), "{word}: {out:?}");
+            assert_eq!(untouched(&b, &z).repr, Some(Repr::Masked), "{word}");
+        });
+    }
+}
+/// A confirmation P1 writes whose actor equals the target: the refusal
+/// names the confirmation's field and what to change.
+#[test]
+fn an_output_hit_in_a_confirmation_names_the_confirmation() {
+    let mut b = mem();
+    let (a, bb, z) = (t_rec("a", "ann", "alpha"), t_rec("b", "ben", "beta"), t_rec("z", "zed-person", "gamma"));
+    raw(&mut b, "init", &[("t", "a", Some(&a)), ("t", "b", Some(&bb)), ("t", "z", Some(&z))]);
+    raw(&mut b, "lead", &[]);
+    with_judge(|j| {
+        let req = request(&b, &z, &["name"]);
+        let pv = preview(&b, &req, j);
+        let confirms = approve_up_to(&pv, Severity::High, "zed-person");
+        let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &purge_claim(&req, pv.plan_hash), &intent(&pv), &confirms, j, &PurgeOptions::new(NOW));
+        let msg = match &out {
+            Err(Error::Invalid { what }) => what.clone(),
+            other => format!("{other:?}"),
+        };
+        assert!(msg.starts_with("purge-output-hit") && msg.contains("field actor") && msg.contains("actor of a confirmation"), "{msg}");
+        assert!(!msg.contains("zed-person"), "the refusal must not repeat the value");
     });
 }
