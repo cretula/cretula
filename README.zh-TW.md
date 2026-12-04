@@ -46,7 +46,7 @@
 
 版本 0.1.0，開發中。1.0 之前，位元組格式與公開 API 在版本之間可能變動。請不要用在無法重新產生的資料上。
 
-本 crate 另附一支小工具 `cretula-verify`，離線檢查單一成員檔、證明、切片或重算容器。它不開資料庫、不呼叫 Git、不連網路。驗證整個凍結包（`cretula-verify pack`）目前還不能用。
+本 crate 另附一支小工具 `cretula-verify`，離線檢查單一成員檔、證明、切片或重算容器。它不開資料庫、不呼叫 Git、不連網路。`cretula-verify pack` 已能離線檢查正式資料包；信任材料與最低錨要另外取得。
 
 ## 快速開始
 
@@ -292,16 +292,11 @@ cargo test --release --doc
 
 ## 適用範圍
 
-cretula 是給單一寫入者、單一機器用的函式庫。它適合這樣的資料：公開整理、逐步審查，再發到裝置上，或交給不該被要求信任來源的人。每一次修改都有歸屬，每一個版本都留著，任何一筆紀錄都能對著簽過的根被證明。
+cretula 是給單一寫入者、單一機器用的函式庫。它不是加密資料庫，也不是通用資料庫。
 
-它不是通用資料庫。下面這些需求，別的專案做得很好：
-
-| 如果你需要 | 可以看 |
-| --- | --- |
-| SQL、join 和分支，以伺服器提供 | [Dolt](https://github.com/dolthub/dolt) |
-| 不可竄改的帳本加上用戶端驗證，以伺服器提供 | [immudb](https://github.com/codenotary/immudb) |
-| 小巧、檔案格式穩定的 Rust 嵌入式鍵值儲存 | [redb](https://github.com/cberner/redb) |
-| 文件與圖資料的 Git 式協作 | [TerminusDB](https://github.com/terminusdb/terminusdb) |
+- **離線簽章資料包。** 整理好的資料可以發到裝置上，或交給不該被要求信任發送者的人。資料包有簽章，裝置上可以離線檢查，而且在那裡只能讀。歷史留著每一個版本，一筆紀錄可以對著簽過的根被證明。`cretula-verify pack` 做這個離線檢查。信任材料與最低錨要跟資料包分開取得。若它們和資料包來自同一處，通過只表示資料包跟那一處自己說的一致。
+- **AI agent 只能提案，不能寫。** `agent` 建置可以預覽和判斷，但沒有寫入入口。入口由編譯器拿掉，另有一個獨立的 crate 從外部檢查。
+- **可抹除的稽核紀錄。** 每個欄位用自己的 nonce 對值做承諾。值被抹除後承諾還在，紀錄雜湊和上面所有的根都不變。紀錄的 id 和欄位名稱抹不掉，所以 id 不能是個資。留下的承諾算不算已經匿名，是法律判斷，這個函式庫不替任何人做這個判斷。
 
 cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 Windows 上寫入資料庫、穩定的格式，以及第三方稽核。
 
@@ -311,7 +306,19 @@ cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 W
 
 簽章程式只做驗證：引擎裡沒有簽章函式，也沒有私鑰。Ed25519 採用不乘餘因子的等式（RFC 8032 兩個等式裡較嚴格的那一個），並拒絕小階點。RSA 只接受一種形式（4096 位元模數、指數 65537、SHA-512、PKCS #1 v1.5），而且是比對整個編碼區塊，不做解析。兩者都不是常數時間，它們的輸入全部是公開的。
 
-回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。
+資料檔沒有加密。請搭配磁碟加密（disk encryption），見 [磁碟加密](https://github.com/cretula/cretula/blob/main/docs/security/DISK_ENCRYPTION.md)。
+
+在 Unix 上，新建的檔案是模式 0600，umask 只會再拿掉一些位元。以寫入模式開啟資料庫時，會收緊既有的日誌與索引：拿掉群組與其他人的權限位元，所以模式 0644 會變成 0600。若這個程序不被允許改模式，檔案維持原樣。唯讀開啟不會改模式。
+
+回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。`docs/security/` 下的其他文件：[密碼學清單](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md)、[機器可讀清單](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt)、[金鑰管理](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md)、[公開說法檢查表](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md)、[軟體物料清單](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md)、[SBOM 綱要驗證](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md)。
+
+## 核對發版（Verifying releases）
+
+從 0.2.0 起，發版在公開之前會先簽章。簽章蓋住的是 GitHub Actions 從發版那筆提交建出來的清單：`.crate`、軟體物料清單，以及 crate 裡每個檔的雜湊。檢查步驟在 [VERIFYING.md](https://github.com/cretula/cretula/blob/main/VERIFYING.md)。
+
+第一次核對是首次信任：你信任的是當時拿到的鑰確實是對的。之後靠金鑰連續性：留著已經核對過的那個發版的 `allowed_signers`，用它核對下一個發版。若新的發版改了 `allowed_signers`，還必須附上由上一份檔裡的鑰對新檔做的簽章。指紋取自先前信任過的發版，或這個儲存庫與其 GitHub 帳號以外的管道，不要取自正在核對的這一版。
+
+發版公鑰指紋：(to be published with the first signed release)。
 
 ## 授權
 
