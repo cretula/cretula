@@ -96,9 +96,9 @@ When prebuilt binaries are attached (planned from 0.5), only the Linux build can
 
 Before anything is published, the `release` workflow:
 
-1. checks that the tagged commit is on `main`, and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 18 matrix cells and `agent-boundary`, in the run named on the list's `ci-run:` line;
-2. checks the signature as above, and that the list names this version and the tagged commit;
+1. checks that it was started by hand from `main`, that the release commit is on `main`, that no tag for this version exists yet, and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 18 matrix cells and `agent-boundary`, in the run named on the list's `ci-run:` line;
+2. checks the signature as above, and that the list names this version and that commit;
 3. rebuilds the `.crate` and the SBOM from the commit and compares every hash with the signed list;
 4. after the maintainer approves the `release` environment, publishes to crates.io, downloads the crate back, and compares it with the list again.
 
-The GitHub release attaches only files built by that workflow.
+After a second approval, the workflow creates the version's tag (such as `v0.2.0`) on the commit it checked (it never moves an existing tag) and the GitHub release, which attaches only files built by that workflow.

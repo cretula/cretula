@@ -8,8 +8,10 @@
 #   previous        picking the previous release from a crates.io index
 #   sbom            which SBOM a release attaches
 #   recompute       a small package committed to a throwaway git repository
-# Needs git, cargo, tar and ssh-keygen with -Y. Exits non-zero if any
-# case does not behave as expected.
+#   release.yml     its trigger, the jobs that publish, and gate's first
+#                   step run with chosen inputs
+# Needs git, cargo, tar, bash and ssh-keygen with -Y. Exits non-zero if
+# any case does not behave as expected.
 
 set -eu
 
@@ -239,5 +241,86 @@ rc() { (cd "$r" && sh "$here/recompute_manifest.sh" "$rcommit" "$1"); }
 t "match, with the SBOM" expect_ok "manifest match" rc "$tmp/m_good"
 t "manifest lacks a file" expect_fail "file: src/lib.rs is built but not in the expected manifest" rc "$tmp/m_short"
 summary recompute
+
+# ---- release.yml
+
+wfd=$(cd "$here/../.github/workflows" && pwd)
+wf=$wfd/release.yml
+# job <name>: the lines of that job.
+job() { awk -v j="  $1:" '$0 == j { s = 1; print; next } s && /^  [^ ]/ { exit } s { print }' "$wf"; }
+# step_script <name>: the run: block of that step, without its indentation.
+step_script() {
+    awk -v n="- name: $1" '
+        !s && index($0, n) { s = 1; next }
+        s == 1 && /^ *run: [|]$/ { s = 2; match($0, /^ */); ind = RLENGTH; next }
+        s == 2 {
+            if ($0 ~ /^ *$/) { print ""; next }
+            match($0, /^ */)
+            if (RLENGTH <= ind) exit
+            print substr($0, ind + 3)
+        }
+    ' "$wf"
+}
+
+c_trigger() {
+    awk '/^on:$/ { s = 1; next } s && /^[^ ]/ { exit } s && /^  [^ ]/ { print }' "$wf" > "$tmp/on"
+    cat "$tmp/on"
+    [ "$(cat "$tmp/on")" = "  workflow_dispatch:" ] && echo "trigger: workflow_dispatch only"
+}
+c_mode() {
+    awk '/^      mode:$/ { s = 1; next } s && /[^ ]/ && !/^       / { exit } s { print }' "$wf" > "$tmp/mode"
+    grep -Fqx '        default: rehearsal' "$tmp/mode" &&
+        grep -Fqx '          - rehearsal' "$tmp/mode" &&
+        grep -Fqx '          - release' "$tmp/mode" &&
+        [ "$(grep -c '^          - ' "$tmp/mode")" -eq 2 ] && echo "mode: rehearsal or release, default rehearsal"
+}
+c_first() { job gate | awk '/^      - / { print; exit }'; }
+c_guarded() {
+    job "$1" > "$tmp/job"
+    grep -Fqx "    if: needs.gate.outputs.mode == 'release'" "$tmp/job" &&
+        grep -Fqx "    environment: release" "$tmp/job" && echo "$1: release mode, release environment"
+}
+c_writer() {
+    n_w=$(grep -rhE '^[[:space:]]*(contents:[[:space:]]*write|permissions:[[:space:]]*write-all)' "$wfd" | wc -l | tr -d ' ')
+    [ "$n_w" -eq 1 ] && job github-release | grep -Fqx '      contents: write' && echo "one writer: github-release"
+}
+c_tag_before_release() {
+    job github-release > "$tmp/job"
+    a=$(grep -n -- '- name: Create the tag on the candidate commit' "$tmp/job" | cut -d : -f 1)
+    b=$(grep -n -- '- name: Create the release' "$tmp/job" | cut -d : -f 1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && echo "tag first"
+}
+t "no tag or push trigger" expect_ok "trigger: workflow_dispatch only" c_trigger
+t "mode input defaults to rehearsal" expect_ok "default rehearsal" c_mode
+t "gate's first step checks where the run started" expect_ok "- name: Started by hand from main" c_first
+t "publish runs only in release mode, in the release environment" expect_ok "publish: release mode" c_guarded publish
+t "github-release runs only in release mode, in the release environment" \
+    expect_ok "github-release: release mode" c_guarded github-release
+t "only github-release can write to the repository" expect_ok "one writer: github-release" c_writer
+t "github-release creates the tag before the release" expect_ok "tag first" c_tag_before_release
+
+step_script "Started by hand from main" > "$tmp/start.sh"
+start() {
+    : > "$tmp/gh_output"
+    EVENT=$1 REF=$2 IN_MODE=$3 IN_VERSION=$4 IN_COMMIT=$5 GITHUB_OUTPUT="$tmp/gh_output" bash "$tmp/start.sh" &&
+        cat "$tmp/gh_output"
+}
+t "rehearsal from main" expect_ok "mode=rehearsal" start workflow_dispatch refs/heads/main rehearsal 0.2.0 "$sha"
+t "release from main" expect_ok "commit=$sha" start workflow_dispatch refs/heads/main release 0.2.0 "$sha"
+t "started from another branch" \
+    expect_fail "started from refs/heads/feature, not refs/heads/main" \
+    start workflow_dispatch refs/heads/feature release 0.2.0 "$sha"
+t "started from a branch whose name begins with main" \
+    expect_fail "started from refs/heads/main2, not refs/heads/main" \
+    start workflow_dispatch refs/heads/main2 release 0.2.0 "$sha"
+t "started from a tag" \
+    expect_fail "started from refs/tags/v0.2.0, not refs/heads/main" \
+    start workflow_dispatch refs/tags/v0.2.0 release 0.2.0 "$sha"
+t "started by a tag push" expect_fail "started by push, not by hand" start push refs/tags/v0.2.0 release 0.2.0 "$sha"
+t "unknown mode" expect_fail "mode must be rehearsal or release" start workflow_dispatch refs/heads/main publish 0.2.0 "$sha"
+t "empty mode" expect_fail "mode must be rehearsal or release" start workflow_dispatch refs/heads/main "" 0.2.0 "$sha"
+t "short commit" expect_fail "commit must be a full SHA" start workflow_dispatch refs/heads/main release 0.2.0 2a64ace
+t "not a version" expect_fail "not a version: 0.2" start workflow_dispatch refs/heads/main release 0.2 "$sha"
+summary release.yml
 
 exit "$failed"

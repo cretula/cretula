@@ -21,28 +21,29 @@ Releases are signed by the maintainer before they are published, and published o
 
 5. **Add the signature to `main`.** Commit `release-v<version>.txt` and `release-v<version>.txt.sig` into `release-signatures/v<version>/`, and nothing else, through a pull request. These files are not in the `.crate`, so the package does not change. (Key changes are not part of this step; they belong to step 1.)
 
-6. **Tag the candidate commit** (the commit from step 1, not the signature commit) and push the tag:
-
-   ```
-   git tag v<version> <commit>
-   git push origin v<version>
-   ```
+6. **Run the workflow.** In the browser: Actions, `release`, Run workflow. Leave "Use workflow from" on `main`. Enter the version and the full SHA of the candidate commit (the commit from step 1, not the signature commit), set `mode` to `release`, and choose Run workflow. Nobody pushes a tag: the workflow creates it in step 9.
 
 7. **Gate and signature check.** The `release` workflow runs:
-   - `gate` first checks that the tagged commit is on `main`, and stops if not. It then checks through the GitHub API that `ci` ran on that commit for the workflow file `.github/workflows/ci.yml`, the event `push` and the branch `main`, concluded with success, and that all 18 matrix cells and `agent-boundary` exist and passed, in the `ci` run that the signed list names on its `ci-run:` line (`scripts/ci_gate.sh`).
-   - `verify-signed` reads the signature files from `main`, checks that the list names the run `gate` checked, and checks the signature against the `allowed_signers` of the previous release on crates.io (`scripts/verify_signed.sh`). It then checks that the list names this version and the tagged commit, rebuilds the `.crate` and the SBOM, and compares every hash (`scripts/release_manifest.sh compare`).
+   - `gate` first checks that the run was started by hand from `refs/heads/main`, and stops if not. It then checks that the candidate commit is on `main`, that its `Cargo.toml` has this version, and that no tag `v<version>` exists yet. Then it checks through the GitHub API that `ci` ran on that commit for the workflow file `.github/workflows/ci.yml`, the event `push` and the branch `main`, concluded with success, and that all 18 matrix cells and `agent-boundary` exist and passed, in the `ci` run that the signed list names on its `ci-run:` line (`scripts/ci_gate.sh`).
+   - `verify-signed` reads the signature files from `main`, checks that the list names the run `gate` checked, and checks the signature against the `allowed_signers` of the previous release on crates.io (`scripts/verify_signed.sh`). It then checks that the list names this version and the candidate commit, rebuilds the `.crate` and the SBOM, and compares every hash (`scripts/release_manifest.sh compare`).
 
    If anything does not match, the run stops here and nothing is published.
 
 8. **Approve.** Under Actions, open the `release` run, choose Review deployments, tick `release` and approve. `publish` starts.
 
-9. **Publish.** `publish` publishes to crates.io with a short-lived Trusted Publishing token, downloads the crate back from crates.io, and compares it with the signed list again. `github-release` then waits in the `release` environment as well: approve it the same way (a second approval). It creates the GitHub release, attaches only files built by the workflow (the `.crate` and the SBOM), and links to the signature files and to VERIFYING.md. Only this last job can write to the repository.
+9. **Publish.** `publish` publishes to crates.io with a short-lived Trusted Publishing token, downloads the crate back from crates.io, and compares it with the signed list again. `github-release` then waits in the `release` environment as well: approve it the same way (a second approval). It creates the tag `v<version>` on the candidate commit that `gate` checked; if that tag already exists, it stops and leaves the tag where it is. Then it creates the GitHub release, attaches only files built by the workflow (the `.crate` and the SBOM), and links to the signature files and to VERIFYING.md. Only this last job can write to the repository.
 
 Without the maintainer, the signing key, or the signing account, a version is not released. That is by design.
 
 ## Rehearsal
 
-Run the `release` workflow by hand (Actions, release, Run workflow) with a version and the full SHA of the candidate commit, after the signature files are on `main` (step 5). It runs only `gate` and `verify-signed`, publishes nothing, and needs no tag.
+Run the workflow as in step 6 with `mode` left on `rehearsal` (the default), after the signature files are on `main` (step 5). It runs only `gate` and `verify-signed`, publishes nothing, and creates no tag. Before the first release made this way, run one rehearsal from `main`.
+
+## What a push credential can still do
+
+The workflow has no tag trigger, so pushing a tag starts nothing. A credential that can push tags can still push a tag `v<version>` by hand. That publishes nothing, but it takes the name: `gate` stops every run for that version, and the workflow never moves the tag. Check who made it and which commit it names. Then either the maintainer deletes it in the browser, or the release takes the next version. If such a tag appears after `gate` passed, `github-release` stops when the crate is already on crates.io; delete the tag the same way, then re-run the failed job (Re-run failed jobs) and approve it again.
+
+Nothing here relies on a tag ruleset that lets workflows create tags others may not; whether GitHub can be set up that way has not been checked. That is why creating `v*` tags is not restricted (see below).
 
 ## Changing the release keys
 
@@ -52,7 +53,7 @@ A release that changes `release-signatures/allowed_signers` must also commit `re
 ssh-keygen -Y sign -f <key from the previous file> -n cretula-release-signers allowed_signers
 ```
 
-Both files go into the candidate commit (step 1), signed before that pull request is merged; `verify-signed` reads them from the tagged commit, not from `main`. Without the signature, `verify-signed` stops.
+Both files go into the candidate commit (step 1), signed before that pull request is merged; `verify-signed` reads them from the candidate commit, not from `main`. Without the signature, `verify-signed` stops.
 
 The previous release is the highest version below this one that crates.io lists (SemVer order, pre-releases included), and its keys come from the commit recorded in the `.crate` crates.io serves. The first signed release (0.2.0) has no previous signed release; it trusts its own `allowed_signers` (first use), and VERIFYING.md says so. Once any release at or above 0.2.0 is on crates.io, first use is never allowed again: a version with no signed release below it is refused.
 
@@ -80,11 +81,11 @@ Not yet measured on the GitHub-hosted x86_64 runner; the first rehearsal or rele
 
 These settings live on GitHub, not in this repository. The workflows rely on them:
 
-- **Environment `release`**: required reviewer is the maintainer; administrators cannot bypass it; deployment branches and tags: selected tags `v*` only. Both `publish` (crates.io) and `github-release` (`contents: write`) run in it.
-- **crates.io Trusted Publishing** for `cretula`: workflow `release.yml`, environment `release`.
-- **Tag ruleset for `v*`**: only the maintainer may create these tags; deleting and moving (updating) them is blocked.
+- **Environment `release`**: required reviewer is the maintainer; administrators cannot bypass it; deployment branches and tags: the branch `main` only. Both `publish` (crates.io) and `github-release` (`contents: write`) run in it, so a run started from any other branch or tag, or a changed copy of the workflow on one, cannot use it.
+- **crates.io Trusted Publishing** for `cretula`: workflow `release.yml`, environment `release`. Both names stay as they are; renaming either one stops publishing until crates.io is changed to match.
+- **Tag ruleset for `v*`**: deleting and moving (updating) these tags is blocked; only the maintainer may bypass it. Creating them is not restricted, because `github-release` creates the tag with the workflow's own token.
 - **Branch protection on `main`**: changes only through pull requests.
-- **Push credential on the maintainer's working machine**: can push branches and tags only. If it can also push changes to `.github/workflows/`, anyone holding it can run a changed workflow from a tag or branch; the `release` environment's approval is then the only thing between that and publishing, so approve only runs you started.
+- **Push credential on the maintainer's working machine**: can push branches and tags only, with neither the Workflows nor the Actions permission. With Workflows, anyone holding it could push a branch carrying a changed workflow that runs on that push and asks for `contents: write`; it could not enter the `release` environment, but it could write tags and releases. With Actions, it could start this workflow through the API; the run would still wait for the maintainer's approval, so approve only runs you started. Changes to `.github/workflows/` are made in the browser.
 
 ## Workflow permissions
 
@@ -94,7 +95,7 @@ These settings live on GitHub, not in this repository. The workflows rely on the
 | `release` / `gate` | `contents: read`, `actions: read` |
 | `release` / `verify-signed` | `contents: read` |
 | `release` / `publish` | `contents: read`, `id-token: write`; waits in the `release` environment |
-| `release` / `github-release` | `contents: write`; waits in the `release` environment |
+| `release` / `github-release` | `contents: write` (creates the tag and the release); waits in the `release` environment |
 
 Every action is pinned to a full commit SHA. `sh scripts/test_release_scripts.sh` runs the release scripts against recorded API answers and throwaway keys in `tests/release_fixtures/`.
 
