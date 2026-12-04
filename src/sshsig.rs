@@ -336,8 +336,11 @@ pub enum KeyKind {
 ///
 /// `public_key_line` is either an OpenSSH public key line (`<type> <base64>
 /// [comment]`, a `.pub` file) or one allowed_signers line (`<principals>
-/// [options] <type> <base64> [comment]`). The principals are not
-/// interpreted. The only option taken is `namespaces="a,b"` with plain
+/// [options] <type> <base64> [comment]`). The principals are not compared
+/// with anything, but the field must be principals: a line whose first
+/// field is an option (`cert-authority`, `name=value`) or has options run
+/// into a quoted principal is refused as [`Error::BadPublicKey`], so no
+/// option is ever skipped. The only option taken is `namespaces="a,b"` with plain
 /// names, and then `namespace` must be one of them; `cert-authority`,
 /// `valid-after`, `valid-before`, patterns, and unknown options are
 /// refused. `namespace` has no default and must not be empty.
@@ -432,18 +435,39 @@ fn parse_signer_line(line: &[u8]) -> Result<Signer, Error> {
         return Err(Error::BadPublicKey);
     }
     let fields = split_fields(line);
-    let (options, blob) = if let Some(blob) = typed_blob(&fields, 0) {
-        (None, blob)
+    let (principal_field, options, blob) = if let Some(blob) = typed_blob(&fields, 0) {
+        (None, None, blob)
     } else if let Some(blob) = typed_blob(&fields, 1) {
-        (None, blob)
+        (Some(fields[0]), None, blob)
     } else if let Some(blob) = typed_blob(&fields, 2) {
-        (Some(fields[1]), blob)
+        (Some(fields[0]), Some(fields[1]), blob)
     } else {
         return Err(Error::BadPublicKey);
     };
+    // An allowed_signers line: field 0 must be principals, never options
+    // standing where the principals belong (those would be ignored).
+    if let Some(field) = principal_field {
+        principals(field)?;
+    }
     let key = signer_key(&blob)?;
     let namespaces = options.map(signer_namespaces).transpose()?;
     Ok(Signer { blob, key, namespaces })
+}
+
+/// Checks the principals field of an allowed_signers line: one quoted
+/// string with nothing after its closing quote, or an unquoted run with no
+/// `"` and no `=` that is not an option name. Anything else is an option
+/// in the principals' place, or options run into the principals.
+fn principals(field: &[u8]) -> Result<(), Error> {
+    const OPTION_NAMES: [&[u8]; 3] = [b"cert-authority", b"no-touch-required", b"verify-required"];
+    let ok = if let Some(inner) = field.strip_prefix(b"\"") {
+        matches!(inner.strip_suffix(b"\""), Some(text) if !text.is_empty() && !text.contains(&b'"'))
+    } else {
+        !field.contains(&b'"')
+            && !field.contains(&b'=')
+            && !OPTION_NAMES.iter().any(|name| field.eq_ignore_ascii_case(name))
+    };
+    if ok { Ok(()) } else { Err(Error::BadPublicKey) }
 }
 
 /// The blob of `fields[at + 1]` when it is canonical Base64 of a blob

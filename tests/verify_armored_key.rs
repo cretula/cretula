@@ -282,6 +282,34 @@ fn allowed_signers_lines() {
     for b in &bad {
         assert_eq!(check(b, NS, MESSAGE, ED_SIG), Err(Error::BadPublicKey), "{}", String::from_utf8_lossy(b));
     }
+    // Options where the principals belong, or run into a quoted principal,
+    // are refused rather than skipped (they would otherwise not apply).
+    for prefix in [
+        "namespaces=\"cretula-release\"",
+        "cert-authority",
+        "CERT-AUTHORITY",
+        "valid-before=\"20000101\"",
+        "no-touch-required",
+        "\"release-1\"namespaces=\"cretula-release\"",
+        "\"release-1\"cert-authority",
+        "\"\"",
+        "release-1\"x\"",
+        "\"release-1\" cert-authority,namespaces=\"cretula-file-test\"",
+        "namespaces=\"cretula-file-test\" cert-authority",
+    ] {
+        let line = signer(prefix, ED_PUB);
+        let got = check(&line, NS, MESSAGE, ED_SIG);
+        assert!(
+            matches!(got, Err(Error::BadPublicKey | Error::UnsupportedSignerOption)),
+            "{prefix}: {got:?}"
+        );
+        assert_eq!(check(&signer(prefix, RSA_PUB), NS, MESSAGE, RSA_SIG), got, "{prefix} rsa");
+    }
+    assert_eq!(
+        check(&signer("namespaces=\"cretula-release\"", ED_PUB), NS, MESSAGE, ED_SIG),
+        Err(Error::BadPublicKey)
+    );
+    assert_eq!(check(&signer("cert-authority", ED_PUB), NS, MESSAGE, ED_SIG), Err(Error::BadPublicKey));
 }
 
 #[test]
