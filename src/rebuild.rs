@@ -233,6 +233,18 @@ fn compact<V: Vfs>(b: &mut LogBackend<V>) -> Result<()> {
     Ok(())
 }
 
+/// A load of a rebuild whose whole-file rewrite after a replayed purge did
+/// not run ([`LoadReport::rewrite`]) fails the rebuild: the temporary store
+/// would keep the full text of the masked versions.
+fn rewritten(r: LoadReport) -> Result<LoadReport> {
+    match &r.rewrite {
+        Some(Err(e)) => Err(Error::invalid(&format!(
+            "rebuild: the whole-file rewrite after a replayed purge did not run ({e}); the temporary store would keep the erased text"
+        ))),
+        _ => Ok(r),
+    }
+}
+
 // ---------------------------------------------------------------- local roots
 
 /// `(replay state hash, local roots)` of a view: the state `None` when the
@@ -2638,7 +2650,7 @@ fn build_and_publish<V: Vfs + Clone>(
         }
         if start_seq < q {
             let git = &view.steps[q - 1].git;
-            steps += replay::load_git(&mut new, src, &hex(git), &opts.replay)?.steps.len();
+            steps += rewritten(replay::load_git(&mut new, src, &hex(git), &opts.replay)?)?.steps.len();
             if new.snapshot()?.head().commit != t {
                 return Err(Error::Diverged);
             }
@@ -2660,7 +2672,7 @@ fn build_and_publish<V: Vfs + Clone>(
     }
     for q in later.iter().filter(|q| **q > start_seq && **q <= chain.len()) {
         let Some(gc) = chain.get(q - 1) else { continue };
-        steps += replay::load_git(&mut new, src, &hex(&gc.oid), &opts.replay)?.steps.len();
+        steps += rewritten(replay::load_git(&mut new, src, &hex(&gc.oid), &opts.replay)?)?.steps.len();
         let same = {
             let s = new.snapshot()?;
             chain_steps(&*s)?.get(q - 1).map(|x| x.state_hash) == view.steps.get(q - 1).map(|x| x.state_hash)
@@ -2671,7 +2683,7 @@ fn build_and_publish<V: Vfs + Clone>(
             not_moved.push(format!("checkpoint at step {q}"));
         }
     }
-    let report = replay::load_git(&mut new, src, &hex(&target), &opts.replay)?;
+    let report = rewritten(replay::load_git(&mut new, src, &hex(&target), &opts.replay)?)?;
     steps += report.steps.len();
     // Local references, erasures, and import views.
     let mut moved = Vec::new();
@@ -2725,8 +2737,10 @@ fn build_and_publish<V: Vfs + Clone>(
         txn.commit(h, Durability::Full)?;
     }
     // A generation of its own: never the old store's (a whole-file rewrite
-    // gives the new store generation 1 when the old one is at 0).
-    if old_generation == 0 {
+    // gives the new store generation 1 when the old one is at 0). A load
+    // above may have rewritten the new store already
+    // ([`LoadReport::rewrite`]).
+    if new.meta().generation == old_generation {
         compact(&mut new)?;
     }
     // What was checked: the temporary store's transaction and generation.

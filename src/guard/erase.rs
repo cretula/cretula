@@ -40,8 +40,10 @@
 //! string equal to a table name or record id that equals a target value,
 //! at a place a system record's layout fixes for a table name or record
 //! id (a session header's `touched` and `deletes` keys, an adoption's
-//! `table` and `id`, a grant's `tables`, a `version` claim subject's table
-//! and id, a `purge` claim's `targets` keys, and in a report body that
+//! `table` and `id`, a grant's `tables`, the tables of the `_guard` rows
+//! `groups` and `protected` and an invariant rule row's `table` and
+//! `target`, a `version` claim subject's table and id, a `purge` claim's
+//! `targets` keys, and in a report body that
 //! decodes as a report the keys of the `restore-at`, `undelete`, and
 //! `revert-sessions` arguments, the table of each groups, fields, and drift
 //! groups row, a reason object's table and, when that table is a system
@@ -101,7 +103,7 @@ use std::collections::BTreeSet;
 
 use super::codes::ReasonInstance;
 use super::report::{REPORT_KEYS, Report};
-use super::{CONFIRM_KEYS, OpKind, Severity, bad, ce_bytes, decode_report, sha};
+use super::{CONFIRM_KEYS, GUARD_TABLE, OpKind, Severity, bad, ce_bytes, decode_report, sha};
 use crate::ce::{self, Value};
 use crate::digest::Hash;
 use crate::error::{Error, Result};
@@ -399,6 +401,20 @@ fn engine_map_key(key: &str) -> bool {
 /// among them).
 fn engine_table(table: &str) -> bool {
     APPEND_ONLY_TABLES.contains(&table) || table == REVERTS_TABLE
+}
+
+/// Whether field `f` of `rec` is a `_guard` row field whose layout keeps
+/// table names: `tables` of the `groups` row (each entry's table),
+/// `fields` of the `protected` row (each entry's table), and `table` and
+/// `target` of an invariant rule row (`inv-<rule id>`).
+fn guard_table_slot(rec: &Record, f: &Field) -> bool {
+    rec.table == GUARD_TABLE
+        && match f.name.as_str() {
+            "tables" => rec.id == "groups",
+            "fields" => rec.id == "protected",
+            "table" | "target" => rec.id.starts_with("inv-"),
+            _ => false,
+        }
 }
 
 /// Offsets of malformed bytes where an untagged map key may start: after a
@@ -1137,10 +1153,10 @@ impl ScanCredential {
     /// record id ([`ScanCredential::without_keys`]).
     fn has_key_slots(&self, rec: &Record, f: &Field) -> bool {
         !self.keys.is_empty()
-            && matches!(
+            && (matches!(
                 (rec.table.as_str(), f.name.as_str()),
                 (SESSIONS_TABLE, "touched" | "deletes") | (ADOPTS_TABLE, "table" | "id") | (GRANTS_TABLE, "tables") | (CLAIMS_TABLE, "subject" | "body")
-            )
+            ) || guard_table_slot(rec, f))
     }
 
     /// `v`, the value of field `f` of `rec` (its engine codes already set
@@ -1171,6 +1187,8 @@ impl ScanCredential {
                 }
             }
             (REPORTS_TABLE, "body") => self.report_without_keys(&mut v),
+            (GUARD_TABLE, "tables" | "fields") if guard_table_slot(rec, f) => self.null_rows(&mut v, &[0]),
+            (GUARD_TABLE, "table" | "target") if guard_table_slot(rec, f) => self.null_key(&mut v),
             _ => {}
         }
         v

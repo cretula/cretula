@@ -2348,3 +2348,61 @@ fn key_positions_are_the_fixed_key_places_only() {
     assert!(!at("_sessions", &hd.id, "touched"), "the touched key is a key position: {hits:?}");
     assert!(!hits.iter().any(|(t, _, _)| t == "_adopts"), "the adoption's table and id are key positions: {hits:?}");
 }
+
+/// A `_guard` control row with the given fields, in order.
+fn guard_row(id: &str, fields: Vec<(&str, Value)>) -> Record {
+    rec_v("_guard", id, fields, "guard")
+}
+
+/// The target value is also a table name, and the `_guard` rows `groups`,
+/// `protected`, and an invariant rule name that table: those places are
+/// table names, so the preview lists no hit and the purge finishes. The
+/// same text as a protected field name is a data value: a hit, and P1
+/// refuses.
+#[test]
+fn a_table_name_equal_to_the_target_in_guard_rows_is_a_key() {
+    const TBL: &str = "zq-atk-table-78";
+    let l = Value::List;
+    for data in [false, true] {
+        let mut b = mem();
+        let x = t("x", TBL, "alpha");
+        let k = rec_s(TBL, "r1", &[("note", "n")], "tbl");
+        let groups = guard_row("groups", vec![("tables", l(vec![l(vec![s(TBL), l(vec![s("note")])])]))]);
+        let mut protected = vec![l(vec![s(TBL), s("note")])];
+        if data {
+            protected.insert(0, l(vec![s("t"), s(TBL)]));
+        }
+        let protected = guard_row("protected", vec![("fields", l(protected))]);
+        let rule = guard_row(
+            "inv-r1",
+            vec![("field", s("note")), ("kind", s("not_empty")), ("strength", s("soft")), ("table", s(TBL))],
+        );
+        write(
+            &mut b,
+            "S",
+            &[
+                ("t", "x", Some(&x)),
+                (TBL, "r1", Some(&k)),
+                ("_guard", "groups", Some(&groups)),
+                ("_guard", "inv-r1", Some(&rule)),
+                ("_guard", "protected", Some(&protected)),
+            ],
+            &["S", "T"],
+            None,
+        );
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.unerasable.iter().any(|u| matches!(u, Unerasable::Key { table, .. } if table == TBL)), "{:?}", pv.unerasable);
+        let guard_hits: Vec<(String, String)> = pv.hits.iter().filter(|p| p.table == "_guard").map(|p| (p.id.clone(), p.field.clone())).collect();
+        let out = purge(&mut b, &req, &j, &opts());
+        if data {
+            assert_eq!(guard_hits, vec![("protected".to_owned(), "fields".to_owned())], "the field name is data");
+            assert!(!done(&out), "{out:?}");
+            continue;
+        }
+        assert!(guard_hits.is_empty(), "table names are keys: {guard_hits:?}");
+        assert!(done(&out), "{out:?}");
+        assert_eq!(repr(&*b.snapshot().expect("s"), &x.hash().expect("h")), Some(Repr::Masked));
+    }
+}
