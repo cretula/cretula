@@ -318,7 +318,10 @@ cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 W
 
 第一次核對是首次信任：你信任的是當時拿到的鑰確實是對的。之後靠金鑰連續性：留著已經核對過的那個發版的 `allowed_signers`，用它核對下一個發版。若新的發版改了 `allowed_signers`，還必須附上由上一份檔裡的鑰對新檔做的簽章。指紋取自先前信任過的發版，或這個儲存庫與其 GitHub 帳號以外的管道，不要取自正在核對的這一版。本專案目前沒有公布這樣的管道。
 
-發版公鑰指紋：(to be published with the first signed release)。
+發版公鑰指紋（兩把任一把都可以簽發版；兩把都列在 `release-signatures/allowed_signers`）：
+
+- `cretula-release-1`：`SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY`（RSA 4096）
+- `cretula-release-2`：`SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8`（RSA 4096）
 
 ## 授權
 

@@ -318,7 +318,10 @@ From 0.2.0, a release is signed before it is published. The signature covers a l
 
 The first check is trust on first use. You are trusting that the keys you obtained then were the right ones. After that, rely on key continuity: keep the `allowed_signers` file from a release you already checked, and use that file to check the next release. A release that changes `allowed_signers` also has to carry a signature over the new file, made by a key from the previous file. Take a fingerprint from a release you already trust, or from a channel outside this repository and its GitHub account, not from the release you are checking. This project does not publish such a channel today.
 
-Release public key fingerprint: (to be published with the first signed release).
+Release public key fingerprints (either key signs a release; both are listed in `release-signatures/allowed_signers`):
+
+- `cretula-release-1`: `SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY` (RSA 4096)
+- `cretula-release-2`: `SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8` (RSA 4096)
 
 ## License
 

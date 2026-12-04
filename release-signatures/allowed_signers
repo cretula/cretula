@@ -2,9 +2,9 @@
 #
 # The release workflow and VERIFYING.md check each release manifest,
 # release-signatures/v<version>/release-v<version>.txt, against this file
-# with the namespace "cretula-release". No key is listed yet: the
-# maintainer's release keys are added here before the first signed
-# release (0.2.0), and until then every release check fails.
+# with the namespace "cretula-release". The maintainer's two release
+# keys are listed at the end of this file; either one signs a release.
+# The first signed release is 0.2.0.
 #
 # One line per key:
 #   <principal> <key type> <base64 public key>
@@ -18,3 +18,5 @@
 # release that changes it must also add release-signatures/allowed_signers.sig,
 # made with a key listed in the previous release's copy:
 #   ssh-keygen -Y sign -f <old key> -n cretula-release-signers allowed_signers
+cretula-release-1 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQCPHMr0rZ40ExDmJmDsx2Wa2TuoZ3+cJedlvNgIY+4y+NfXMK8udHkxkONfod/7XK8YdSx5Zep7HRT/oxJGOeXwiT9GZU6fUTBwEfnTHeOG6dsMuYITY97hGWj0zVcVGQ4EMAVUNs0b+hF2dmvllkijzYb0N2vMGQB1gNPB1hEtAhWZ69u3CwDtAUxBGvLJ1SgZDfKhUD/TeiuSqQtufH3II3ZzGHvKUxSTwHWrSIlTnNpJFVbnAC4+sI5jcVjt1yR8t8YRgSjgSh4dYSBbOKlgWeUZxgj76K2dPSgFN9Dg2L1QzI3dCtuQChm3mRdeBFi7mpukZ+P7kMiQElXjADsRfkqulPPdKMuvArp0E+hIyrmcISNKifaHtQMbsAQUZaiJhyJNYOBPDMiceUnH7OsR18TV1G/c76B9EbsS3R89W/ifvoqAwldPw6r//uhpaTFnwIPLefVuL+r5R/Xe/T3XYLc/KY2duccUcBb5GaTg9RCSeaHnMs31Ji20hopPfi3iQgo4sPyXgwGb9PDsKUNAJWa0rCCP+QsUPElLz3eDiF7Wf5YML/D+zAgS8EwbJ6SOOkyI/rTqNaWXDYKCshAkrfU0rIbITgm6v8y5Q8IEg9fiSdJjFfK3BR8FfXMfkjW5S1QDEOM9jj+ThnYtzsLHnJi9obHYRglhux2GrrUsfw==
+cretula-release-2 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC9hUtOWGmwNNcqzvWoMn+bSKgcaMbozjuVuCDrCjdu5ftavTxe9umMuhjrVirVFeWrrn15CiRysFpfUF5R9qW1HKhBIIJbpjpQeUWLleTLUHPST/JvhXdYlC+7f2Ww5QrS0Nqa2SLU9hk1QUqI+O2HfNsM/6GzK7YS4xEE7AUN+56Lo04JtVnKcEY0fK3qT+3Xh7C5tBxPznuoZ3QWVjWSEle61LZJWeboNt5VrUUelXdRDONhytUVGQzqsbaABn9qaOzui5ICo8XNI0vW21KK4hGroREb/Ps6mJip3tSSj8Av6/CkdWrlv82CIGqlE5X2BZyFwgwKVkYQ7kfTu5Yn0TFz+q4LEijs47hCuRBxbjJLLnIywcJxT/2kYGtkdyUUCPqTb7tnFPY7dXR5N1Yp9YeDP7Cv8X3bZsKuPDNpxt/1HgHDrSCsgspPm52+sLsnsKLCY4V1+9gn9Vn2rzPT3PD3BEldbacTTemZdVqoL0oOSiZLCmbICDkff3dHiDsqdge8Ny7V1Ug3439xzbajA04Rvw+E8H/Y0GMH15SDFngsn0UmDn9bZsgjv4rkZpZUqf8oRYdxqvx3o/F/5NeIe9FOjodlCPj6IdNsR4irEs0tgrSGtvGrf7uMAdoZAucAhy/iRW/hVa7ghLP1lh5g52fgU0yHI2bxur/IDLbIcw==
