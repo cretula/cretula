@@ -1,0 +1,55 @@
+# Threat model
+
+This page names the assets, the trust boundaries, and the attackers this tree actually deals with. A row that says "not defended" is not a future control. The limits in `docs/security/FACTS.md` are the same facts, stated as risks.
+
+## Assets
+
+The store log (`<name>.vlog`) and the index (`<name>.vidx`) hold the library's data in the clear, including grade rows. The engine does not keep a separate log of who read the store.
+
+A frozen pack is a public artifact. It is signed so a receiver can check it. It is not a confidential container.
+
+Trust material is the trust bundle, the genesis id, the minimum anchor, the release profile, and the required list. The caller obtains them apart from the pack.
+
+Release signing keys are not in this crate. The engine holds no secret key. A release pack is signed by a callback the caller supplies.
+
+## Trust boundaries
+
+The local operating-system account can read and write the store once the volume is unlocked. On Unix, files this crate creates are mode 0600 and directories it creates are mode 0700, and a writable open clears group and other bits on the log and the index. That is the access control. There is no caller authentication.
+
+Someone who can write the store file is inside the boundary the file's permissions draw. The file has no keyed integrity protection.
+
+Someone who can merge a change into `main` changes the source a later release is built from. This crate does not review that diff.
+
+A Git remote is outside the crate. The crate does not fetch or push. Replaying a repository runs the external `git` program against that repository, and that program still reads `.git/config`.
+
+The external `git` program runs with the caller's rights. `Git::open_with` can name an absolute path. `Git::open` uses whatever `git` is on the search path.
+
+A publisher and a device exchange public bytes: the pack, and trust material the device already holds. The check does not open a store and does not use the network.
+
+## Attackers
+
+Another user on the same machine, without the ability to write this user's files. On Unix, mode 0600 on a new file and the tighten step on a writable open keep the log and the index from group and other. A directory this crate creates is mode 0700. This is not a defense on Windows: there is no 0600 guarantee, and directory sync is not performed. It is not a defense against a process running as the same user, or against a volume that is unlocked.
+
+Someone who can write the store file, including the same user and anyone who can write the bytes under an advisory lock. They can change stored data and the grade rows. A process that has not yet accepted the stamp compares those rows with a full regrade (`check_stamp`). Signatures are verified by this crate, not taken from the file as a substitute for that check. Not defended: the same-process cache described in `FACTS.md`. After this process has accepted a stamp, a rewrite that keeps the stamp is still what the gate reads. `grade::ids` and the other file reads named there are not defended against that writer. There is no keyed integrity on the file.
+
+Someone who can merge into `main`. The release scripts bind a published file list to a commit whose CI succeeded, and the maintainer signs that list (`VERIFYING.md`). Not defended: a change that is merged, passes CI, and is then signed. That change is the release. This page does not claim a branch-protection setting.
+
+A Git remote, or a repository the user chose to replay. Lazy fetch is off, replace refs are off, and system and global Git configuration are not read. Not defended: the contents of that repository, or its `.git/config`. Replay only a repository you trust. Git history and remotes are also outside disk encryption of the store directory.
+
+A substituted or malicious `git` program. The caller can pin an absolute path with `Git::open_with`. Commands have a time limit and an output limit. Not defended: the program the caller actually runs, including `git` found on the search path. That program can do whatever the caller's account can do.
+
+A publisher, or anyone who hands a device a pack. The device checks the pack offline against trust material and a minimum anchor that were obtained apart from the pack. The engine only verifies. It does not sign. Not defended: trust material that came from the same place as the pack. A pass then only says the pack matches what that place claims. Freshness is not defended beyond the minimum anchor and a comparison of the printed anchor head and release seal sequence with what the publisher currently announces. Confidential data in the pack is not defended. The pack is a public artifact. The erasure limits in `FACTS.md` apply to data before it is packed: a table name, a record id, and a field name are not purged, and a purge matches a whole value only.
+
+Early boot on a Unix host whose `/dev/urandom` returns bytes before the kernel pool is seeded. Not defended: this crate reads `/dev/urandom` and does not test that the pool is seeded. The 16 KiB nonce pool holds that read in the process until the nonces are handed out. It is not a second source.
+
+## What this tree does not defend
+
+There is no network service to defend. There is no telemetry channel to defend.
+
+Disk theft of a machine whose volume is unlocked, or of a copy on an unencrypted disk, is not defended by this crate. Use disk encryption. This crate does not encrypt its files.
+
+Windows file modes and Windows directory durability are not defended.
+
+A read audit is not kept. The caller is not authenticated.
+
+The residual risks in `FACTS.md` are not defended: the in-process grade cache, the first-stamp race on a formal replay (code 19 and code 1, with the `key-revoked` exception), the whole-value purge scan, and the memory bound on the in-progress pack-opening change.

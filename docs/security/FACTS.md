@@ -1,0 +1,69 @@
+# Security facts
+
+This page states what this tree does. It is not a certification, and it is not a promise about a later version.
+
+## Network and telemetry
+
+This crate has no network code and no telemetry. Nothing under `src` opens a socket or sends a report.
+
+## Dependencies and Git
+
+The crate has no Cargo dependencies. The default build forbids `unsafe` code (`src/lib.rs`). The `accel` feature is off by default.
+
+Reading a Git repository runs the external `git` program (`src/gitsrc.rs`). The commands include `git cat-file --batch-command`, and the tests require Git 2.36 or newer (`tests/e5b_gitsrc.rs`). This library does not read `git --version` itself.
+
+`Git::open` runs `git` from the search path. `Git::open_with` takes the program path, so the caller can pass an absolute path (`src/gitsrc.rs`).
+
+System Git configuration and global Git configuration are not read. The environment variables that would point Git at another repository, object store, or configuration file are removed, and lazy fetch is off. The repository's own `.git/config` is still read. Replay only a repository you trust. An untrusted repository can change what that external `git` program does through `.git/config`.
+
+## Random nonces
+
+On Unix, a new field nonce comes from `/dev/urandom` (`os_nonce` in `src/record.rs`). There is no fallback source. The crate does not test whether the kernel's random pool is already seeded. On a host where `/dev/urandom` can return bytes early in boot, before that pool is seeded, those bytes are what this crate uses.
+
+One read takes 1024 nonces, which is 16 KiB, into a process-local pool (`OS_POOL_NONCES`). Unused nonces from that read stay in the process until they are handed out. After `fork` the pool is dropped and read again, so two processes do not share a nonce. The pool does not produce nonces beyond the bytes it read.
+
+On Windows, `os_nonce` returns an error. A store cannot be written there. Caller-supplied randomness, and store writes on Windows, are planned for 0.6.
+
+## Files are not encrypted
+
+This crate does not encrypt store files, index files, text dumps, inclusion proofs, frozen packs, or device state files. Protect the disk with FileVault, LUKS, BitLocker, or Android file encryption. See `docs/security/DISK_ENCRYPTION.md`.
+
+Git remotes, backups, and exported copies are outside that encryption. A frozen pack is a public artifact. Do not put confidential data in a pack.
+
+The store file has no keyed integrity protection. Someone who can write the store file can change the local grade results stored in it. A process that has not yet accepted the stamp compares the stored table with a full regrade and uses the regrade when they differ (`check_stamp` in `src/grade/store.rs`). That comparison is not a key.
+
+## File permissions
+
+New files and directories this crate creates go through `src/fsperm.rs`, or are listed with a reason in `tests/write_sites_allow.txt`.
+
+On Unix, `create_private_file` creates a file at mode 0600 and fails if the path already exists, including when it is a symbolic link. `create_private_dir` creates a directory at mode 0700 and fails if the path already exists. `private_options` asks for mode 0600 when a file is created. Opening a file that already exists does not change its mode. The umask can only remove bits.
+
+A writable open tightens the log and the index (`open_shared` in `src/storage/log.rs`). On Unix that clears the group and other permission bits, so mode 0644 becomes 0600. A missing file is left alone. If this process is not allowed to change the mode, the file is left as it is. Any other failure is returned and the open stops. A read-only open does not change modes (`open_snapshot`).
+
+On Windows these functions create the file or directory and do not set a mode. There is no 0600 guarantee. Directory sync is not available: `sync_dir` returns success without syncing the directory (`src/storage/vfs.rs`). NTFS may journal a rename. That is not a durability guarantee from this crate.
+
+## Erasure
+
+A field value can be purged while its commitment stays, so the record hash does not change. The table name, the record id, and the field name are not purged, so none of them should hold personal data. A purge matches a whole value only: a value inside a longer string, or stored in another encoding, is not found. In the store file the old bytes are gone only after the purge's whole-file rewrite finishes, and that rewrite does not wipe old disk blocks. See `docs/security/DISK_ENCRYPTION.md`. Backups, Git history, and other copies are the user's responsibility. Whether what remains counts as anonymized is a legal judgment. This library does not make that judgment.
+
+## Verification
+
+The engine verifies signatures. It does not sign, and it holds no secret key. Ed25519 (`src/ed25519.rs`) and RSA-4096 (`src/rsa.rs`) implement verification only. Building a release pack calls a signer the caller supplies (`sign_release` in `src/frozen/build.rs`). The private key stays with that caller.
+
+The verifier handles public data only. The signature checks are not constant-time, and every input to them is public.
+
+`cretula-verify pack` does not open a store, call Git, or use the network (`src/frozen/offline.rs`). The trust bundle, the genesis id, the minimum anchor, the profile, and the required list come from the caller, not from the pack. When they come from the same place as the pack, a pass only says the pack matches what that place claims.
+
+Offline verification knows only the revocations in the trust bundle it was given. The minimum anchor is the only freshness floor. Compare the anchor head and the release seal sequence that the check prints with what the publisher currently announces.
+
+## Known residual risks
+
+These are limits of this tree. They are not presented as closed.
+
+Once this process has accepted a stamp, the gate's cache records that stamp and not the grade rows (`CHECKED` in `src/grade/store.rs`, the latest 16). If the store file is then rewritten and the stamp stays the same, the gate still uses the grade row in the file. Other queries read the file contents. `grade::ids`, `grade::ref_status`, and `grade::is_unreadable` do not consult that cache. Incremental maintenance reads `grade::ids` from the file as well (`src/grade/inc.rs`).
+
+On a formal replay, the first stamp of an object id is written once (`src/j1_step.rs`). A later version of the same claim id does not take its own stamp. If a forged version of that claim id takes a failing first stamp first, the owner has to publish the retraction again under a new claim id before purge apply (`PurgePhase::Apply` in `src/replay.rs`). Otherwise the purge still masks its targets. That failing first stamp opens code 19 (`BadSignature`) and code 1 (`UndeclaredDelete`), and those open items block publication. A key change under the same claim id opens the same two codes. A stamp taken with a key that is already revoked is `key-revoked` and does not open code 19. Binding the first stamp into the gate leaf is format work for 0.3. It is not in this tree.
+
+A purge compares a whole value. A value embedded in a longer string, or stored in another encoding, is not found. That limit is what the scan does (`src/guard/erase.rs`).
+
+The in-progress change on `fix/vlz-cap` (not in this tree yet) refuses, before decode, compressed hot blocks whose declared uncompressed lengths sum past the minimum of 1 GiB and 64 times the pack file, and refuses cold blocks past 64 times the pack file, so a legitimate pack whose text repeats enough to expand past that ratio can be refused (a run of one byte reaches about 150 times).

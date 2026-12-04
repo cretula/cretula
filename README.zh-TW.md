@@ -310,7 +310,7 @@ cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 W
 
 在 Unix 上，新建的檔案是模式 0600，umask 只會再拿掉一些位元。以寫入模式開啟資料庫時，會收緊既有的日誌與索引：拿掉群組與其他人的權限位元，所以模式 0644 會變成 0600。若這個程序不被允許改模式，檔案維持原樣。唯讀開啟不會改模式。
 
-回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。`docs/security/` 下的其他文件：[密碼學清單](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md)、[機器可讀清單](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt)、[金鑰管理](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md)、[公開說法檢查表](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md)、[軟體物料清單](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md)、[SBOM 綱要驗證](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md)。
+回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。`docs/security/` 下的其他文件：[密碼學清單](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md)、[機器可讀清單](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt)、[金鑰管理](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md)、[公開說法檢查表](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md)、[軟體物料清單](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md)、[SBOM 綱要驗證](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md)、[安全事實](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md)、[威脅模型](https://github.com/cretula/cretula/blob/main/docs/security/THREAT_MODEL.md)、[安全與合規進度](https://github.com/cretula/cretula/blob/main/docs/security/STATUS.md)。
 
 ## 核對發版（Verifying releases）
 
