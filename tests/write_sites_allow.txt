@@ -1,0 +1,11 @@
+# Places in src that create a file or a directory without src/fsperm.rs.
+# One per line, tab separated: path, the exact source line (trimmed), why.
+# tests/stage0_write_sites.rs fails on a site missing here and on an entry no site uses.
+src/dump.rs	fs::create_dir_all(p)?;	The dump root a caller names inside its Git working tree: the directory layout Git checks out; every dump file in it is created by create_private_file.
+src/dump.rs	fs::create_dir_all(parent)?;	Subdirectories of the dump tree inside the Git working tree, as above; the files are private.
+src/j1_ci.rs	fs::OpenOptions::new()	Opens the existing store file write-only to flush it (Windows flushes only through a writable handle); never creates a file.
+src/j1_ci.rs	fs::create_dir_all(&dir).expect("dir");	Test only (scratch_tests): the test's own directory.
+src/j1_ci.rs	fs::create_dir(&elsewhere).expect("elsewhere");	Test only (scratch_tests): the target a planted symbolic link points to.
+src/j1_ci.rs	fs::create_dir(&dir).expect("scratch");	Test only (prepared_tests): the test's own directory.
+src/j1_ci.rs	fs::write(&arm.file, &original[..8192]).expect("replace source");	Test only (prepared_tests): replaces a source file to simulate a change.
+src/storage/vfs.rs	fs::create_dir_all(&dir).expect("dir");	Test only (vfs tests): the test's own directory.

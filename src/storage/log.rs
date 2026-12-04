@@ -1035,6 +1035,13 @@ impl<V: Vfs> LogBackend<V> {
     }
 
     fn open_shared(shared: Arc<Shared<V>>, repair: bool, expect: Option<RenamedRewrite>, git_resume: bool) -> Result<Self> {
+        // A writable open takes the group and other permissions off the
+        // current user's log and index (a store made by 0.1.0 or with a
+        // wide umask); a failure is the open's error. A read-only open
+        // ([`open_snapshot`]) never changes them.
+        for ext in [VLOG, VIDX] {
+            shared.vfs.tighten(&shared.path(ext))?;
+        }
         let mode = if repair { OpenMode::Create } else { OpenMode::ReadWrite };
         // A read or a lock may create `<name>.open`; nothing else is created
         // without repair.

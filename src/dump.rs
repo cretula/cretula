@@ -1302,7 +1302,7 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut f = crate::fsperm::create_private_file(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
