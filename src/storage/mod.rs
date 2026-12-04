@@ -1630,6 +1630,14 @@ pub trait BackendTxn: BackendRead {
     /// The index layer reads it at publish to hide masked versions whose
     /// hash, and so whose table root, did not change.
     fn masked(&self) -> Vec<Hash>;
+    /// Hashes this transaction masks through [`BackendTxn::mask_object`]
+    /// whose full form the store file it started from already holds,
+    /// ascending: committing leaves those full bytes in the file until a
+    /// whole-file rewrite. Empty for a backend that keeps no replaced
+    /// bytes.
+    fn masked_in_file(&self) -> Vec<Hash> {
+        Vec::new()
+    }
     /// Sets a key.
     fn kv_put(&mut self, space: Kv, key: &[u8], val: &[u8]) -> Result<()>;
     /// Deletes a key. A key that is not visible is a no-op that writes and

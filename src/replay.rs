@@ -219,7 +219,8 @@ use crate::session::{Session, SessionKind, UNATTRIBUTED_ACTOR};
 use crate::storage::probe::{self, Seg};
 use crate::storage::{
     Backend, BackendConfig, BackendRead, BackendTxn, ChangeSize, DerivedBuilder, Durability, EmitKv, Head, KeyRange, Kv,
-    LocalChange, ObjKind, PendingRule, ReadStore, Repr, RewriteState, ScanStep, SpaceBudget, SpaceLimits, UpperKind,
+    LocalChange, ObjKind, PendingRule, ReadStore, Repr, RewritePlan, RewritePurpose, RewriteReport, RewriteState, ScanStep,
+    SpaceBudget, SpaceLimits, StoreIdentity, UpperKind,
     UpperTable, WriteClass, prefix_end,
 };
 use crate::systables::{self, Adopt, AdoptKind, Revert, SystemRecord};
@@ -1768,6 +1769,18 @@ pub struct LoadReport {
     pub open: usize,
     /// Open pending entries that block.
     pub blocking: usize,
+    /// Versions this load masked (an owner's `purge` applied) whose full
+    /// bytes an earlier transaction had already written to the store
+    /// file, ascending. The load then rewrites the whole file
+    /// ([`LoadReport::rewrite`]).
+    pub masked_in_file: Vec<Hash>,
+    /// The whole-file rewrite after a load with `masked_in_file`: `Ok`
+    /// when it ran and no full frame of those versions is left in the
+    /// file; `Err` with the reason when it could not run (for example
+    /// another process had the store open), and those full bytes then stay
+    /// in the file until a compaction or a rebuild. `None` when
+    /// `masked_in_file` is empty.
+    pub rewrite: Option<std::result::Result<RewriteReport, String>>,
 }
 
 impl LoadReport {
@@ -7637,6 +7650,8 @@ fn load_target(
             cursor: target,
             open,
             blocking,
+            masked_in_file: Vec::new(),
+            rewrite: None,
         });
     }
     let chain = src.first_parents(&target, cursor.as_deref())?.ok_or(Error::Diverged)?;
@@ -7762,11 +7777,15 @@ fn load_target(
     let open = live.open.len();
     let blocking = live.open.values().filter(|p| p.kind.blocks()).count();
     let new_head = txn.head();
+    // A purge applied to a version an earlier transaction wrote in full:
+    // the mask frame does not remove those bytes from the file.
+    let masked_in_file = txn.masked_in_file();
     drop(t_finish);
     inject::at(inject::Phase::BeforeCommit)?;
     let t_commit = probe::span(Seg::Commit);
     txn.into_inner().commit(new_head, Durability::Batch)?;
     drop(t_commit);
+    let rewrite = (!masked_in_file.is_empty()).then(|| rewrite_masked(b).map_err(|e| e.to_string()));
     Ok(LoadReport {
         steps,
         archived,
@@ -7774,7 +7793,34 @@ fn load_target(
         cursor: live.cursor,
         open,
         blocking,
+        masked_in_file,
+        rewrite,
     })
+}
+
+/// The whole-file rewrite after a load that masked versions the store file
+/// already held in full ([`LoadReport::masked_in_file`]): everything
+/// reachable is kept and masked versions are copied masked, as a purge's
+/// rewrite does, so no full frame of them is left; the generation goes up
+/// by one.
+fn rewrite_masked(b: &mut dyn Backend) -> Result<RewriteReport> {
+    let meta = b.meta();
+    let mut m = b.maintain()?;
+    let plan = {
+        let s = m.snapshot()?;
+        RewritePlan {
+            purpose: RewritePurpose::Compact,
+            base: StoreIdentity {
+                store_uuid: meta.store_uuid,
+                generation: meta.generation,
+                txn: s.head().txn,
+            },
+            base_head: s.head(),
+            base_local: s.local_hash()?,
+            keep: crate::storage::reachable(&*s, &WALKER)?,
+        }
+    };
+    m.rewrite(&plan, &WALKER)
 }
 
 /// Per-phase error injection into [`load_git`], compiled

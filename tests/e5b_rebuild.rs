@@ -1675,7 +1675,14 @@ mod publish_follow_up {
             let mut b = log_create(&vfs);
             replay::load_git(&mut b, &mut g, &hex(&chain[1]), &o).expect("to c1");
             rebuild::record_checkpoint(&mut b).expect("checkpoint");
-            replay::load_git(&mut b, &mut g, &hex(&chain[2]), &o).expect("to c2");
+            // Another handle keeps the store open, so the load cannot
+            // rewrite the file after it masks the version the first load
+            // stored in full.
+            let other = log_open(&vfs);
+            let rep = replay::load_git(&mut b, &mut g, &hex(&chain[2]), &o).expect("to c2");
+            drop(other);
+            assert_eq!(rep.masked_in_file, vec![xv]);
+            assert!(matches!(rep.rewrite, Some(Err(_))), "{rep:?}");
         }
         let active = |p: &str| p.ends_with(&format!("/{NAME}.vlog"));
         // Control: the scan does see the text in an append-only file that
