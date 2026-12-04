@@ -7,8 +7,11 @@
 #
 #   recompute_manifest.sh <commit> <manifest>
 #
-# Run it inside a clone that has <commit>. It checks the commit out in a
-# fresh clone, packages it with `cargo package --no-verify` (no build),
+# Run it inside a clone that has <commit>, with this script from a commit
+# you already trust: it and the scripts next to it run, the commit's do not.
+# It checks the commit out in a fresh clone, refuses one that could make
+# cargo run its own programs (.cargo folder, build script, toolchain by
+# path), packages it with `cargo package --no-verify` (no build),
 # checks that the .crate holds exactly what `cargo package --list` names,
 # hashes the .crate, the SBOM (release_manifest.sh sbom) and every file in
 # the .crate with SHA-256, and compares entry by entry. Prints
@@ -38,6 +41,26 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 git clone --quiet --no-checkout "$top" "$tmp/src"
 git -C "$tmp/src" -c advice.detachedHead=false checkout --quiet --detach "$commit"
+
+# cargo runs programs that the commit itself can name: those in a .cargo
+# configuration (wrappers, credential providers), a build script when it
+# compiles, a toolchain given by path in rust-toolchain.toml. The packaging
+# below compiles nothing (--no-verify); none of these may be present, and
+# the toolchain is fixed to the commit's plain X.Y.Z channel.
+s=$tmp/src
+[ ! -e "$s/.cargo" ] || die "the commit has a .cargo folder; not running cargo on it"
+[ ! -e "$s/build.rs" ] || die "the commit has a build script (build.rs); not running cargo on it"
+if awk '/^\[/ { t = $0 } t == "[package]" && /^[[:space:]]*build[[:space:]]*=/ { f = 1 } END { exit !f }' "$s/Cargo.toml"; then
+    die "the commit's Cargo.toml names a build script; not running cargo on it"
+fi
+[ ! -e "$s/rust-toolchain" ] || die "the commit has a rust-toolchain file; only rust-toolchain.toml with a plain channel is accepted"
+if [ -e "$s/rust-toolchain.toml" ]; then
+    ! grep -Eq '^[[:space:]]*path[[:space:]]*=' "$s/rust-toolchain.toml" || die "rust-toolchain.toml names a toolchain by path"
+    channel=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$s/rust-toolchain.toml")
+    [ -n "$channel" ] || die "rust-toolchain.toml does not name a plain X.Y.Z channel"
+    RUSTUP_TOOLCHAIN=$channel
+    export RUSTUP_TOOLCHAIN
+fi
 (cd "$tmp/src" && CARGO_TARGET_DIR="$tmp/target" cargo package --no-verify --quiet) \
     || die "cargo package failed"
 (cd "$tmp/src" && CARGO_TARGET_DIR="$tmp/target" cargo package --list --quiet) | LC_ALL=C sort > "$tmp/list"

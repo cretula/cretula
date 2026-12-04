@@ -67,7 +67,7 @@ You need `git`, `ssh-keygen` from OpenSSH 8.2 or later, and `sha256sum` or `shas
 
 4. Only after steps 2 and 3 pass, check that the commit in the list is the tag: `git rev-parse v0.2.0^{commit}` prints the same SHA as the `commit:` line. The tag, the GitHub release page and its notes are not signed; the signed list and the `.crate`'s hash are what count.
 
-Optionally, recompute the whole list: `sh scripts/recompute_manifest.sh <commit> release-v0.2.0.txt` packages that commit again (no build) and compares every file, the `.crate` and the SBOM with the list; it prints `manifest match N/N`. This runs programs from the repository and runs `cargo` on the release commit, so do it only after steps 2 and 3 passed, with the scripts from a commit you already trust (the script itself, `release_manifest.sh`, `sbom.sh` and `check_sbom.sh` are taken from the folder the script is in, not from the commit being checked), and in a throwaway environment such as a container. The `.crate`'s hash in step 3 is the main check.
+Optionally, recompute the whole list: `sh scripts/recompute_manifest.sh <commit> release-v0.2.0.txt` packages that commit again (no build) and compares every file, the `.crate` and the SBOM with the list; it prints `manifest match N/N`. This runs programs from the repository and runs `cargo package --no-verify` on the release commit (the script first refuses a commit with a `.cargo` folder, a build script or a toolchain file that is not a plain `X.Y.Z` channel), so do it only after steps 2 and 3 passed, with the scripts from a commit you already trust (the script itself, `release_manifest.sh`, `sbom.sh` and `check_sbom.sh` are taken from the folder the script is in, not from the commit being checked), and in a throwaway environment such as a container. The `.crate`'s hash in step 3 is the main check.
 
 ## Where the keys come from
 
@@ -94,12 +94,12 @@ When prebuilt binaries are attached (planned from 0.5), only the Linux build can
 
 ## What the release workflow checks
 
-The `release` workflow runs its own scripts from `main`, checked against SHA-256 values written in the workflow, never scripts from the release commit. Before anything is published, it:
+The `release` workflow runs its own scripts from `main`, checked against SHA-256 values written in the workflow, and no program from the release commit: on that commit it only packages and uploads with `cargo --no-verify` (nothing compiled), after refusing a commit with a `.cargo` folder or a build script, with the toolchain fixed by the workflow. Before anything is published, it:
 
 1. checks that it was started by hand from `main`, that the release commit is on `main`, that the tag for this version does not exist yet (or, when a stopped release is being finished, is already on that commit), and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 13 matrix cells, `agent-boundary` and `ref-py`, in the run named on the list's `ci-run:` line;
 2. checks the signature as above (for 0.2.0, against the two release keys whose fingerprints are written in the workflow), and that the list names this version and that commit;
 3. rebuilds the `.crate` and the SBOM from the commit and compares every hash with the signed list.
 
-Then, after the maintainer's first approval of the `release` environment, it publishes to crates.io, downloads the crate back, and compares it with the list again. From this point the crate is public even if the rest stops.
+Then, after the maintainer's first approval of the `release` environment, it creates the version's tag (such as `v0.2.0`) on the commit it checked (it never moves an existing tag), creates the GitHub release as a draft with only files built by the workflow, checks those files against the signed list, and publishes it.
 
-After a second approval, it creates the version's tag (such as `v0.2.0`) on the commit it checked (it never moves an existing tag), creates the GitHub release as a draft with only files built by the workflow, checks those files against the signed list, and publishes it.
+After a second approval, it publishes to crates.io, downloads the crate back, and compares it with the list again. For a short time, or if that last part fails, a version can be on GitHub and not yet on crates.io; it is never the other way round.

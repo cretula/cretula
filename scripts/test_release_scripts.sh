@@ -9,14 +9,16 @@
 #   previous        picking the previous release from a crates.io index
 #   sbom            which SBOM a release attaches, made by the scripts
 #                   next to release_manifest.sh, never by the checkout's
-#   recompute       a small package committed to a throwaway git repository
+#   recompute       a small package committed to a throwaway git repository,
+#                   and commits it must refuse (.cargo, build.rs, toolchain)
 #   candidate       the list to sign for this repository's HEAD, built with
 #                   the real scripts as release-candidate.yml builds it, then
 #                   recomputed
 #   release.yml     its parsed shape (scripts/check_release_workflow.rb):
 #                   trigger, inputs, jobs, permissions of every workflow,
-#                   action pins, script pins; gate's first step run with
-#                   chosen inputs
+#                   action pins, script pins, cargo only with --no-verify
+#                   after the guard; gate's first step and the guard run
+#                   with chosen inputs
 # Needs git, cargo, tar, bash, ruby and ssh-keygen with -Y, and must run in
 # a git checkout. Exits non-zero if any case does not behave as expected.
 
@@ -298,6 +300,28 @@ grep -v ' src/lib.rs$' "$tmp/m_good" > "$tmp/m_short" || true
 rc() { (cd "$r" && sh "$here/recompute_manifest.sh" "$rcommit" "$1"); }
 t "match, with the SBOM" expect_ok "manifest match" rc "$tmp/m_good"
 t "manifest lacks a file" expect_fail "file: src/lib.rs is built but not in the expected manifest" rc "$tmp/m_short"
+# bad <case>: a commit on top of the fixture with the change for <case>,
+# and a manifest naming it; recompute must refuse before running cargo.
+bad() {
+    git -C "$r" checkout -q --detach "$rcommit"
+    case $1 in
+    cargo-dir) mkdir -p "$r/.cargo" && printf '[build]\nrustc-wrapper = "./w"\n' > "$r/.cargo/config.toml" ;;
+    build-rs) printf 'fn main() {}\n' > "$r/build.rs" ;;
+    toolchain-path) printf '[toolchain]\npath = "/tmp/evil"\n' > "$r/rust-toolchain.toml" ;;
+    toolchain-name) printf '[toolchain]\nchannel = "stable"\n' > "$r/rust-toolchain.toml" ;;
+    esac
+    git -C "$r" add -A
+    git -C "$r" -c user.name=release-test -c user.email=release-test@example.invalid -c commit.gpgsign=false \
+        commit -q -m "$1"
+    bc=$(git -C "$r" rev-parse HEAD)
+    sed "s/^commit: .*/commit: $bc/" "$tmp/m_good" > "$tmp/m_$1"
+    (cd "$r" && sh "$here/recompute_manifest.sh" "$bc" "$tmp/m_$1")
+}
+t "refuses a commit with .cargo/config.toml" expect_fail "has a .cargo folder" bad cargo-dir
+t "refuses a commit with build.rs" expect_fail "has a build script" bad build-rs
+t "refuses a toolchain given by path" expect_fail "names a toolchain by path" bad toolchain-path
+t "refuses a toolchain that is not X.Y.Z" expect_fail "does not name a plain X.Y.Z channel" bad toolchain-name
+git -C "$r" checkout -q --detach "$rcommit"
 summary recompute
 
 # ---- candidate: the list to sign for HEAD, with the real scripts
@@ -342,6 +366,9 @@ t "the pinned script hashes match scripts/" expect_ok "ok: the pinned hashes mat
 t "tag and GitHub release steps" expect_ok "ok: gate checks the tag" wf tag-and-release
 t "ci runs query limited to push runs on main" expect_ok "ok: the ci runs query" wf ci-query
 t "a run can be repeated" expect_ok "ok: a run can be repeated" wf resume
+t "the later jobs check the list against verify-signed's hash" expect_ok "ok: github-release and publish check" wf list-hash
+t "no program from the candidate: cargo --no-verify after the guard, toolchain fixed" \
+    expect_ok "ok: cargo only packages and publishes" wf no-candidate-code
 c_first_use() {
     wf first-use-pins > "$tmp/pinned" || return 1
     [ "$(wc -l < "$tmp/pinned" | tr -d ' ')" = 2 ] || { cat "$tmp/pinned"; return 1; }
@@ -381,6 +408,30 @@ c_no_echo() {
     ! grep -Fq "injected" "$tmp/inj" && echo "the refused input is not echoed"
 }
 t "a refused input is not echoed into the log" expect_ok "not echoed" c_no_echo
+
+# The guard before cargo, run in throwaway trees: <ws>/candidate as in the
+# workflow, so ".." is the workspace.
+wf guard-run > "$tmp/guard.sh"
+gd=$tmp/guard
+# guard <case>: a fresh workspace, the change for <case>, then the guard.
+guard() {
+    rm -rf "$gd"
+    mkdir -p "$gd/ws/candidate"
+    printf '[package]\nname = "cretula"\nversion = "0.2.0"\n\n[features]\nbuild = ["frozen"]\n' > "$gd/ws/candidate/Cargo.toml"
+    case $1 in
+    clean) ;;
+    cargo-dir) mkdir "$gd/ws/candidate/.cargo" && printf '[build]\nrustc-wrapper = "./w"\n' > "$gd/ws/candidate/.cargo/config.toml" ;;
+    cargo-parent) mkdir "$gd/ws/.cargo" ;;
+    build-rs) : > "$gd/ws/candidate/build.rs" ;;
+    build-key) printf '[package]\nname = "cretula"\nbuild = "tools/b.rs"\n' > "$gd/ws/candidate/Cargo.toml" ;;
+    esac
+    (cd "$gd/ws/candidate" && bash -e "$tmp/guard.sh")
+}
+t "guard: a clean candidate (a feature named build is fine)" expect_ok "no .cargo folder and no build script" guard clean
+t "guard: the candidate has .cargo/config.toml" expect_fail "refusing: ./.cargo exists" guard cargo-dir
+t "guard: a .cargo folder in the parent" expect_fail "refusing: ../.cargo exists" guard cargo-parent
+t "guard: the candidate has build.rs" expect_fail "refusing: the candidate has build.rs" guard build-rs
+t "guard: Cargo.toml names a build script" expect_fail "names a build script" guard build-key
 summary release.yml
 
 exit "$failed"

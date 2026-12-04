@@ -8,7 +8,8 @@
 #   ruby scripts/check_release_workflow.rb <repo> <check>
 #
 # Prints "ok: <what>" and exits 0, or prints why and exits 1. The checks
-# first-step-run and first-use-pins print data for the caller instead.
+# first-step-run, guard-run and first-use-pins print data for the caller
+# instead.
 # Ruby standard library only (yaml, digest); Ruby 2.6 or later.
 
 require 'yaml'
@@ -46,6 +47,8 @@ IF_RELEASE = "needs.gate.outputs.mode == 'release'".freeze
 SCRIPTS = %w[ci_gate.sh check_sbom.sh release_manifest.sh sbom.sh verify_signed.sh].freeze
 PIN_RUN = %q(printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -).freeze
 TRUSTED = '$GITHUB_WORKSPACE/trusted/scripts'.freeze
+GUARD_STEP = 'The candidate sets no cargo configuration or build script'.freeze
+LIST_STEP = 'The downloaded list is the one verify-signed checked'.freeze
 
 def job(name)
   JOBS[name] || die("release.yml has no job #{name}")
@@ -76,11 +79,13 @@ when 'inputs'
 
 when 'jobs'
   die("top-level permissions: #{R['permissions'].inspect}") unless R['permissions'] == {}
+  # github-release runs before publish: a taken tag name stops the run
+  # while nothing is on crates.io yet.
   want = {
     'gate' => [{ 'contents' => 'read', 'actions' => 'read' }, nil, nil, nil],
     'verify-signed' => [{ 'contents' => 'read' }, nil, nil, 'gate'],
-    'publish' => [{ 'contents' => 'read', 'id-token' => 'write' }, 'release', IF_RELEASE, %w[gate verify-signed]],
-    'github-release' => [{ 'contents' => 'write' }, 'release', IF_RELEASE, %w[gate publish]]
+    'github-release' => [{ 'contents' => 'write' }, 'release', IF_RELEASE, %w[gate verify-signed]],
+    'publish' => [{ 'contents' => 'read', 'id-token' => 'write' }, 'release', IF_RELEASE, %w[gate verify-signed github-release]]
   }
   die("jobs: #{JOBS.keys.inspect}") unless JOBS.keys == want.keys
   want.each do |n, (perm, env, cond, needs)|
@@ -92,7 +97,48 @@ when 'jobs'
   end
   outs = job('gate')['outputs']
   die("gate outputs: #{outs.inspect}") unless outs['mode'] == '${{ steps.target.outputs.mode }}'
+  vo = job('verify-signed')['outputs'] || {}
+  die("verify-signed outputs: #{vo.inspect}") unless vo['list_sha256'] == '${{ steps.signed.outputs.list_sha256 }}'
   ok('jobs, needs, conditions, environments and permissions')
+
+when 'list-hash'
+  %w[github-release publish].each do |n|
+    steps = job(n)['steps']
+    dl = steps.index { |s| s['uses'].to_s.start_with?('actions/download-artifact@') }
+    s = dl && steps[dl + 1]
+    unless s && s['name'] == LIST_STEP && (s['env'] || {})['LIST_SHA256'] == '${{ needs.verify-signed.outputs.list_sha256 }}' &&
+           s['run'].include?('sha256sum -c --strict -')
+      die("#{n}: the step after the download does not check the list against verify-signed's hash")
+    end
+  end
+  ok('github-release and publish check the downloaded list against the hash verify-signed checked')
+
+when 'no-candidate-code'
+  channel = File.read(File.join($root, 'rust-toolchain.toml'))[/^channel = "([^"]+)"$/, 1]
+  die("RUSTUP_TOOLCHAIN is #{R['env']['RUSTUP_TOOLCHAIN'].inspect}, rust-toolchain.toml says #{channel.inspect}") unless channel && R['env']['RUSTUP_TOOLCHAIN'] == channel
+  guards = []
+  JOBS.each do |n, j|
+    steps = j['steps']
+    code = ->(s) { s['run'].to_s.lines.reject { |l| l =~ /\A\s*#/ }.join }
+    cargo = steps.each_index.select { |k| code.call(steps[k]) =~ /(^|[\s;&|(])cargo\s/ }
+    next if cargo.empty?
+    cargo.each do |k|
+      code.call(steps[k]).scan(/(?:^|[\s;&|(])cargo\s+([a-z-]+)([^\n]*)/).each do |sub, rest|
+        die("#{n}: cargo #{sub} is not package or publish") unless %w[package publish].include?(sub)
+        die("#{n}: cargo #{sub} without --no-verify") unless rest.include?('--no-verify')
+      end
+      die("#{n}: cargo runs outside the candidate checkout") unless steps[k]['working-directory'] == 'candidate'
+    end
+    g = steps.index { |s| s['name'] == GUARD_STEP }
+    die("#{n}: no \"#{GUARD_STEP}\" step before cargo") unless g && g < cargo.min
+    guards << steps[g]['run']
+  end
+  die('the guard steps differ') unless guards.uniq.size == 1 && guards.size == 2
+  ok('cargo only packages and publishes with --no-verify, after the guard, with the toolchain fixed')
+
+when 'guard-run'
+  print job('verify-signed')['steps'].find { |s| s['name'] == GUARD_STEP }['run']
+  exit 0
 
 when 'first-step'
   s = job('gate')['steps'][0]
