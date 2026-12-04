@@ -88,6 +88,11 @@ jobs:
           grep -F 'an agent build does not install packs: enable `agent` without `install`' agent-install.txt
       - name: Clippy (agent library)
         run: cargo clippy --release --no-default-features --features agent --lib -- -D warnings
+      # The release scripts against recorded answers, release.yml's shape and
+      # script pins, and a list to sign built from this commit with the
+      # real scripts, as release-candidate.yml builds it.
+      - name: Release scripts
+        run: sh scripts/test_release_scripts.sh
 
   # Independent Python reference implementation cross-check (standard library only, Python 3.9+).
   ref-py:

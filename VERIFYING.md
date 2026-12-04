@@ -14,7 +14,7 @@ From 0.2.0 on, every release is signed by the maintainer before it is published.
   commit: <the release commit>
   ci-run: <the ci run that passed on that commit>
   artifact: <sha256> cretula-0.2.0.crate
-  artifact: <sha256> sbom.md
+  artifact: <sha256> sbom.cdx.json
   file: <sha256> <every file inside the .crate, sorted by path>
   ```
 
@@ -65,9 +65,9 @@ You need `git`, `ssh-keygen` from OpenSSH 8.2 or later, and `sha256sum` or `shas
 
    The hash must equal the `.crate`'s `artifact:` line; the release workflow checked the same thing right after publishing. `cargo package` writes the same `.crate` for the same commit and toolchain: measured identical on Linux and macOS (RELEASING.md, "The `.crate` is reproducible"). To check file by file instead, unpack it (`tar -xzf cretula-0.2.0.crate`) and compare each file's SHA-256 with its `file:` line.
 
-4. Check that the commit in the list is the tag: `git rev-parse v0.2.0^{commit}` prints the same SHA as the `commit:` line.
+4. Only after steps 2 and 3 pass, check that the commit in the list is the tag: `git rev-parse v0.2.0^{commit}` prints the same SHA as the `commit:` line. The tag, the GitHub release page and its notes are not signed; the signed list and the `.crate`'s hash are what count.
 
-With a clone of the repository, `sh scripts/recompute_manifest.sh <commit> release-v0.2.0.txt` packages that commit again (no build) and compares every file, the `.crate` and the SBOM with the list; it prints `manifest match N/N`.
+Optionally, recompute the whole list: `sh scripts/recompute_manifest.sh <commit> release-v0.2.0.txt` packages that commit again (no build) and compares every file, the `.crate` and the SBOM with the list; it prints `manifest match N/N`. This runs programs from the repository and runs `cargo package --no-verify` on the release commit (the script first refuses a commit with a `.cargo` folder, a build script or a toolchain file that is not a plain `X.Y.Z` channel), so do it only after steps 2 and 3 passed, with the scripts from a commit you already trust (the script itself, `release_manifest.sh`, `sbom.sh` and `check_sbom.sh` are taken from the folder the script is in, not from the commit being checked), and in a throwaway environment such as a container. The `.crate`'s hash in step 3 is the main check.
 
 ## Where the keys come from
 
@@ -84,7 +84,7 @@ The keys are in `release-signatures/allowed_signers`, and each release's notes l
   If that signature is missing or does not verify, do not trust the new keys.
 - **Get the fingerprint from a release you trusted before, or from a channel outside this repository and GitHub account**, never from the release you are checking.
 
-The release workflow applies the same rule: it checks each release against the `allowed_signers` of the previous release on crates.io (the highest lower version, by SemVer order). 0.2.0 is the first signed release, so it has no previous file and its check is first use. Once any release at or above 0.2.0 is on crates.io, the workflow never falls back to first use.
+The release workflow applies the same rule: it checks each release against the `allowed_signers` of the previous release on crates.io (the highest lower version, by SemVer order). 0.2.0 is the first signed release, so it has no previous file and its check is first use; the workflow then accepts only an `allowed_signers` that lists exactly the two release keys whose fingerprints are written in `.github/workflows/release.yml`. Once any release at or above 0.2.0 is on crates.io, the workflow never falls back to first use.
 
 ## Later changes to the signatures
 
@@ -94,11 +94,12 @@ When prebuilt binaries are attached (planned from 0.5), only the Linux build can
 
 ## What the release workflow checks
 
-Before anything is published, the `release` workflow:
+The `release` workflow runs its own scripts from `main`, checked against SHA-256 values written in the workflow, and no program from the release commit: on that commit it only packages and uploads with `cargo --no-verify` (nothing compiled), after refusing a commit with a `.cargo` folder or a build script, with the toolchain fixed by the workflow. Before anything is published, it:
 
-1. checks that the tagged commit is on `main`, and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 18 matrix cells and `agent-boundary`, in the run named on the list's `ci-run:` line;
-2. checks the signature as above, and that the list names this version and the tagged commit;
-3. rebuilds the `.crate` and the SBOM from the commit and compares every hash with the signed list;
-4. after the maintainer approves the `release` environment, publishes to crates.io, downloads the crate back, and compares it with the list again.
+1. checks that it was started by hand from `main`, that the release commit is on `main`, that the tag for this version does not exist yet (or, when a stopped release is being finished, is already on that commit), and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 13 matrix cells, `agent-boundary` and `ref-py`, in the run named on the list's `ci-run:` line;
+2. checks the signature as above (for 0.2.0, against the two release keys whose fingerprints are written in the workflow), and that the list names this version and that commit;
+3. rebuilds the `.crate` and the SBOM from the commit and compares every hash with the signed list.
 
-The GitHub release attaches only files built by that workflow.
+Then, after the maintainer's first approval of the `release` environment, it creates the version's tag (such as `v0.2.0`) on the commit it checked (it never moves an existing tag), creates the GitHub release as a draft with only files built by the workflow, checks those files against the signed list, and publishes it.
+
+After a second approval, it publishes to crates.io, downloads the crate back, and compares it with the list again. For a short time, or if that last part fails, a version can be on GitHub and not yet on crates.io; it is never the other way round.

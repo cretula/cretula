@@ -6,21 +6,28 @@
 # continuity: the keys come from the allowed_signers of the previous
 # release. If this release changes allowed_signers, the new file must be
 # signed (allowed_signers.sig, namespace cretula-release-signers) by a key
-# from the previous one. The first signed release has no previous one and
-# trusts its own allowed_signers (first use).
+# from the previous one. The first signed release has no previous one: its
+# allowed_signers is used only if it lists exactly the keys whose SHA-256
+# fingerprints the caller pins (first use).
 #
-#   verify_signed.sh verify <prev-allowed_signers|-> <allowed_signers> \
-#       <allowed_signers.sig|-> <manifest> <manifest.sig> <version> <commit>
+#   verify_signed.sh verify <prev-allowed_signers | first-use:<fingerprints>> \
+#       <allowed_signers> <allowed_signers.sig|-> <manifest> <manifest.sig> \
+#       <version> <commit>
 #       Checks the signatures as above, then the manifest's format,
-#       version and commit.
+#       version and commit. <fingerprints> is a file with one
+#       SHA256:<base64> fingerprint per line.
 #   verify_signed.sh previous <version> <index-file>
 #       Reads a crates.io sparse-index file (one JSON object per line).
 #       Prints "first-use" when no version at or above the first signed
-#       release (FIRST_SIGNED) is listed. Otherwise prints
-#       "<version> <sha256>" of the highest version below <version> by
-#       SemVer precedence, which must itself be a signed release; fails if
-#       there is none, so key continuity never falls back to first use
+#       release (FIRST_SIGNED) is listed, <version> itself not counted (a
+#       release that was published and is being finished). Otherwise
+#       prints "<version> <sha256>" of the highest version below <version>
+#       by SemVer precedence, which must itself be a signed release; fails
+#       if there is none, so key continuity never falls back to first use
 #       once a signed release exists.
+#   verify_signed.sh fingerprints <allowed_signers>
+#       Prints the SHA-256 fingerprint of every key, one per line, sorted;
+#       fails on a line that is not "<principal> <key type> <base64>".
 #
 # Needs ssh-keygen with -Y (OpenSSH 8.2 or later).
 
@@ -55,6 +62,27 @@ sshsig_verify() {
     return 1
 }
 
+# fingerprints <allowed_signers>: one SHA256 fingerprint per key line, sorted.
+fingerprints() {
+    [ -f "$1" ] || die "no such file: $1"
+    fp_tmp=$(mktemp -d)
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in '' | '#'*) continue ;; esac
+        printf '%s\n' "$line" | grep -Eq '^[^[:space:]]+ (ssh-ed25519|ssh-rsa) [A-Za-z0-9+/]+=*$' \
+            || { rm -rf "$fp_tmp"; die "$1: not \"<principal> <key type> <base64>\": $line"; }
+        n=$((n + 1))
+        printf '%s\n' "${line#* }" > "$fp_tmp/key.pub"
+        fp=$(ssh-keygen -l -E sha256 -f "$fp_tmp/key.pub" 2>/dev/null | awk 'NR == 1 { print $2 }')
+        printf '%s\n' "$fp" | grep -Eq '^SHA256:[A-Za-z0-9+/]{43}$' \
+            || { rm -rf "$fp_tmp"; die "$1: cannot read key $n"; }
+        printf '%s\n' "$fp" >> "$fp_tmp/all"
+    done < "$1"
+    [ "$n" -gt 0 ] || { rm -rf "$fp_tmp"; die "$1 lists no keys"; }
+    LC_ALL=C sort "$fp_tmp/all"
+    rm -rf "$fp_tmp"
+}
+
 verify() {
     prev=$1 signers=$2 signers_sig=$3 manifest=$4 sig=$5 version=$6 commit=$7
     printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$' || die "not a full commit SHA: $commit"
@@ -62,10 +90,28 @@ verify() {
         [ -f "$f" ] || die "no such file: $f"
     done
     has_keys "$signers" || die "$signers lists no keys"
-    if [ "$prev" = - ]; then
-        echo "$prog: first use: no earlier signed release, so this release's allowed_signers is trusted as is"
+    case $prev in
+    -) die "first use needs the pinned fingerprints: first-use:<file>" ;;
+    first-use:*)
+        pins=${prev#first-use:}
+        [ -f "$pins" ] || die "no such file: $pins"
+        v_tmp=$(mktemp -d)
+        grep -v '^[[:space:]]*$' "$pins" | LC_ALL=C sort > "$v_tmp/pinned" || true
+        fingerprints "$signers" > "$v_tmp/listed" || { rm -rf "$v_tmp"; exit 1; }
+        if [ ! -s "$v_tmp/pinned" ] || ! cmp -s "$v_tmp/pinned" "$v_tmp/listed" ||
+            [ -n "$(uniq -d "$v_tmp/listed")" ]; then
+            echo "$prog: pinned:" >&2
+            sed 's/^/    /' "$v_tmp/pinned" >&2
+            echo "$prog: in $signers:" >&2
+            sed 's/^/    /' "$v_tmp/listed" >&2
+            rm -rf "$v_tmp"
+            die "first use: allowed_signers does not list exactly the pinned release keys"
+        fi
+        rm -rf "$v_tmp"
+        echo "$prog: first use: no earlier signed release; allowed_signers lists exactly the pinned release keys"
         trust=$signers
-    else
+        ;;
+    *)
         [ -f "$prev" ] || die "no such file: $prev"
         has_keys "$prev" || die "$prev lists no keys"
         if cmp -s "$prev" "$signers"; then
@@ -80,7 +126,8 @@ verify() {
             echo "$prog: allowed_signers changed and is signed with a key from the previous release"
             trust=$signers
         fi
-    fi
+        ;;
+    esac
     sshsig_verify "$trust" "$NS_RELEASE" "$sig" "$manifest" || die "manifest signature rejected"
     sh "$here/release_manifest.sh" check "$manifest" "$version" "$commit" || die "manifest rejected"
     echo "$prog: ok: $manifest is signed for version $version at $commit"
@@ -126,7 +173,7 @@ NF == 0 { next }
     vers = substr($0, RSTART + 8, RLENGTH - 9)
     if (!match($0, /"cksum":"[0-9a-f]+"/) || RLENGTH != 74) { printf "verify_signed: index line %d has no checksum\n", NR > "/dev/stderr"; bad = 1; exit 1 }
     ck = substr($0, RSTART + 9, 64)
-    if (vcmp(vers, floor) >= 0) signed = 1
+    if (vcmp(vers, floor) >= 0 && vcmp(vers, cur) != 0) signed = 1
     if (vcmp(vers, cur) < 0 && (best == "" || vcmp(vers, best) > 0)) { best = vers; bck = ck }
 }
 END {
@@ -143,13 +190,17 @@ END {
     print best, bck
 }' "$2"
 }
-[ $# -ge 1 ] || die "usage: verify_signed.sh verify ... | previous <version> <index-file>"
+[ $# -ge 1 ] || die "usage: verify_signed.sh verify ... | previous <version> <index-file> | fingerprints <allowed_signers>"
 cmd=$1
 shift
 case "$cmd" in
 verify)
-    [ $# -eq 7 ] || die "usage: verify_signed.sh verify <prev-allowed_signers|-> <allowed_signers> <allowed_signers.sig|-> <manifest> <manifest.sig> <version> <commit>"
+    [ $# -eq 7 ] || die "usage: verify_signed.sh verify <prev-allowed_signers|first-use:<fingerprints>> <allowed_signers> <allowed_signers.sig|-> <manifest> <manifest.sig> <version> <commit>"
     verify "$@"
+    ;;
+fingerprints)
+    [ $# -eq 1 ] || die "usage: verify_signed.sh fingerprints <allowed_signers>"
+    fingerprints "$1"
     ;;
 previous)
     [ $# -eq 2 ] || die "usage: verify_signed.sh previous <version> <index-file>"

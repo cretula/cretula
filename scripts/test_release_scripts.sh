@@ -3,18 +3,30 @@
 # Copyright (C) 2026 h4lo-void
 #
 # Runs the release scripts against tests/release_fixtures:
-#   ci_gate         recorded GitHub API answers
-#   verify_signed   signatures made here with throwaway Ed25519 keys
+#   ci_gate         recorded GitHub API answers (ci runs, jobs, tags)
+#   verify_signed   signatures made here with throwaway Ed25519 keys,
+#                   including first use against pinned fingerprints
 #   previous        picking the previous release from a crates.io index
-#   sbom            which SBOM a release attaches
-#   recompute       a small package committed to a throwaway git repository
-# Needs git, cargo, tar and ssh-keygen with -Y. Exits non-zero if any
-# case does not behave as expected.
+#   sbom            which SBOM a release attaches, made by the scripts
+#                   next to release_manifest.sh, never by the checkout's
+#   recompute       a small package committed to a throwaway git repository,
+#                   and commits it must refuse (.cargo, build.rs, toolchain)
+#   candidate       the list to sign for this repository's HEAD, built with
+#                   the real scripts as release-candidate.yml builds it, then
+#                   recomputed
+#   release.yml     its parsed shape (scripts/check_release_workflow.rb):
+#                   trigger, inputs, jobs, permissions of every workflow,
+#                   action pins, script pins, cargo only with --no-verify
+#                   after the guard; gate's first step and the guard run
+#                   with chosen inputs
+# Needs git, cargo, tar, bash, ruby and ssh-keygen with -Y, and must run in
+# a git checkout. Exits non-zero if any case does not behave as expected.
 
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-fx=$(cd "$here/../tests/release_fixtures" && pwd)
+top=$(cd "$here/.." && pwd)
+fx=$(cd "$top/tests/release_fixtures" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -103,6 +115,18 @@ t "the manifest's ci-run is a pull_request run" \
     expect_fail "run 47150000001 does not count: event is" gate_run 47150000001
 t "the manifest's ci-run is not a ci run on the commit" \
     expect_fail "run 47150009999 is not a ci run on" gate_run 47150009999
+
+tag() { sh "$here/ci_gate.sh" tag 0.2.0 "$sha" "$1" "$g/$2"; }
+t "tag: none yet (404)" expect_ok "absent" tag 404 ref_not_found.json
+t "tag: a plain tag on the candidate (a run being finished)" expect_ok "present" tag 200 ref_on_candidate.json
+t "tag: just created on the candidate (201)" expect_ok "created" tag 201 ref_on_candidate.json
+t "tag: on another commit" expect_fail "points at" tag 200 ref_other_sha.json
+t "tag: an annotated tag" expect_fail "not a plain tag on a commit" tag 200 ref_annotated.json
+t "tag: the answer is for another tag with the same prefix" \
+    expect_fail 'the answer is for "refs/tags/v0.2.0-rc.1"' tag 200 ref_other_name.json
+t "tag: created, but on another commit" expect_fail "points at" tag 201 ref_other_sha.json
+t "tag: the POST found an existing tag (422)" expect_fail "unexpected HTTP status 422" tag 422 ref_exists_422.json
+t "tag: no answer (000)" expect_fail "unexpected HTTP status 000" tag 000 ref_not_found.json
 summary ci_gate
 
 # ---- verify_signed
@@ -128,12 +152,17 @@ sign a cretula-release-signers "$k/signers_ab" "$k/signers_ab.sig_a"
 sign b cretula-release-signers "$k/signers_ab" "$k/signers_ab.sig_b"
 sed 's/^\(file: \)4a7c/\14a7d/' "$k/manifest" > "$k/manifest_changed"
 vs() { sh "$here/verify_signed.sh" verify "$@"; }
+fpr() { sh "$here/verify_signed.sh" fingerprints "$1"; }
+fpr "$k/signers_a" > "$k/pins_a"
+fpr "$k/signers_ab" > "$k/pins_ab"
+: > "$k/pins_none"
+printf 'release-a namespaces="cretula-release" %s\n' "$(cut -d ' ' -f 1,2 "$k/a.pub")" > "$k/signers_opt"
 
 c_good() {
     expect_ok "same as in the previous release" \
         vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit" &&
-    expect_ok "first use" \
-        vs - "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+    expect_ok "lists exactly the pinned release keys" \
+        vs "first-use:$k/pins_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
 }
 c_changed_unsigned() {
     expect_fail "there is no allowed_signers.sig" \
@@ -141,7 +170,24 @@ c_changed_unsigned() {
     expect_fail "not signed with a key from the previous release" \
         vs "$k/signers_a" "$k/signers_ab" "$k/signers_ab.sig_b" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
 }
-t "correct (unchanged allowed_signers, and first use)" c_good
+t "correct (unchanged allowed_signers, and first use with the pinned keys)" c_good
+t "first use: one key more than pinned" \
+    expect_fail "does not list exactly the pinned release keys" \
+    vs "first-use:$k/pins_a" "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "first use: one pinned key replaced" \
+    expect_fail "does not list exactly the pinned release keys" \
+    vs "first-use:$k/pins_a" "$k/signers_b" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+t "first use: one pinned key missing" \
+    expect_fail "does not list exactly the pinned release keys" \
+    vs "first-use:$k/pins_ab" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "first use: nothing pinned" \
+    expect_fail "does not list exactly the pinned release keys" \
+    vs "first-use:$k/pins_none" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "first use without pinned fingerprints" \
+    expect_fail "first use needs the pinned fingerprints" \
+    vs - "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "fingerprints: a key line with options is refused" \
+    expect_fail 'not "<principal> <key type> <base64>"' fpr "$k/signers_opt"
 t "wrong namespace" \
     expect_fail "manifest signature rejected" \
     vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a_signers_ns" "$version" "$commit"
@@ -165,51 +211,67 @@ summary verify_signed
 
 # ---- previous release from the crates.io index
 
-prev() { sh "$here/verify_signed.sh" previous "$2" "$v/$1"; }
+prev() { sh "$here/verify_signed.sh" previous "$2" "$1"; }
 : > "$tmp/index_empty"
-t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev index 0.2.1
-t "0.10.0 follows 0.10.0-rc.2, not rc.1, alpha or 0.9.1" expect_ok "0.10.0-rc.2 6a6bf9a6" prev index 0.10.0
-t "1.0.0 follows 1.0.0-rc.11, not rc.2" expect_ok "1.0.0-rc.11 9d9e2cd9" prev index 1.0.0
-t "1.0.0-rc.11 follows 1.0.0-rc.2" expect_ok "1.0.0-rc.2 aeaf3de0" prev index 1.0.0-rc.11
-t "0.1.1 after a signed 0.2.0 is refused" expect_fail "is below the first signed release" prev index 0.1.1
-t "0.1.1 with nothing signed yet is refused, not first use" expect_fail "is below the first signed release" prev index_unsigned 0.1.1
-t "0.2.0-rc.9 after a signed 0.2.0 is refused" expect_fail "none below 0.2.0-rc.9" prev index 0.2.0-rc.9
-t "0.2.0 after unsigned 0.0.1 and 0.1.0 is first use" expect_ok "first-use" prev index_unsigned 0.2.0
-t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1" prev index_rc 0.2.0-rc.2
-t "nothing on crates.io is first use" expect_ok "first-use" sh "$here/verify_signed.sh" previous 0.2.0 "$tmp/index_empty"
+cp "$v/index_unsigned" "$tmp/index_020_out"
+grep -F '"vers":"0.2.0"' "$v/index" >> "$tmp/index_020_out"
+cp "$v/index" "$tmp/index_021_out"
+sed 's/"vers":"0.2.0"/"vers":"0.2.1"/' "$tmp/index_020_out" | grep -F '"vers":"0.2.1"' >> "$tmp/index_021_out"
+t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev "$v/index" 0.2.1
+t "0.10.0 follows 0.10.0-rc.2, not rc.1, alpha or 0.9.1" expect_ok "0.10.0-rc.2 6a6bf9a6" prev "$v/index" 0.10.0
+t "1.0.0 follows 1.0.0-rc.11, not rc.2" expect_ok "1.0.0-rc.11 9d9e2cd9" prev "$v/index" 1.0.0
+t "1.0.0-rc.11 follows 1.0.0-rc.2" expect_ok "1.0.0-rc.2 aeaf3de0" prev "$v/index" 1.0.0-rc.11
+t "0.1.1 after a signed 0.2.0 is refused" expect_fail "is below the first signed release" prev "$v/index" 0.1.1
+t "0.1.1 with nothing signed yet is refused, not first use" expect_fail "is below the first signed release" prev "$v/index_unsigned" 0.1.1
+t "0.2.0-rc.9 after a signed 0.2.0 is refused" expect_fail "none below 0.2.0-rc.9" prev "$v/index" 0.2.0-rc.9
+t "0.2.0 after unsigned 0.0.1 and 0.1.0 is first use" expect_ok "first-use" prev "$v/index_unsigned" 0.2.0
+t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1" prev "$v/index_rc" 0.2.0-rc.2
+t "nothing on crates.io is first use" expect_ok "first-use" prev "$tmp/index_empty" 0.2.0
+t "finishing 0.2.0 once crates.io has it: still first use" expect_ok "first-use" prev "$tmp/index_020_out" 0.2.0
+t "finishing 0.2.1 once crates.io has it: still 0.2.0" expect_ok "0.2.0 2e27b572" prev "$tmp/index_021_out" 0.2.1
 summary previous
 
 # ---- sbom
 
 sb=$tmp/sbom
-mkdir -p "$sb/pending/docs/security" "$sb/pending/scripts" "$sb/passed/docs/security" "$sb/passed/scripts" "$sb/bad/docs/security" "$sb/bad/scripts" "$sb/out"
-printf 'crate bytes\n' > "$sb/x.crate"
-for d in pending passed bad; do
-    cp "$fx/crate/docs/security/sbom.md" "$sb/$d/docs/security/sbom.md"
-done
-printf '| Item | Value |\n|---|---|\n| Result | pending |\n' > "$sb/pending/docs/security/SBOM_VALIDATION.md"
-printf '| Item | Value |\n|---|---|\n| Result | pass |\n' > "$sb/passed/docs/security/SBOM_VALIDATION.md"
-cp "$sb/passed/docs/security/SBOM_VALIDATION.md" "$sb/bad/docs/security/SBOM_VALIDATION.md"
-for d in pending passed bad; do
-    echo "echo '{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.6\"}'" > "$sb/$d/scripts/sbom.sh"
-done
-# shellcheck disable=SC2016 # writes a script; $1 is its argument
-echo 'grep -q specVersion "$1"' > "$sb/passed/scripts/check_sbom.sh"
-cp "$sb/passed/scripts/check_sbom.sh" "$sb/pending/scripts/check_sbom.sh"
-echo 'exit 1' > "$sb/bad/scripts/check_sbom.sh"
-pick() { (cd "$sb/$1" && sh "$here/release_manifest.sh" sbom "$sb/x.crate" "$sb/out"); }
+crate=$sb/cretula-0.2.0.crate
+mkdir -p "$sb/out"
+printf 'crate bytes\n' > "$crate"
+# mk <dir> <SBOM_VALIDATION.md rows>: a checkout with docs/security only.
+mk() {
+    mkdir -p "$sb/$1/docs/security"
+    cp "$fx/crate/docs/security/sbom.md" "$sb/$1/docs/security/sbom.md"
+    printf '| Item | Value |\n|---|---|\n%b' "$2" > "$sb/$1/docs/security/SBOM_VALIDATION.md"
+}
+mk pending '| Result | pending |\n'
+mk passed '| Result | pass |\n'
+mk mixed '| Result | pass |\n| Schema 1.6 | pending |\n'
+mk loose '| Result | pass (not yet) |\n'
+# The checkout's own scripts/ must not run: these would leave a mark.
+mkdir -p "$sb/passed/scripts"
+printf 'touch "%s/ran"\necho "{}"\n' "$sb" > "$sb/passed/scripts/sbom.sh"
+printf 'touch "%s/ran"\n' "$sb" > "$sb/passed/scripts/check_sbom.sh"
+pick() { (cd "$sb/$1" && sh "$here/release_manifest.sh" sbom "$crate" "$sb/out"); }
+c_path_only() {
+    p=$(pick passed 2> /dev/null) || return 1
+    echo "standard output: $p"
+    [ "$p" = "$sb/out/sbom.cdx.json" ] && [ -s "$p" ] && echo "the path, and nothing else"
+}
+c_not_from_checkout() {
+    pick passed > /dev/null 2>&1 || return 1
+    [ ! -e "$sb/ran" ] && echo "the checkout's scripts did not run"
+}
+mkdir "$sb/fakebin"
+cp "$here/release_manifest.sh" "$here/sbom.sh" "$sb/fakebin/"
+printf 'echo "fake check failed" >&2\nexit 1\n' > "$sb/fakebin/check_sbom.sh"
+pick_rejected() { (cd "$sb/passed" && sh "$sb/fakebin/release_manifest.sh" sbom "$crate" "$sb/out"); }
 t "schema check pending: sbom.md" expect_ok "/out/sbom.md" pick pending
-t "schema check passed: sbom.cdx.json" expect_ok "/out/sbom.cdx.json" pick passed
-t "schema check passed but check_sbom.sh rejects it" expect_fail "check_sbom.sh rejected the SBOM" pick bad
-mkdir -p "$sb/mixed/docs/security" "$sb/mixed/scripts"
-cp "$fx/crate/docs/security/sbom.md" "$sb/mixed/docs/security/sbom.md"
-cp "$sb/passed/scripts/sbom.sh" "$sb/passed/scripts/check_sbom.sh" "$sb/mixed/scripts/"
-printf '| Item | Value |\n|---|---|\n| Result | pass |\n| Schema 1.6 | pending |\n' > "$sb/mixed/docs/security/SBOM_VALIDATION.md"
+t "schema check passed: sbom.cdx.json from the real sbom.sh and check_sbom.sh" expect_ok "/out/sbom.cdx.json" pick passed
+t "only the SBOM path on standard output (check_sbom.sh's message goes to stderr)" \
+    expect_ok "the path, and nothing else" c_path_only
+t "the checkout's scripts/ is not run" expect_ok "did not run" c_not_from_checkout
+t "check_sbom.sh next to release_manifest.sh rejects the SBOM" expect_fail "check_sbom.sh rejected the SBOM" pick_rejected
 t "a pass row with another row still pending: sbom.md" expect_ok "/out/sbom.md" pick mixed
-mkdir -p "$sb/loose/docs/security" "$sb/loose/scripts"
-cp "$fx/crate/docs/security/sbom.md" "$sb/loose/docs/security/sbom.md"
-cp "$sb/passed/scripts/sbom.sh" "$sb/passed/scripts/check_sbom.sh" "$sb/loose/scripts/"
-printf '| Item | Value |\n|---|---|\n| Result | pass (not yet) |\n' > "$sb/loose/docs/security/SBOM_VALIDATION.md"
 t "a Result cell that only starts with pass: sbom.md" expect_ok "/out/sbom.md" pick loose
 summary sbom
 
@@ -238,6 +300,138 @@ grep -v ' src/lib.rs$' "$tmp/m_good" > "$tmp/m_short" || true
 rc() { (cd "$r" && sh "$here/recompute_manifest.sh" "$rcommit" "$1"); }
 t "match, with the SBOM" expect_ok "manifest match" rc "$tmp/m_good"
 t "manifest lacks a file" expect_fail "file: src/lib.rs is built but not in the expected manifest" rc "$tmp/m_short"
+# bad <case>: a commit on top of the fixture with the change for <case>,
+# and a manifest naming it; recompute must refuse before running cargo.
+bad() {
+    git -C "$r" checkout -q --detach "$rcommit"
+    case $1 in
+    cargo-dir) mkdir -p "$r/.cargo" && printf '[build]\nrustc-wrapper = "./w"\n' > "$r/.cargo/config.toml" ;;
+    build-rs) printf 'fn main() {}\n' > "$r/build.rs" ;;
+    toolchain-path) printf '[toolchain]\npath = "/tmp/evil"\n' > "$r/rust-toolchain.toml" ;;
+    toolchain-name) printf '[toolchain]\nchannel = "stable"\n' > "$r/rust-toolchain.toml" ;;
+    esac
+    git -C "$r" add -A
+    git -C "$r" -c user.name=release-test -c user.email=release-test@example.invalid -c commit.gpgsign=false \
+        commit -q -m "$1"
+    bc=$(git -C "$r" rev-parse HEAD)
+    sed "s/^commit: .*/commit: $bc/" "$tmp/m_good" > "$tmp/m_$1"
+    (cd "$r" && sh "$here/recompute_manifest.sh" "$bc" "$tmp/m_$1")
+}
+t "refuses a commit with .cargo/config.toml" expect_fail "has a .cargo folder" bad cargo-dir
+t "refuses a commit with build.rs" expect_fail "has a build script" bad build-rs
+t "refuses a toolchain given by path" expect_fail "names a toolchain by path" bad toolchain-path
+t "refuses a toolchain that is not X.Y.Z" expect_fail "does not name a plain X.Y.Z channel" bad toolchain-name
+git -C "$r" checkout -q --detach "$rcommit"
 summary recompute
+
+# ---- candidate: the list to sign for HEAD, with the real scripts
+
+c=$tmp/cand
+mkdir "$c" "$tmp/cand-out"
+# HEAD's tree in a throwaway repository (a shallow CI checkout cannot be
+# cloned), committed so that cargo records a commit.
+git -C "$top" archive HEAD | tar -x -C "$c"
+git -C "$c" -c init.defaultBranch=main init -q
+git -C "$c" add -A
+git -C "$c" -c user.name=release-test -c user.email=release-test@example.invalid -c commit.gpgsign=false \
+    commit -q -m "candidate"
+ccommit=$(git -C "$c" rev-parse HEAD)
+cver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$c/Cargo.toml" | head -n 1)
+# As release-candidate.yml: package, the SBOM path from standard output,
+# the list, its check; then recompute_manifest.sh on it.
+c_candidate() {
+    (cd "$c" && CARGO_TARGET_DIR="$tmp/cand-target" cargo package --no-verify --quiet) || return 1
+    cc=$tmp/cand-target/package/cretula-$cver.crate
+    cs=$(cd "$c" && sh "$here/release_manifest.sh" sbom "$cc" "$tmp/cand-out") || return 1
+    [ "$(printf '%s\n' "$cs" | wc -l | tr -d ' ')" = 1 ] && [ -s "$cs" ] || { echo "the SBOM step printed: $cs"; return 1; }
+    echo "SBOM: $(basename "$cs")"
+    sh "$here/release_manifest.sh" build "$cc" "$ccommit" 47150000002 "$cs" > "$tmp/cand.txt" || return 1
+    sh "$here/release_manifest.sh" check "$tmp/cand.txt" "$cver" "$ccommit" || return 1
+    (cd "$c" && sh "$here/recompute_manifest.sh" "$ccommit" "$tmp/cand.txt")
+}
+t "the list to sign for HEAD, built and recomputed with the real scripts" expect_ok "manifest match" c_candidate
+summary candidate
+
+# ---- release.yml
+
+wf() { ruby "$here/check_release_workflow.rb" "$top" "$1"; }
+t "no tag or push trigger" expect_ok "ok: the only trigger" wf trigger
+t "inputs; mode defaults to rehearsal" expect_ok "ok: inputs" wf inputs
+t "jobs, needs, conditions, environments, permissions" expect_ok "ok: jobs" wf jobs
+t "gate's first step and how its inputs are bound" expect_ok "ok: gate's first step" wf first-step
+t "only github-release can write (every workflow, any notation)" expect_ok "ok: only release.yml/github-release" wf writers
+t "every action pinned to a commit" expect_ok "ok: every action" wf pinned-actions
+t "release scripts only from the trusted checkout, after the pin check" expect_ok "ok: release scripts come only" wf trusted-scripts
+t "the pinned script hashes match scripts/" expect_ok "ok: the pinned hashes match" wf pins
+t "tag and GitHub release steps" expect_ok "ok: gate checks the tag" wf tag-and-release
+t "ci runs query limited to push runs on main" expect_ok "ok: the ci runs query" wf ci-query
+t "a run can be repeated" expect_ok "ok: a run can be repeated" wf resume
+t "the later jobs check the list against verify-signed's hash" expect_ok "ok: github-release and publish check" wf list-hash
+t "no program from the candidate: cargo --no-verify after the guard, toolchain fixed" \
+    expect_ok "ok: cargo only packages and publishes" wf no-candidate-code
+c_first_use() {
+    wf first-use-pins > "$tmp/pinned" || return 1
+    [ "$(wc -l < "$tmp/pinned" | tr -d ' ')" = 2 ] || { cat "$tmp/pinned"; return 1; }
+    if [ -f "$top/release-signatures/allowed_signers.sig" ]; then
+        echo "the keys were changed since the first signed release; first-use pins kept as they were"
+        return 0
+    fi
+    fpr "$top/release-signatures/allowed_signers" > "$tmp/listed" || return 1
+    cmp -s "$tmp/pinned" "$tmp/listed" || { cat "$tmp/pinned" "$tmp/listed"; return 1; }
+    echo "pinned = allowed_signers"
+}
+t "first-use pins are the two keys in allowed_signers" expect_ok "pinned = allowed_signers" c_first_use
+
+wf first-step-run > "$tmp/start.sh"
+start() {
+    : > "$tmp/gh_output"
+    EVENT=$1 REF=$2 IN_MODE=$3 IN_VERSION=$4 IN_COMMIT=$5 GITHUB_OUTPUT="$tmp/gh_output" bash "$tmp/start.sh" &&
+        cat "$tmp/gh_output"
+}
+t "rehearsal from main" expect_ok "mode=rehearsal" start workflow_dispatch refs/heads/main rehearsal 0.2.0 "$sha"
+t "release from main" expect_ok "commit=$sha" start workflow_dispatch refs/heads/main release 0.2.0 "$sha"
+t "started from another branch" \
+    expect_fail "not started from refs/heads/main" start workflow_dispatch refs/heads/feature release 0.2.0 "$sha"
+t "started from a branch whose name begins with main" \
+    expect_fail "not started from refs/heads/main" start workflow_dispatch refs/heads/main2 release 0.2.0 "$sha"
+t "started from a tag" \
+    expect_fail "not started from refs/heads/main" start workflow_dispatch refs/tags/v0.2.0 release 0.2.0 "$sha"
+t "started by a tag push" expect_fail "not started by hand" start push refs/tags/v0.2.0 release 0.2.0 "$sha"
+t "unknown mode" expect_fail "mode must be rehearsal or release" start workflow_dispatch refs/heads/main publish 0.2.0 "$sha"
+t "empty mode" expect_fail "mode must be rehearsal or release" start workflow_dispatch refs/heads/main "" 0.2.0 "$sha"
+t "short commit" expect_fail "commit must be a full SHA" start workflow_dispatch refs/heads/main release 0.2.0 2a64ace
+t "not a version" expect_fail "not a version such as 0.2.0" start workflow_dispatch refs/heads/main release 0.2 "$sha"
+c_no_echo() {
+    if start workflow_dispatch refs/heads/main release "0.2.0
+::warning::injected" "$sha" > "$tmp/inj" 2>&1; then return 1; fi
+    cat "$tmp/inj"
+    ! grep -Fq "injected" "$tmp/inj" && echo "the refused input is not echoed"
+}
+t "a refused input is not echoed into the log" expect_ok "not echoed" c_no_echo
+
+# The guard before cargo, run in throwaway trees: <ws>/candidate as in the
+# workflow, so ".." is the workspace.
+wf guard-run > "$tmp/guard.sh"
+gd=$tmp/guard
+# guard <case>: a fresh workspace, the change for <case>, then the guard.
+guard() {
+    rm -rf "$gd"
+    mkdir -p "$gd/ws/candidate"
+    printf '[package]\nname = "cretula"\nversion = "0.2.0"\n\n[features]\nbuild = ["frozen"]\n' > "$gd/ws/candidate/Cargo.toml"
+    case $1 in
+    clean) ;;
+    cargo-dir) mkdir "$gd/ws/candidate/.cargo" && printf '[build]\nrustc-wrapper = "./w"\n' > "$gd/ws/candidate/.cargo/config.toml" ;;
+    cargo-parent) mkdir "$gd/ws/.cargo" ;;
+    build-rs) : > "$gd/ws/candidate/build.rs" ;;
+    build-key) printf '[package]\nname = "cretula"\nbuild = "tools/b.rs"\n' > "$gd/ws/candidate/Cargo.toml" ;;
+    esac
+    (cd "$gd/ws/candidate" && bash -e "$tmp/guard.sh")
+}
+t "guard: a clean candidate (a feature named build is fine)" expect_ok "no .cargo folder and no build script" guard clean
+t "guard: the candidate has .cargo/config.toml" expect_fail "refusing: ./.cargo exists" guard cargo-dir
+t "guard: a .cargo folder in the parent" expect_fail "refusing: ../.cargo exists" guard cargo-parent
+t "guard: the candidate has build.rs" expect_fail "refusing: the candidate has build.rs" guard build-rs
+t "guard: Cargo.toml names a build script" expect_fail "names a build script" guard build-key
+summary release.yml
 
 exit "$failed"
