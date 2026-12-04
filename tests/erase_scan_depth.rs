@@ -153,3 +153,426 @@ fn clean_values_still_pass() {
     assert!(cred.hit_fields(&rec).expect("scans").is_empty());
     erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect("a clean write passes");
 }
+
+/// Encodes `v` as a non-canonical unsigned LEB128 with `extra_zero_bytes`
+/// redundant high zero groups (at least 1).
+fn overlong_u64(v: u64, extra_zero_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x = v;
+    loop {
+        let mut b = (x & 0x7F) as u8;
+        x >>= 7;
+        if x != 0 {
+            b |= 0x80;
+            out.push(b);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+    if extra_zero_bytes > 0 {
+        if let Some(last) = out.last_mut() {
+            *last |= 0x80;
+        }
+        out.extend(std::iter::repeat_n(0x80, extra_zero_bytes - 1));
+        out.push(0x00);
+    }
+    out
+}
+
+fn zigzag(v: i64) -> u64 {
+    ((v as u64) << 1) ^ ((v >> 63) as u64)
+}
+
+fn with_trailing(v: &Value, tail: &[u8]) -> Vec<u8> {
+    let mut b = ce::encode(v).expect("inner value encodes");
+    b.extend_from_slice(tail);
+    b
+}
+
+fn deterministic_noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+#[test]
+fn malformed_trailing_bytes_are_caught_by_write_gate() {
+    let secret_str = Value::Str(SECRET.to_owned());
+    let secret_int = Value::Int(987_654_321);
+    let secret_num = Value::Num("3.1415926535".to_owned());
+    let secret_ref = Value::Ref("rec-secret-42".to_owned());
+    let secret_raw = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+    let secret_bool = Value::Bool(true);
+
+    // Build credentials per target type so each type is tested cleanly.
+    let cred_str = credential();
+    let cred_int = credential_over(secret_int.clone());
+    let cred_num = credential_over(secret_num.clone());
+    let cred_ref = credential_over(secret_ref.clone());
+    let cred_raw = credential_over(secret_raw.clone());
+    let cred_bool = credential_over(secret_bool.clone());
+
+    let mut leading_junk = vec![0xFF, 0xFE];
+    leading_junk.extend_from_slice(&ce::encode(&secret_str).expect("enc"));
+    leading_junk.push(0xFD);
+
+    let mut concat = ce::encode(&Value::Int(1)).expect("enc");
+    concat.extend_from_slice(&ce::encode(&secret_str).expect("enc"));
+
+    let mut nested_bytes_trailing = Vec::new();
+    let inner_trailing = with_trailing(&secret_str, &[0xFF]);
+    nested_bytes_trailing.push(0x06); // TAG_BYTES
+    nested_bytes_trailing.extend_from_slice(&overlong_u64(inner_trailing.len() as u64, 0));
+    nested_bytes_trailing.extend_from_slice(&inner_trailing);
+    nested_bytes_trailing.push(0xAA);
+
+    let str_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("str+0xff", with_trailing(&secret_str, &[0xFF])),
+        ("str+0x00", with_trailing(&secret_str, &[0x00])),
+        ("leading+str+tail", leading_junk),
+        ("concat-values", concat),
+        ("normalized-str+tail", with_trailing(&Value::Str(SECRET.to_uppercase()), &[0xFF])),
+        ("raw-utf8-in-tag-bytes+tail", with_trailing(&Value::Bytes(SECRET.as_bytes().to_vec()), &[0xFF])),
+        ("nested-tag-bytes-both-trailing", nested_bytes_trailing),
+    ];
+    for (label, blob) in str_cases {
+        assert!(ce::decode(&blob).is_err(), "{label}: must be malformed CE");
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert_eq!(cred_str.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        assert!(cred_str.hits_value(&rec.fields[0].value).expect("hits_value"), "{label}");
+        let e = erase::write_gate(&cred_str, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+
+    let typed_cases: [(&str, &ScanCredential, Vec<u8>); 5] = [
+        ("int+tail", &cred_int, with_trailing(&secret_int, &[0xAA])),
+        ("num+tail", &cred_num, with_trailing(&secret_num, &[0xBB])),
+        ("ref+tail", &cred_ref, with_trailing(&secret_ref, &[0xCC])),
+        ("bytes+tail", &cred_raw, with_trailing(&secret_raw, &[0xDD])),
+        ("bool+tail", &cred_bool, with_trailing(&secret_bool, &[0xEE])),
+    ];
+    for (label, cred, blob) in typed_cases {
+        assert!(ce::decode(&blob).is_err(), "{label}: must be malformed CE");
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        let e = erase::write_gate(cred, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+}
+
+#[test]
+fn malformed_truncated_containers_and_bad_maps_are_caught() {
+    let cred = credential();
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+
+    // Truncated list claiming 2 items, holding only 1.
+    let mut trunc_list_2 = vec![0x07, 0x02];
+    trunc_list_2.extend_from_slice(&enc_secret);
+
+    // Truncated list claiming u64::MAX items (must NOT preallocate).
+    let mut trunc_list_huge = vec![0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    trunc_list_huge.extend_from_slice(&enc_secret);
+
+    // Truncated list with secret first, truncated string second.
+    let mut trunc_list_tail_cut = vec![0x07, 0x02];
+    trunc_list_tail_cut.extend_from_slice(&enc_secret);
+    trunc_list_tail_cut.extend_from_slice(&[0x05, 0x10, b'a', b'b']);
+
+    // Truncated map claiming 2 entries, holding only 1.
+    let mut trunc_map = vec![0x08, 0x02, 0x01, b'k'];
+    trunc_map.extend_from_slice(&enc_secret);
+
+    // Map with duplicate keys (DuplicateKey error in strict ce::decode).
+    let mut dup_key_map = vec![0x08, 0x02, 0x01, b'k'];
+    dup_key_map.extend_from_slice(&ce::encode(&Value::Int(1)).expect("enc"));
+    dup_key_map.extend_from_slice(&[0x01, b'k']);
+    dup_key_map.extend_from_slice(&enc_secret);
+
+    // Map with invalid UTF-8 key followed by secret value.
+    let mut bad_utf8_key_map = vec![0x08, 0x01, 0x01, 0xFF];
+    bad_utf8_key_map.extend_from_slice(&enc_secret);
+
+    // Truncated TAG_BYTES claiming 200 bytes, followed immediately by encoded secret.
+    let mut trunc_bytes = vec![0x06, 0xC8, 0x01];
+    trunc_bytes.extend_from_slice(&enc_secret);
+
+    let cases: [(&str, Vec<u8>); 7] = [
+        ("trunc-list-2", trunc_list_2),
+        ("trunc-list-u64-max", trunc_list_huge),
+        ("trunc-list-tail-cut", trunc_list_tail_cut),
+        ("trunc-map", trunc_map),
+        ("dup-key-map", dup_key_map),
+        ("bad-utf8-key-map", bad_utf8_key_map),
+        ("trunc-bytes-prefix", trunc_bytes),
+    ];
+    for (label, blob) in cases {
+        assert!(ce::decode(&blob).is_err(), "{label}: must be malformed CE");
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+}
+
+#[test]
+fn malformed_non_canonical_varint_is_caught() {
+    let cred_str = credential();
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+
+    // Overlong 2-byte varint length on TAG_STR.
+    let mut overlong_str = vec![0x05];
+    overlong_str.extend_from_slice(&overlong_u64(SECRET.len() as u64, 1));
+    overlong_str.extend_from_slice(SECRET.as_bytes());
+
+    // Overlong 11-byte zero-padded varint length on TAG_STR (VarintTooLong).
+    let mut overlong_str_11 = vec![0x05];
+    overlong_str_11.extend_from_slice(&overlong_u64(SECRET.len() as u64, 10));
+    overlong_str_11.extend_from_slice(SECRET.as_bytes());
+
+    // Overlong varint length on TAG_BYTES carrying raw UTF-8 secret.
+    let mut overlong_bytes = vec![0x06];
+    overlong_bytes.extend_from_slice(&overlong_u64(SECRET.len() as u64, 2));
+    overlong_bytes.extend_from_slice(SECRET.as_bytes());
+
+    // Overlong varint count on TAG_LIST wrapping secret.
+    let mut overlong_list = vec![0x07];
+    overlong_list.extend_from_slice(&overlong_u64(1, 1));
+    overlong_list.extend_from_slice(&enc_secret);
+
+    // Overlong varint count and key length on TAG_MAP wrapping secret.
+    let mut overlong_map = vec![0x08];
+    overlong_map.extend_from_slice(&overlong_u64(1, 1));
+    overlong_map.extend_from_slice(&overlong_u64(1, 1));
+    overlong_map.push(b'k');
+    overlong_map.extend_from_slice(&enc_secret);
+
+    for (label, blob) in [
+        ("overlong-str", overlong_str),
+        ("overlong-str-11", overlong_str_11),
+        ("overlong-bytes", overlong_bytes),
+        ("overlong-list", overlong_list),
+        ("overlong-map", overlong_map),
+    ] {
+        assert!(ce::decode(&blob).is_err(), "{label}: must be malformed CE");
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert_eq!(cred_str.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        let e = erase::write_gate(&cred_str, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+
+    // Non-canonical varint on TAG_INT, TAG_NUM, TAG_REF.
+    let secret_int = Value::Int(987_654_321);
+    let mut overlong_int = vec![0x03];
+    overlong_int.extend_from_slice(&overlong_u64(zigzag(987_654_321), 1));
+    let cred_int = credential_over(secret_int);
+
+    let secret_num = Value::Num("3.1415926535".to_owned());
+    let mut overlong_num = vec![0x04];
+    overlong_num.extend_from_slice(&overlong_u64("3.1415926535".len() as u64, 1));
+    overlong_num.extend_from_slice(b"3.1415926535");
+    let cred_num = credential_over(secret_num);
+
+    let secret_ref = Value::Ref("rec-secret-42".to_owned());
+    let mut overlong_ref = vec![0x09];
+    overlong_ref.extend_from_slice(&overlong_u64("rec-secret-42".len() as u64, 1));
+    overlong_ref.extend_from_slice(b"rec-secret-42");
+    let cred_ref = credential_over(secret_ref);
+
+    for (label, cred, blob) in [
+        ("overlong-int", &cred_int, overlong_int),
+        ("overlong-num", &cred_num, overlong_num),
+        ("overlong-ref", &cred_ref, overlong_ref),
+    ] {
+        assert!(ce::decode(&blob).is_err(), "{label}: must be malformed CE");
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        let e = erase::write_gate(cred, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+}
+
+#[test]
+fn malformed_nested_past_depth_64_fails_closed() {
+    let cred = credential();
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+
+    // Leading junk byte + 64 nested lists (plus outer Value::Bytes = 65 levels).
+    let mut leading_65 = vec![0xFF];
+    for _ in 0..MAX_DEPTH {
+        leading_65.extend_from_slice(&[0x07, 0x01]);
+    }
+    leading_65.extend_from_slice(&enc_secret);
+
+    // Non-canonical varint 64 nested lists (plus outer Value::Bytes = 65 levels).
+    let mut noncanon_65 = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        noncanon_65.extend_from_slice(&[0x07, 0x81, 0x00]);
+    }
+    noncanon_65.extend_from_slice(&enc_secret);
+
+    // Truncated huge-count 64 nested lists (plus outer Value::Bytes = 65 levels).
+    let mut trunc_65 = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        trunc_65.extend_from_slice(&[0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+    }
+    trunc_65.extend_from_slice(&enc_secret);
+
+    // 64 nested maps + trailing byte (plus outer Value::Bytes = 65 levels).
+    let mut maps_65 = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        maps_65.extend_from_slice(&[0x08, 0x01, 0x01, b'k']);
+    }
+    maps_65.extend_from_slice(&enc_secret);
+    maps_65.push(0xFF);
+
+    // Split across outer legal lists (30) + bytes (1) + 34 malformed lists = 65.
+    let mut inner_34 = Vec::new();
+    for _ in 0..(MAX_DEPTH - 30) {
+        inner_34.extend_from_slice(&[0x07, 0x01]);
+    }
+    inner_34.extend_from_slice(&enc_secret);
+    inner_34.push(0xFF);
+
+    // 65 nested TAG_BYTES each with a trailing byte.
+    let mut bytes_chain_65 = enc_secret.clone();
+    bytes_chain_65.push(0xFF);
+    for _ in 0..MAX_DEPTH {
+        let mut wrapped = Vec::with_capacity(bytes_chain_65.len() + 12);
+        wrapped.push(0x06);
+        wrapped.extend_from_slice(&overlong_u64(bytes_chain_65.len() as u64, 0));
+        wrapped.extend_from_slice(&bytes_chain_65);
+        wrapped.push(0xFF);
+        bytes_chain_65 = wrapped;
+    }
+
+    let deep_cases: [(&str, Value); 6] = [
+        ("leading-65", Value::Bytes(leading_65)),
+        ("noncanon-65", Value::Bytes(noncanon_65)),
+        ("trunc-65", Value::Bytes(trunc_65)),
+        ("maps-65", Value::Bytes(maps_65)),
+        ("split-30-1-34", nest(30, Value::Bytes(inner_34))),
+        ("bytes-chain-65", Value::Bytes(bytes_chain_65)),
+    ];
+    for (label, val) in deep_cases {
+        let rec = stored("other", label, val);
+        let e = cred.hit_fields(&rec).expect_err("must fail closed at depth > 64");
+        assert!(is_depth_limit(&e), "{label}: {e:?}");
+        let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("write_gate fails closed");
+        assert!(is_depth_limit(&e), "{label}: {e:?}");
+        let e = cred.hits_value(&rec.fields[0].value).expect_err("hits_value fails closed");
+        assert!(is_depth_limit(&e), "{label}: {e:?}");
+    }
+
+    // Boundary check: 30 outer + 1 bytes + 33 inner malformed lists = 64 levels -> hits!
+    let mut inner_33 = Vec::new();
+    for _ in 0..(MAX_DEPTH - 31) {
+        inner_33.extend_from_slice(&[0x07, 0x01]);
+    }
+    inner_33.extend_from_slice(&enc_secret);
+    inner_33.push(0xFF);
+    let rec_64 = stored("other", "split-30-1-33", nest(30, Value::Bytes(inner_33)));
+    assert_eq!(cred.hit_fields(&rec_64).expect("64 levels scans"), vec!["x".to_owned()]);
+    let e = erase::write_gate(&cred, std::slice::from_ref(&rec_64), None).expect_err("refused");
+    assert!(reintroduced(&e), "{e:?}");
+}
+
+#[test]
+fn malformed_bytes_inside_legal_containers_are_caught() {
+    let cred = credential();
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+    let mut trailing = enc_secret.clone();
+    trailing.push(0xFF);
+
+    let mut noncanon = vec![0x05];
+    noncanon.extend_from_slice(&overlong_u64(SECRET.len() as u64, 1));
+    noncanon.extend_from_slice(SECRET.as_bytes());
+
+    let mut truncated = vec![0x07, 0x05];
+    truncated.extend_from_slice(&enc_secret);
+
+    let cases: [(&str, Value); 4] = [
+        ("list-of-trailing", Value::List(vec![Value::Str("ok".to_owned()), Value::Bytes(trailing.clone())])),
+        ("map-of-noncanon", Value::Map(vec![("a".to_owned(), Value::Int(1)), ("b".to_owned(), Value::Bytes(noncanon))])),
+        ("bytes-of-map-of-truncated", bytes_of(&Value::Map(vec![("nested".to_owned(), Value::Bytes(truncated))]))),
+        ("nested-map-list-trailing", Value::Map(vec![("k".to_owned(), Value::List(vec![Value::Bytes(trailing)]))])),
+    ];
+    for (label, v) in cases {
+        let rec = stored("other", label, v);
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("refused");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+
+    // Same container shape with harmless malformed bytes passes.
+    let harmless = Value::Map(vec![("k".to_owned(), Value::Bytes(with_trailing(&Value::Str("harmless".to_owned()), &[0xFF])))]);
+    let clean = stored("other", "clean-container", harmless);
+    assert!(cred.hit_fields(&clean).expect("scans").is_empty());
+    erase::write_gate(&cred, std::slice::from_ref(&clean), None).expect("clean passes");
+}
+
+#[test]
+fn large_random_and_adversarial_blobs_stay_bounded_and_clean_data_passes() {
+    // Composite credential containing Str, Bool(true/false), Int(0), and empty Str
+    // to ensure random binary blobs do not trigger false positives.
+    let composite_target = Value::List(vec![
+        Value::Str(SECRET.to_owned()),
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Int(0),
+        Value::Str(String::new()),
+    ]);
+    let cred = credential_over(composite_target);
+
+    // 128 KiB pseudo-random blob with a non-CE leading byte.
+    let mut random_blob = vec![0x89, 0x50, 0x4E, 0x47];
+    random_blob.extend_from_slice(&deterministic_noise(128 * 1024, 0xCAFE_BABE_1234_5678));
+    let clean_rand = stored("other", "random-128k", Value::Bytes(random_blob.clone()));
+    assert!(cred.hit_fields(&clean_rand).expect("bounded scan of 128 KiB random blob").is_empty());
+    erase::write_gate(&cred, std::slice::from_ref(&clean_rand), None).expect("clean random blob passes");
+
+    // Adversarial anti-quadratic inputs:
+    // 1) Repeated 4-byte valid UTF-8 sequences that look like TAG_STR with 3-byte varint length 16450, ending in 0xFF.
+    let mut quad_utf8 = Vec::with_capacity(40_004);
+    for _ in 0..10_000 {
+        quad_utf8.extend_from_slice(&[0x05, 0xC2, 0x80, 0x01]);
+    }
+    quad_utf8.push(0xFF);
+    let rec_quad = stored("other", "quad-utf8", Value::Bytes(quad_utf8));
+    assert!(cred.hit_fields(&rec_quad).expect("linear utf8 scan").is_empty());
+
+    // 2) Long run of continuation bytes after TAG_STR.
+    let mut long_varint = Vec::with_capacity(40_000);
+    long_varint.push(0x05);
+    long_varint.resize(40_000, 0x80);
+    let rec_varint = stored("other", "long-varint", Value::Bytes(long_varint));
+    assert!(cred.hit_fields(&rec_varint).expect("linear varint scan").is_empty());
+
+    // 3) Repeated huge declared list counts (must never preallocate or panic).
+    let mut huge_counts = Vec::with_capacity(42_000);
+    for _ in 0..6_000 {
+        huge_counts.extend_from_slice(&[0xFF, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+    }
+    let rec_huge = stored("other", "huge-counts", Value::Bytes(huge_counts));
+    assert!(cred.hit_fields(&rec_huge).expect("bounded huge counts").is_empty());
+
+    // A credential built from a random binary target starting with 0x01 (TAG_FALSE) or 0x02 (TAG_TRUE)
+    // must not pollute digests with Bool(false)/Bool(true) and block unrelated records.
+    let mut binary_target = vec![0x01, 0xFF, 0xFE, 0xFD];
+    binary_target.extend_from_slice(&deterministic_noise(4096, 0x1122_3344));
+    let binary_cred = credential_over(Value::Bytes(binary_target));
+    let normal_bool = stored("other", "normal-bool", Value::Bool(false));
+    assert!(binary_cred.hit_fields(&normal_bool).expect("scans").is_empty());
+    erase::write_gate(&binary_cred, std::slice::from_ref(&normal_bool), None).expect("unrelated bool passes");
+
+    // Appending the encoded secret to the 128 KiB random blob MUST be caught.
+    random_blob.extend_from_slice(&ce::encode(&Value::Str(SECRET.to_owned())).expect("enc"));
+    let poisoned = stored("other", "random-128k-poisoned", Value::Bytes(random_blob));
+    assert_eq!(cred.hit_fields(&poisoned).expect("scans"), vec!["x".to_owned()]);
+    let e = erase::write_gate(&cred, std::slice::from_ref(&poisoned), None).expect_err("refused");
+    assert!(reintroduced(&e), "{e:?}");
+}

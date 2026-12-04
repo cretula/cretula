@@ -29,8 +29,9 @@ use cretula::prolly;
 use cretula::record::{Field, Record};
 use cretula::replay;
 use cretula::session::{Deletion, SessionKind};
+use cretula::guard::erase::{PURGE_TARGET_REINTRODUCED, ScanCredential};
 use cretula::storage::mem::MemBackend;
-use cretula::storage::{Backend, BackendRead, BackendTxn, Durability, ObjKind, SpaceBudget, WriteClass};
+use cretula::storage::{Backend, BackendRead, BackendTxn, Durability, LocalChange, ObjKind, ReadStore, RewriteState, SpaceBudget, WriteClass};
 use cretula::systables::SystemRecord;
 use cretula::trash::{self, P1Judged, P1Step, PurgeJudge, PurgeOption, PurgeRequest, PurgeTarget};
 
@@ -257,4 +258,200 @@ fn an_old_version_too_deep_to_open_stops_the_preview() {
     let b = store(&[], std::slice::from_ref(&too_deep));
     let e = trash::preview_purge(&b, &request(&b), &J).expect_err("a partial scan never passes");
     assert!(matches!(e, Error::Limit { what: "purge scan depth", .. }), "{e:?}");
+}
+
+fn overlong_u64(v: u64, extra_zero_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x = v;
+    loop {
+        let mut b = (x & 0x7F) as u8;
+        x >>= 7;
+        if x != 0 {
+            b |= 0x80;
+            out.push(b);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+    if extra_zero_bytes > 0 {
+        if let Some(last) = out.last_mut() {
+            *last |= 0x80;
+        }
+        out.extend(std::iter::repeat_n(0x80, extra_zero_bytes - 1));
+        out.push(0x00);
+    }
+    out
+}
+
+fn deterministic_noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+#[test]
+fn preview_purge_finds_malformed_ce_variants_in_current_and_history() {
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+
+    // 1) Trailing byte after encoded secret.
+    let mut trailing = enc_secret.clone();
+    trailing.push(0xFF);
+
+    // 2) Truncated list claiming u64::MAX items.
+    let mut trunc_list = vec![0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    trunc_list.extend_from_slice(&enc_secret);
+
+    // 3) Non-canonical 2-byte overlong varint length on TAG_STR.
+    let mut noncanon = vec![0x05];
+    noncanon.extend_from_slice(&overlong_u64(SECRET.len() as u64, 1));
+    noncanon.extend_from_slice(SECRET.as_bytes());
+
+    // 4) Duplicate-key map holding secret in second entry.
+    let mut dup_map = vec![0x08, 0x02, 0x01, b'k'];
+    dup_map.extend_from_slice(&ce::encode(&Value::Int(1)).expect("enc"));
+    dup_map.extend_from_slice(&[0x01, b'k']);
+    dup_map.extend_from_slice(&enc_secret);
+
+    // 5) Malformed bytes wrapped inside a legal Map/List container.
+    let wrapped_legal = Value::Map(vec![("nested".to_owned(), Value::List(vec![Value::Bytes(trailing.clone())]))]);
+
+    // Clean controls: 64 KiB random blob and harmless malformed bytes must not hit.
+    let mut clean_noise = vec![0x89, 0x50, 0x4E, 0x47];
+    clean_noise.extend_from_slice(&deterministic_noise(64 * 1024, 0xBEEF_1234));
+    let mut harmless_tail = ce::encode(&Value::Str("not-the-secret".to_owned())).expect("enc");
+    harmless_tail.push(0xFF);
+
+    let current = [
+        other("cur-trailing", Value::Bytes(trailing.clone()), "c1"),
+        other("cur-noncanon", Value::Bytes(noncanon.clone()), "c2"),
+        other("cur-wrapped", wrapped_legal, "c3"),
+        other("clean-noise", Value::Bytes(clean_noise), "c4"),
+        other("clean-harmless", Value::Bytes(harmless_tail), "c5"),
+    ];
+    let history = [
+        other("old-trunc-list", Value::Bytes(trunc_list), "h1"),
+        other("old-dup-map", Value::Bytes(dup_map), "h2"),
+        other("old-noncanon", Value::Bytes(noncanon), "h3"),
+    ];
+
+    let b = store(&current, &history);
+    let pv = trash::preview_purge(&b, &request(&b), &J).expect("preview scans malformed CE");
+    let ids: BTreeSet<&str> = pv.hits.iter().map(|p| p.id.as_str()).collect();
+    let expected: BTreeSet<&str> = [
+        "cur-trailing",
+        "cur-noncanon",
+        "cur-wrapped",
+        "old-trunc-list",
+        "old-dup-map",
+        "old-noncanon",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(ids, expected, "unexpected preview hits: {:?}", pv.hits);
+}
+
+#[test]
+fn preview_purge_fails_closed_on_malformed_deep_nesting() {
+    let enc_harmless = ce::encode(&Value::Str("harmless".to_owned())).expect("enc");
+
+    // Case 1: leading junk + 64 nested lists (plus outer Value::Bytes = 65 levels).
+    let mut leading_65 = vec![0xFF];
+    for _ in 0..MAX_DEPTH {
+        leading_65.extend_from_slice(&[0x07, 0x01]);
+    }
+    leading_65.extend_from_slice(&enc_harmless);
+
+    // Case 2: non-canonical varint 64 nested lists.
+    let mut noncanon_65 = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        noncanon_65.extend_from_slice(&[0x07, 0x81, 0x00]);
+    }
+    noncanon_65.extend_from_slice(&enc_harmless);
+
+    // Case 3: 65 nested TAG_BYTES each with a trailing byte.
+    let mut bytes_65 = enc_harmless.clone();
+    bytes_65.push(0xFF);
+    for _ in 0..MAX_DEPTH {
+        let mut w = Vec::with_capacity(bytes_65.len() + 12);
+        w.push(0x06);
+        w.extend_from_slice(&overlong_u64(bytes_65.len() as u64, 0));
+        w.extend_from_slice(&bytes_65);
+        w.push(0xFF);
+        bytes_65 = w;
+    }
+
+    for (label, blob) in [("leading-65", leading_65), ("noncanon-65", noncanon_65), ("bytes-65", bytes_65)] {
+        let deep = other(label, Value::Bytes(blob), "d");
+        let b = store(&[], std::slice::from_ref(&deep));
+        let e = trash::preview_purge(&b, &request(&b), &J).expect_err("deep malformed CE must fail closed");
+        assert!(matches!(e, Error::Limit { what: "purge scan depth", .. }), "{label}: {e:?}");
+    }
+}
+
+#[test]
+fn erase_gate_blocks_malformed_ce_reintroduction_during_masked_purge() {
+    let mut b = store(&[], &[]);
+    let target = target_row();
+    let plan_hash = Hash([0x44; 32]);
+    let cred = ScanCredential::new(plan_hash, [0x99; 32], &[target], &["name".to_owned()], BTreeSet::new()).expect("cred");
+    let cred_bytes = cred.encode().expect("encode cred");
+
+    // Persist the scan credential and put the store into RewriteState::Masked.
+    {
+        let mut m = b.maintain().expect("maintain");
+        let mut txn = m.begin(WriteClass::Remedy, SpaceBudget::new(1 << 30)).expect("begin");
+        let purge_id = txn.put_object(ObjKind::BLOB, &cred_bytes).expect("put cred");
+        txn.set_local(LocalChange::SetRewrite(RewriteState::Masked { purge_id, plan_hash }))
+            .expect("set local");
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+
+    let snap = b.snapshot().expect("snapshot");
+    let enc_secret = ce::encode(&Value::Str(SECRET.to_owned())).expect("enc");
+
+    let mut trailing = enc_secret.clone();
+    trailing.push(0xFF);
+    let mut trunc_list = vec![0x07, 0x05];
+    trunc_list.extend_from_slice(&enc_secret);
+    let mut noncanon = vec![0x05];
+    noncanon.extend_from_slice(&overlong_u64(SECRET.len() as u64, 1));
+    noncanon.extend_from_slice(SECRET.as_bytes());
+
+    for (label, val) in [
+        ("trailing", Value::Bytes(trailing)),
+        ("trunc-list", Value::Bytes(trunc_list)),
+        ("noncanon", Value::Bytes(noncanon)),
+        ("nested-in-map", Value::Map(vec![("x".to_owned(), Value::Bytes({
+            let mut v = enc_secret.clone();
+            v.push(0x00);
+            v
+        }))])),
+    ] {
+        let rec = other(label, val, "gate");
+        let e = trash::erase_gate(&*snap, &[rec], None).expect_err("erase_gate must refuse malformed reintroduction");
+        assert!(
+            matches!(&e, Error::Invalid { what } if what.starts_with(PURGE_TARGET_REINTRODUCED)),
+            "{label}: {e:?}"
+        );
+    }
+
+    // 65-level malformed CE fails closed at erase_gate too.
+    let mut noncanon_65 = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        noncanon_65.extend_from_slice(&[0x07, 0x81, 0x00]);
+    }
+    noncanon_65.extend_from_slice(&enc_secret);
+    let deep_rec = other("deep-65", Value::Bytes(noncanon_65), "gate-deep");
+    let e = trash::erase_gate(&*snap, &[deep_rec], None).expect_err("erase_gate fails closed on depth > 64");
+    assert!(matches!(e, Error::Limit { what: "purge scan depth", .. }), "{e:?}");
+
+    // Clean random bytes still pass erase_gate.
+    let clean = other("clean-rand", Value::Bytes(deterministic_noise(16 * 1024, 0x55AA)), "gate-clean");
+    trash::erase_gate(&*snap, &[clean], None).expect("clean write passes erase_gate");
 }

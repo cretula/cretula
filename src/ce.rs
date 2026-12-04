@@ -23,16 +23,16 @@ use std::fmt;
 
 use crate::varint;
 
-const TAG_NULL: u8 = 0x00;
-const TAG_FALSE: u8 = 0x01;
-const TAG_TRUE: u8 = 0x02;
-const TAG_INT: u8 = 0x03;
-const TAG_NUM: u8 = 0x04;
-const TAG_STR: u8 = 0x05;
-const TAG_BYTES: u8 = 0x06;
-const TAG_LIST: u8 = 0x07;
-const TAG_MAP: u8 = 0x08;
-const TAG_REF: u8 = 0x09;
+pub(crate) const TAG_NULL: u8 = 0x00;
+pub(crate) const TAG_FALSE: u8 = 0x01;
+pub(crate) const TAG_TRUE: u8 = 0x02;
+pub(crate) const TAG_INT: u8 = 0x03;
+pub(crate) const TAG_NUM: u8 = 0x04;
+pub(crate) const TAG_STR: u8 = 0x05;
+pub(crate) const TAG_BYTES: u8 = 0x06;
+pub(crate) const TAG_LIST: u8 = 0x07;
+pub(crate) const TAG_MAP: u8 = 0x08;
+pub(crate) const TAG_REF: u8 = 0x09;
 
 /// Most nested lists and maps accepted in one value.
 ///
@@ -336,7 +336,12 @@ fn read_i64(input: &[u8]) -> Result<(i64, usize), Error> {
 
 /// Reports whether `text` is a JSON number (RFC 8259).
 fn is_json_number(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    is_json_number_bytes(text.as_bytes())
+}
+
+/// Reports whether `bytes` is a JSON number (RFC 8259). Every valid JSON
+/// number is pure ASCII and therefore valid UTF-8.
+pub(crate) fn is_json_number_bytes(bytes: &[u8]) -> bool {
     let mut i = 0;
     if bytes.first() == Some(&b'-') {
         i = 1;

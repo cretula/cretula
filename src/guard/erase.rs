@@ -7,15 +7,16 @@
 //!
 //! | content | of |
 //! |---|---|
-//! | `"v" || CE(scalar)` | every scalar of the value except `Null` (lists and map values one by one; bytes that decode as `CE` are opened and scanned too) |
+//! | `"v" || CE(scalar)` | every scalar of the value except `Null` (lists and map values one by one; bytes that decode as `CE` are opened, and during scans malformed `CE` bytes are scanned tolerantly for embedded scalars) |
 //! | `"n" || text::normalize(s)` | every string scalar, when the normal form is not empty |
 //! | `"k" || nonce` | the field's nonce |
 //!
-//! Lists, maps, and bytes opened as `CE` share one depth budget of
-//! [`ce::MAX_DEPTH`] levels, counted across the outer value and everything
-//! opened inside it. A value the scan cannot open to the end is
-//! [`Error::Limit`], never a value with fewer contents: building a
-//! credential, the residue scan, and the write gate all fail closed on it.
+//! Lists, maps, and bytes opened as `CE` (including malformed `CE` bytes
+//! scanned during matching) share one depth budget of [`ce::MAX_DEPTH`]
+//! levels, counted across the outer value and everything opened inside it.
+//! A value the scan cannot open to the end is [`Error::Limit`], never a
+//! value with fewer contents: building a credential, the residue scan, and
+//! the write gate all fail closed on it.
 //!
 //! A value hits when any of its contents does, except a key position: a
 //! string of a system record (table name starting with `_`) that is
@@ -116,47 +117,426 @@ fn too_deep() -> Error {
     }
 }
 
-/// Every scalar of `v`, which sits under `depth` levels. A list, a map, and
-/// bytes opened as `CE` are one level each, one budget of [`ce::MAX_DEPTH`]
-/// across the outer value and every value opened inside it: a scan never
-/// stops early, a value it cannot open to the end is an error.
+/// Decodes an unsigned LEB128 integer, accepting non-canonical (overlong)
+/// zero-padded encodings as long as the value fits in `u64`.
 ///
-/// Bytes are opened only when they are a whole canonical value on their own
-/// (`ce::decode`, its own budget); anything else (cut short, trailing bytes,
-/// a non-canonical varint) is an opaque scalar compared as it is, and as a
-/// string when it is valid UTF-8. Matching is by whole value: a target
-/// embedded inside a longer string or inside such opaque bytes is not
-/// found, since the credential keeps only salted digests. Bytes
-/// whose own nesting is past [`ce::MAX_DEPTH`] cannot be told apart from a
-/// value too deep to open, so they are an error too.
-fn scalars(v: &Value, out: &mut Vec<Value>, depth: usize) -> Result<()> {
+/// Continuation bytes (`>= 0x80`) are disjoint from CE tags (`0x00..=0x09`),
+/// so scanning across continuation bytes never overlaps with a later tag
+/// start and keeps the overall scan linear in input length.
+fn decode_u64_relaxed(input: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for (i, &byte) in input.iter().enumerate() {
+        let low = u64::from(byte & 0x7F);
+        if shift < 63 {
+            value |= low << shift;
+        } else if shift == 63 {
+            if low > 1 {
+                return None;
+            }
+            value |= low << 63;
+        } else if low != 0 {
+            return None;
+        }
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+        shift = shift.saturating_add(7);
+    }
+    None
+}
+
+fn decode_i64_relaxed(input: &[u8]) -> Option<(i64, usize)> {
+    let (u, used) = decode_u64_relaxed(input)?;
+    Some((crate::varint::zigzag_decode(u), used))
+}
+
+/// Reads a relaxed LEB128 length at `offset` and checks that `len` bytes
+/// remain in `b`, without allocating.
+fn take_len_range(b: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let (len, used) = decode_u64_relaxed(b.get(offset..)?)?;
+    let len = usize::try_from(len).ok()?;
+    let data_start = offset.checked_add(used)?;
+    let data_end = data_start.checked_add(len)?;
+    if data_end > b.len() {
+        return None;
+    }
+    Some((data_start, data_end))
+}
+
+/// Monotonic UTF-8 validation cache for a single byte slice `b`.
+///
+/// Invariant: `b[valid_from..valid_to]` is valid UTF-8. When `bad_at` is
+/// `Some(p)`, `p == valid_to` starts a byte sequence that cannot prefix any
+/// valid UTF-8 (`error_len().is_some()`), so any slice starting on a UTF-8
+/// boundary in `valid_from..=p` and ending past `p` is invalid. This keeps
+/// repeated UTF-8 checks on malformed inputs strictly linear in `b.len()`.
+struct Utf8Cache {
+    valid_from: usize,
+    valid_to: usize,
+    bad_at: Option<usize>,
+}
+
+impl Utf8Cache {
+    fn new() -> Self {
+        Self { valid_from: 0, valid_to: 0, bad_at: None }
+    }
+
+    fn is_boundary(b: &[u8], i: usize) -> bool {
+        i == b.len() || (b[i] & 0xC0) != 0x80
+    }
+
+    fn is_valid(&mut self, b: &[u8], start: usize, end: usize) -> bool {
+        if start == end {
+            return true;
+        }
+        if !Self::is_boundary(b, start) {
+            return false;
+        }
+        if start >= self.valid_from && start <= self.valid_to {
+            if end <= self.valid_to {
+                return end == self.valid_to || Self::is_boundary(b, end);
+            }
+            if self.bad_at.is_some() {
+                return false;
+            }
+            match std::str::from_utf8(&b[self.valid_to..end]) {
+                Ok(_) => {
+                    self.valid_to = end;
+                    return true;
+                }
+                Err(e) => {
+                    let new_to = self.valid_to + e.valid_up_to();
+                    self.valid_to = new_to;
+                    if e.error_len().is_some() {
+                        self.bad_at = Some(new_to);
+                    }
+                    return false;
+                }
+            }
+        }
+        match std::str::from_utf8(&b[start..end]) {
+            Ok(_) => {
+                if end >= self.valid_to {
+                    self.valid_from = start;
+                    self.valid_to = end;
+                    self.bad_at = None;
+                }
+                true
+            }
+            Err(e) => {
+                let ok_end = start + e.valid_up_to();
+                if start >= self.valid_to || ok_end > self.valid_to {
+                    self.valid_from = start;
+                    self.valid_to = ok_end;
+                    self.bad_at = e.error_len().map(|_| ok_end);
+                }
+                false
+            }
+        }
+    }
+}
+
+fn starts_with_plausible_ce(b: &[u8], offset: usize, utf8: &mut Utf8Cache) -> bool {
+    let Some(&tag) = b.get(offset) else { return false };
+    let next = offset + 1;
+    match tag {
+        ce::TAG_NULL | ce::TAG_FALSE | ce::TAG_TRUE => true,
+        ce::TAG_INT => decode_i64_relaxed(&b[next..]).is_some(),
+        ce::TAG_NUM => take_len_range(b, next).is_some_and(|(s, e)| ce::is_json_number_bytes(&b[s..e])),
+        ce::TAG_STR | ce::TAG_REF => take_len_range(b, next).is_some_and(|(s, e)| utf8.is_valid(b, s, e)),
+        ce::TAG_BYTES => take_len_range(b, next).is_some(),
+        ce::TAG_LIST | ce::TAG_MAP => decode_u64_relaxed(&b[next..]).is_some(),
+        _ => false,
+    }
+}
+
+fn starts_with_plausible_map_entry(b: &[u8], offset: usize, utf8: &mut Utf8Cache) -> bool {
+    let Some((ks, ke)) = take_len_range(b, offset) else { return false };
+    utf8.is_valid(b, ks, ke) && starts_with_plausible_ce(b, ke, utf8)
+}
+
+enum MalformedFrame {
+    List { remaining: u64 },
+    Map { remaining: u64, expecting_key: bool },
+}
+
+fn finish_malformed_value(stack: &mut Vec<MalformedFrame>) {
+    while let Some(top) = stack.last_mut() {
+        match top {
+            MalformedFrame::List { remaining } => {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            MalformedFrame::Map { remaining, expecting_key } => {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    stack.pop();
+                } else {
+                    *expecting_key = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Fault-tolerant CE scalar scanner for `Value::Bytes` buffers rejected by
+/// strict [`ce::decode`] for reasons other than [`ce::Error::DepthLimit`]
+/// (trailing bytes, truncated containers, non-canonical varints, duplicate
+/// map keys, leading junk).
+///
+/// Work is linear in `b.len()` per nesting level (bounded by
+/// [`ce::MAX_DEPTH`]), and container counts never trigger preallocation.
+/// Reaching [`ce::MAX_DEPTH`] on real nested containers or nested bytes
+/// fails closed with [`too_deep`]. After resyncing past non-CE bytes at top
+/// level, 1-2 byte trivial scalars (`Bool`, empty `Str`/`Bytes`/`Ref`, and
+/// canonical 1-byte `Int`) are skipped so random binary payloads do not
+/// trigger false positives against unrelated credentials.
+fn scan_malformed_ce<F>(
+    b: &[u8],
+    base_depth: usize,
+    bytes_nesting: usize,
+    initial_resynced: bool,
+    f: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Value) -> Result<()>,
+{
+    let start_depth = base_depth + 1;
+    let mut stack: Vec<MalformedFrame> = Vec::new();
+    let mut utf8 = Utf8Cache::new();
+    let mut pos = 0usize;
+    let mut resynced = initial_resynced;
+
+    while pos < b.len() {
+        if let Some(MalformedFrame::Map { expecting_key, .. }) = stack.last_mut()
+            && *expecting_key
+        {
+            if let Some((ks, ke)) = take_len_range(b, pos)
+                && utf8.is_valid(b, ks, ke)
+            {
+                *expecting_key = false;
+                pos = ke;
+                continue;
+            }
+            stack.clear();
+            resynced = true;
+        }
+
+        let tag = b[pos];
+        let next = pos + 1;
+        let cur_depth = start_depth + stack.len();
+
+        match tag {
+            ce::TAG_NULL => {
+                pos = next;
+                finish_malformed_value(&mut stack);
+            }
+            ce::TAG_FALSE | ce::TAG_TRUE => {
+                if !resynced {
+                    f(&Value::Bool(tag == ce::TAG_TRUE))?;
+                }
+                pos = next;
+                finish_malformed_value(&mut stack);
+            }
+            ce::TAG_INT => {
+                if let Some((n, used)) = decode_i64_relaxed(&b[next..]) {
+                    if !resynced || used >= 2 {
+                        f(&Value::Int(n))?;
+                    }
+                    pos = next + used;
+                    finish_malformed_value(&mut stack);
+                } else {
+                    stack.clear();
+                    resynced = true;
+                    pos += 1;
+                }
+            }
+            ce::TAG_NUM => {
+                if let Some((ds, de)) = take_len_range(b, next)
+                    && ce::is_json_number_bytes(&b[ds..de])
+                    && let Ok(text) = std::str::from_utf8(&b[ds..de])
+                {
+                    f(&Value::Num(text.to_owned()))?;
+                    pos = de;
+                    finish_malformed_value(&mut stack);
+                } else {
+                    stack.clear();
+                    resynced = true;
+                    pos += 1;
+                }
+            }
+            ce::TAG_STR | ce::TAG_REF => {
+                if let Some((ds, de)) = take_len_range(b, next)
+                    && utf8.is_valid(b, ds, de)
+                    && let Ok(text) = std::str::from_utf8(&b[ds..de])
+                {
+                    if !resynced || !text.is_empty() {
+                        let v = if tag == ce::TAG_STR {
+                            Value::Str(text.to_owned())
+                        } else {
+                            Value::Ref(text.to_owned())
+                        };
+                        f(&v)?;
+                    }
+                    pos = de;
+                    finish_malformed_value(&mut stack);
+                } else {
+                    stack.clear();
+                    resynced = true;
+                    pos += 1;
+                }
+            }
+            ce::TAG_BYTES => {
+                if let Some((ds, de)) = take_len_range(b, next) {
+                    let slice = &b[ds..de];
+                    if !resynced || !slice.is_empty() {
+                        f(&Value::Bytes(slice.to_vec()))?;
+                        if utf8.is_valid(b, ds, de)
+                            && let Ok(text) = std::str::from_utf8(slice)
+                        {
+                            f(&Value::Str(text.to_owned()))?;
+                        }
+                    }
+                    if !slice.is_empty() && (!resynced || slice.len() > 2) {
+                        scan_nested_bytes(slice, cur_depth, bytes_nesting, stack.len(), resynced, f)?;
+                    }
+                    pos = de;
+                    finish_malformed_value(&mut stack);
+                } else {
+                    stack.clear();
+                    resynced = true;
+                    pos += 1;
+                }
+            }
+            ce::TAG_LIST | ce::TAG_MAP => {
+                let is_map = tag == ce::TAG_MAP;
+                if let Some((count, used)) = decode_u64_relaxed(&b[next..]) {
+                    let after = next + used;
+                    if count == 0 {
+                        pos = after;
+                        finish_malformed_value(&mut stack);
+                    } else if after >= b.len() {
+                        pos = b.len();
+                    } else if cur_depth >= ce::MAX_DEPTH {
+                        let plausible = stack.len() >= 2
+                            || bytes_nesting >= 2
+                            || if is_map {
+                                starts_with_plausible_map_entry(b, after, &mut utf8)
+                            } else {
+                                starts_with_plausible_ce(b, after, &mut utf8)
+                            };
+                        if plausible {
+                            return Err(too_deep());
+                        }
+                        stack.clear();
+                        resynced = true;
+                        pos += 1;
+                    } else {
+                        let frame = if is_map {
+                            MalformedFrame::Map { remaining: count, expecting_key: true }
+                        } else {
+                            MalformedFrame::List { remaining: count }
+                        };
+                        stack.push(frame);
+                        pos = after;
+                    }
+                } else {
+                    stack.clear();
+                    resynced = true;
+                    pos += 1;
+                }
+            }
+            _ => {
+                stack.clear();
+                resynced = true;
+                pos += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_nested_bytes<F>(
+    slice: &[u8],
+    cur_depth: usize,
+    bytes_nesting: usize,
+    stack_len: usize,
+    resynced: bool,
+    f: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Value) -> Result<()>,
+{
+    match ce::decode(slice) {
+        Ok(inner) if cur_depth < ce::MAX_DEPTH => visit_scalars(&inner, true, cur_depth + 1, bytes_nesting + 1, f),
+        Ok(_) | Err(ce::Error::DepthLimit) => Err(too_deep()),
+        Err(_) => {
+            if cur_depth < ce::MAX_DEPTH {
+                scan_malformed_ce(slice, cur_depth, bytes_nesting + 1, resynced, f)
+            } else if bytes_nesting >= 2 || stack_len >= 2 || starts_with_plausible_ce(slice, 0, &mut Utf8Cache::new()) {
+                Err(too_deep())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Visits every scalar of `v`, which sits under `depth` levels. A list, a
+/// map, and bytes opened as `CE` are one level each, one budget of
+/// [`ce::MAX_DEPTH`] across the outer value and every value opened inside
+/// it: a scan never stops early, a value it cannot open to the end is an
+/// error.
+///
+/// When `tolerant` is `false` (building a credential), `Value::Bytes` is
+/// opened only when it is one whole canonical CE value (`ce::decode`), so
+/// arbitrary binary targets cannot pollute credential digests with small
+/// incidental scalars. When `tolerant` is `true` (scanning writes or stored
+/// records against an existing credential), bytes rejected by `ce::decode`
+/// for reasons other than [`ce::Error::DepthLimit`] are passed through the
+/// bounded fault-tolerant CE scalar scanner (`scan_malformed_ce`).
+fn visit_scalars<F>(v: &Value, tolerant: bool, depth: usize, bytes_nesting: usize, f: &mut F) -> Result<()>
+where
+    F: FnMut(&Value) -> Result<()>,
+{
     match v {
         Value::Null => {}
         Value::List(_) | Value::Map(_) if depth >= ce::MAX_DEPTH => return Err(too_deep()),
         Value::List(items) => {
             for i in items {
-                scalars(i, out, depth + 1)?;
+                visit_scalars(i, tolerant, depth + 1, bytes_nesting, f)?;
             }
         }
         Value::Map(entries) => {
             for (_, i) in entries {
-                scalars(i, out, depth + 1)?;
+                visit_scalars(i, tolerant, depth + 1, bytes_nesting, f)?;
             }
         }
         Value::Bytes(b) => {
-            out.push(v.clone());
+            f(v)?;
             // Bytes may be a text stored as raw UTF-8, whether or not they
             // also read as an encoded value: compared as that text as well.
             if let Ok(s) = std::str::from_utf8(b) {
-                out.push(Value::Str(s.to_owned()));
+                f(&Value::Str(s.to_owned()))?;
             }
             match ce::decode(b) {
-                Ok(inner) if depth < ce::MAX_DEPTH => scalars(&inner, out, depth + 1)?,
+                Ok(inner) if depth < ce::MAX_DEPTH => {
+                    visit_scalars(&inner, tolerant, depth + 1, bytes_nesting + 1, f)?;
+                }
                 Ok(_) | Err(ce::Error::DepthLimit) => return Err(too_deep()),
+                Err(_) if tolerant && !b.is_empty() => {
+                    scan_malformed_ce(b, depth, bytes_nesting, false, f)?;
+                }
                 Err(_) => {}
             }
         }
-        other => out.push(other.clone()),
+        other => f(other)?,
     }
     Ok(())
 }
@@ -169,12 +549,11 @@ fn scalars(v: &Value, out: &mut Vec<Value>, depth: usize) -> Result<()> {
 /// the value nests, counting bytes opened as `CE`, deeper than
 /// [`ce::MAX_DEPTH`].
 pub fn value_contents(v: &Value) -> Result<Vec<Vec<u8>>> {
-    let mut sc = Vec::new();
-    scalars(v, &mut sc, 0)?;
     let mut out = Vec::new();
-    for s in &sc {
+    visit_scalars(v, false, 0, 0, &mut |s| {
         out.extend(scalar_contents(s)?);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -240,7 +619,14 @@ impl ScanCredential {
     ///
     /// As [`value_contents`].
     pub fn hits_value(&self, v: &Value) -> Result<bool> {
-        Ok(value_contents(v)?.iter().any(|c| self.digests.contains(&self.digest(c))))
+        let mut hit = false;
+        visit_scalars(v, true, 0, 0, &mut |s| {
+            if !hit && scalar_contents(s)?.iter().any(|c| self.digests.contains(&self.digest(c))) {
+                hit = true;
+            }
+            Ok(())
+        })?;
+        Ok(hit)
     }
 
     /// Whether `n` is a target field's nonce.
@@ -298,17 +684,15 @@ impl ScanCredential {
         for f in &rec.fields {
             let mut hit = self.hits_nonce(&f.nonce);
             if !hit {
-                let mut sc = Vec::new();
-                scalars(&f.value, &mut sc, 0)?;
-                for s in &sc {
-                    if self.key_position(&rec.table, s)? {
-                        continue;
-                    }
-                    if scalar_contents(s)?.iter().any(|c| self.digests.contains(&self.digest(c))) {
+                visit_scalars(&f.value, true, 0, 0, &mut |s| {
+                    if !hit
+                        && !self.key_position(&rec.table, s)?
+                        && scalar_contents(s)?.iter().any(|c| self.digests.contains(&self.digest(c)))
+                    {
                         hit = true;
-                        break;
                     }
-                }
+                    Ok(())
+                })?;
             }
             if hit {
                 out.push(f.name.clone());
