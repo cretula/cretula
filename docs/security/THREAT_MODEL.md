@@ -52,4 +52,4 @@ Windows file modes and Windows directory durability are not defended.
 
 A read audit is not kept. The caller is not authenticated.
 
-The residual risks in `FACTS.md` are not defended: the in-process grade cache, the first-stamp race on a formal replay (code 19 and code 1, with the `key-revoked` exception), the whole-value purge scan, and the memory bound on the in-progress pack-opening change.
+The residual risks in `FACTS.md` are not defended: the in-process grade cache, the first-stamp race on a formal replay (code 19 only for a `bad-signature` or `grant-bad-signature` first stamp, and code 1 only when an append-only `_claims` row is replaced or deleted), the whole-value purge scan, and the memory bound on the in-progress pack-opening change.
