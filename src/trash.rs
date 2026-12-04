@@ -887,9 +887,10 @@ pub struct PurgeCall {
     /// This call committed a transaction of the purge: P1 or the change to
     /// `Rewriting`.
     pub store: bool,
-    /// This call wrote the purge's new file (`.rewrite-pending`) and
-    /// renamed it over the store file; with `renamed` false the file it
-    /// wrote, if any, was not renamed.
+    /// This call wrote the purge's new file and synced it. `renamed`
+    /// says whether that file was also renamed over the store file.
+    /// A Git check that refuses the rename after the sync leaves this
+    /// true and `renamed` false: the pending file stays.
     pub rewritten: bool,
     /// This call, or the locked recovery of its open or maintenance
     /// session, renamed a rewrite over the store file.
@@ -2784,7 +2785,7 @@ fn finish(
         Ok(rep) => {
             call.rewritten = true;
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(rep.head);
             Ok(PurgeProgress::Done {
                 purge_id,
                 generation: rep.generation,
@@ -2792,11 +2793,20 @@ fn finish(
                 after: None,
             })
         }
-        Err(e) if git.is_some_and(|g| g.drifted.get()) => halted(phase, e, wrote),
-        Err(e) => match after_rename(e, call, true) {
-            Ok(r) => r.map_err(GitPurgeStop::Purge),
-            Err(e) => pending(phase, PendingCause::of(e), wrote),
-        },
+        Err(e) => {
+            // The candidate was synced before the Git gate refused the
+            // rename. The error itself is unchanged.
+            if m.rewrite_kept_candidate() {
+                call.rewritten = true;
+            }
+            if git.is_some_and(|g| g.drifted.get()) {
+                return halted(phase, e, wrote);
+            }
+            match after_rename(e, call, true) {
+                Ok(r) => r.map_err(GitPurgeStop::Purge),
+                Err(e) => pending(phase, PendingCause::of(e), wrote),
+            }
+        }
     }
 }
 
@@ -3380,9 +3390,12 @@ fn git_recover(
     let mut check = || gate.source();
     let mut bound_gate = crate::storage::BoundGate::new(&mut check);
     match m.adopt_bound_pending(&mut bound_gate) {
-        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation })) => {
+        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head })) => {
+            let Some(head) = head else {
+                return Some(Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into()));
+            };
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(head);
             Some(Ok(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
         }
         Ok(_) => match m.candidate_kept() {
@@ -3402,24 +3415,86 @@ fn git_recover(
     }
 }
 
+/// The purge a recovered rename names, once its head is present. A rename
+/// recorded without a head is the receipt error, and `call` is left as it was.
+#[cfg(feature = "admin")]
+fn named_recovery(recovered: Option<crate::storage::log::Recovered>) -> std::result::Result<Option<(Hash, u64, Head)>, PurgeStop> {
+    let Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head }) = recovered else {
+        return Ok(None);
+    };
+    let Some(head) = head else {
+        return Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into());
+    };
+    Ok(Some((purge_id, generation, head)))
+}
+
+/// `Done` only when the file `s` reads now is that recovered rename, and,
+/// when the caller named a purge, that purge. `call` is filled in one step
+/// after the snapshot confirms it. A different file, or a snapshot that
+/// fails, leaves `call` unchanged.
+#[cfg(feature = "admin")]
+fn judge_adopted(
+    purge_id: Hash,
+    generation: u64,
+    head: Head,
+    sought: Option<Hash>,
+    s: &dyn BackendRead,
+    call: &mut PurgeCall,
+) -> Option<PurgeProgress> {
+    if sought.is_some_and(|id| id != purge_id) {
+        return None;
+    }
+    let same_file = s.local().rewrite == RewriteState::None
+        && s.file_identity().is_some_and(|f| f.identity.generation == generation)
+        && s.head() == head
+        && crate::storage::log::finished_purge(s.local()).is_some_and(|(id, _)| id == purge_id);
+    if same_file {
+        call.renamed = true;
+        call.head = Some(head);
+        return Some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None });
+    }
+    // The same purge is still in progress. Both fields are set together,
+    // from the file this snapshot reads.
+    if matches!(
+        &s.local().rewrite,
+        RewriteState::Masked { purge_id: id, .. } | RewriteState::Rewriting { purge_id: id, .. } if *id == purge_id
+    ) {
+        call.renamed = true;
+        call.head = Some(s.head());
+    }
+    None
+}
+
 /// `Done` when a locked recovery of `b` renamed a purge's rewrite into
-/// place and no purge is in progress now.
+/// place and the file in force is still that rewrite. `sought` is the purge
+/// the caller is resuming, when it named one.
 #[cfg(feature = "admin")]
 fn adopted_done<V: crate::storage::vfs::Vfs>(
     b: &crate::storage::log::LogBackend<V>,
+    sought: Option<Hash>,
     call: &mut PurgeCall,
 ) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
-    match b.recovered() {
-        Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation }) => {
-            // The locked recovery of this call renamed it.
-            call.renamed = true;
-            let s = b.snapshot()?;
-            call.head = Some(s.head());
-            let none = s.local().rewrite == RewriteState::None;
-            Ok(none.then_some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
-        }
-        _ => Ok(None),
-    }
+    let Some((purge_id, generation, head)) = named_recovery(b.recovered())? else {
+        return Ok(None);
+    };
+    let s = b.snapshot()?;
+    Ok(judge_adopted(purge_id, generation, head, sought, &*s, call))
+}
+
+/// [`adopted_done`] while a maintenance session still borrows the backend.
+/// Only a rename this session adopted is a receipt, and only when the file
+/// in force is still that rename.
+#[cfg(feature = "admin")]
+fn adopted_done_session(
+    m: &dyn Maintenance,
+    sought: Option<Hash>,
+    call: &mut PurgeCall,
+) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
+    let Some((purge_id, generation, head)) = named_recovery(m.last_recovered())? else {
+        return Ok(None);
+    };
+    let s = m.snapshot()?;
+    Ok(judge_adopted(purge_id, generation, head, sought, &*s, call))
 }
 
 /// With no purge in progress, whether the main file `s` reads under the
@@ -3477,14 +3552,15 @@ fn resume_opened<V: crate::storage::vfs::Vfs>(
         Ok((b, _)) => b,
         Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())),
     };
-    if let Some(done) = adopted_done(&b, call)? {
+    let sought = recovery.map(|ev| ev.purge_id);
+    if let Some(done) = adopted_done(&b, sought, call)? {
         return Ok(done);
     }
     // The maintenance session recovers again under its locks.
     if let Err(e) = b.maintain() {
         return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into()));
     }
-    if let Some(done) = adopted_done(&b, call)? {
+    if let Some(done) = adopted_done(&b, sought, call)? {
         return Ok(done);
     }
     let meta = b.meta();
@@ -3493,6 +3569,13 @@ fn resume_opened<V: crate::storage::vfs::Vfs>(
         Ok(m) => m,
         Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())),
     };
+    // This session may have renamed a candidate that appeared after the
+    // previous maintenance released its locks. Report that before reading
+    // `RewriteState`: the rename clears it, and confirming evidence alone
+    // would say this call wrote nothing.
+    if let Some(done) = adopted_done_session(&*m, sought, call)? {
+        return Ok(done);
+    }
     {
         let s = m.snapshot()?;
         match (&s.local().rewrite, recovery) {

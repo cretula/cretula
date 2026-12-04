@@ -477,6 +477,10 @@ fn plan(
         }
     }
     let mut judged: BTreeSet<Hash> = BTreeSet::new();
+    // Records by external key, from the parent's grades this process holds
+    // (never the file's `_ref:` tags, which anyone who can write it can
+    // change); built at the first key claim.
+    let mut by_ref: Option<HashMap<&str, Vec<&(String, String)>>> = None;
     while let Some(cid) = stack.pop() {
         if !judged.insert(cid) {
             continue;
@@ -494,7 +498,20 @@ fn plan(
                 }
             }
             evidence::Subject::Key { ns, key } => {
-                affected.extend(store::ids(r, &format!("_ref:{ns}:{key}"))?);
+                let index = by_ref.get_or_insert_with(|| {
+                    let mut m: HashMap<&str, Vec<&(String, String)>> = HashMap::new();
+                    for (k, g) in &warm.graded {
+                        for (tag, _) in &g.tags {
+                            if tag.starts_with("_ref:") {
+                                m.entry(tag.as_str()).or_default().push(k);
+                            }
+                        }
+                    }
+                    m
+                });
+                if let Some(ks) = index.get(format!("_ref:{ns}:{key}").as_str()) {
+                    affected.extend(ks.iter().map(|k| (*k).clone()));
+                }
             }
             evidence::Subject::Claim(t) => stack.push(*t),
             evidence::Subject::Batch(_) => return Ok(Err("batch-subject-claim")),

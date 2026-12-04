@@ -616,6 +616,7 @@ fn a_release_revealing_a_purge_and_its_deleted_retraction_releases_the_purge() {
 
 /// ada's step that brings `claims` and the notes `recs` (file `scope`)
 /// under one header.
+#[allow(clippy::too_many_arguments)]
 fn claims_and_notes(line: &mut Line, name: &str, parent: &str, secs: i64, claims: &[&SignedClaim], scope: &str, recs: &[Record], n: i64) {
     let mut touched: Vec<(String, String)> = claims.iter().map(|c| ("_claims".to_owned(), id(c).to_hex())).collect();
     touched.extend(keys_of(recs));

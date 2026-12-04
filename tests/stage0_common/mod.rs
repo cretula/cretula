@@ -182,6 +182,21 @@ pub fn plant(dir: &Path, level: Option<u8>, cache: bool) {
     txn.commit(head, Durability::Full).expect("commit");
 }
 
+/// Writes, as [`plant`] does, only the grade row of `NOTE` at `level`: the
+/// stamp stays the one maintenance wrote, word for word.
+pub fn plant_row(dir: &Path, level: u8) {
+    let mut b = open(dir);
+    let mut txn = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 24)).expect("begin");
+    let mut key = vec![0x02];
+    key.extend_from_slice(b"notes\0");
+    key.extend_from_slice(NOTE.as_bytes());
+    let mut row = txn.kv_get(grade_kv(), &key).expect("read row").expect("row");
+    row[33] = level;
+    txn.kv_put(grade_kv(), &key, &row).expect("row");
+    let head = txn.head();
+    txn.commit(head, Durability::Full).expect("commit");
+}
+
 fn header_record(header: &Session) -> Record {
     let mut n = 0u8;
     header

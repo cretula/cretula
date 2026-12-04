@@ -598,6 +598,12 @@ fn the_store_and_the_body_land_together_and_never_replace_an_output() {
         assert_eq!(mode(&out), 0o700, "the output directory is the owner's alone");
         assert_eq!(mode(&out.join(BODY_FILE)), 0o600, "the body is the owner's alone");
         assert_eq!(mode(&out.join("mainline.vlog")), 0o600, "the store is the owner's alone");
+        // The publish floor and line files the build writes beside the output.
+        let beside: Vec<String> = names(&dir.0).into_iter().filter(|n| dir.0.join(n).is_file()).collect();
+        assert!(!beside.is_empty(), "the floor is written beside the output");
+        for n in &beside {
+            assert_eq!(mode(&dir.0.join(n)), 0o600, "{n} is the owner's alone");
+        }
     }
     let before = fs::read(out.join(BODY_FILE)).expect("body");
     let err = land(&repo, &out).expect_err("an existing output");
