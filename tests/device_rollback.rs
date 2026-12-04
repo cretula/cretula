@@ -9,6 +9,12 @@
 //! - a `pack-state` that is there and does not read is not a new device;
 //! - after a commit, pack files the state no longer names and partial
 //!   writes are gone.
+//!
+//! Attack round 0.2 (pack), ATK-1: a newer anchor alone does not lift the
+//! kept release. A `pack-state` written back with a later public trust
+//! file, or A installed with one after the state was lost, is refused; the
+//! device goes back to A only when that anchor voids B (a withdrawal, or a
+//! cut that voids B on the device's own path).
 
 #![cfg(feature = "store")]
 
@@ -19,10 +25,11 @@ mod replay_common;
 
 use std::path::PathBuf;
 
-use ci_common::{Line, Repo, insert_step};
+use ci_common::{Line, OWN, Repo, epk, insert_step, sig_over};
 use cretula::Hash;
-use cretula::evidence::Seal;
-use cretula::frozen_state::{Device, DeviceConfig, HoldKind, MemDir, STATE_NAME, StateFault};
+use cretula::evidence::trust_bundle::{TrustFloor, build_trust_bundle};
+use cretula::evidence::{AnchorStatement, Revocation, Revoked, Role, Seal};
+use cretula::frozen_state::{Device, DeviceConfig, HoldKind, MemDir, PackId, PackState, STATE_NAME, StateFault, encode};
 use e6b_support::*;
 use replay_common::T0;
 
@@ -169,4 +176,129 @@ fn a_commit_sweeps_files_the_state_does_not_name() {
         let name = format!("{}-{}", rel.root.to_hex(), sid(rel).to_hex());
         assert!(fleet.mem.get(&name).is_some(), "a pack the state names was deleted");
     }
+}
+
+/// Anchor statement 2 after `s1`, changed by `edit` before the owner signs
+/// it. Unchanged, it is a routine statement: nothing withdrawn, no key
+/// changed. Public material: every later trust file carries it.
+fn s2_with(edit: impl FnOnce(&mut AnchorStatement)) -> AnchorStatement {
+    let prev = s1();
+    let mut next = prev.clone();
+    next.seq = 2;
+    next.prev = Some(prev.id().expect("id"));
+    edit(&mut next);
+    next.sigs.clear();
+    let msg = next.signing_message().expect("msg");
+    next.sigs = vec![sig_over(OWN, &msg)];
+    next
+}
+
+fn trust_under(s2: &AnchorStatement, seals: &[Seal]) -> Vec<u8> {
+    build_trust_bundle(&[s0(), s1(), s2.clone()], seals, &s0().id().expect("id"), &TrustFloor::default())
+        .unwrap_or_else(|e| panic!("bundle {} at {}", e.fault.code(), e.index))
+}
+
+/// A's `pack-state` (path `[built-in, A]`, A current) written back with
+/// `trust`, a trust file under `s2`, on the directory of `t`.
+fn a_state_under(t: &Two, s2: &AnchorStatement, trust: Vec<u8>) -> MemDir {
+    let state = PackState {
+        high_anchor: (2, s2.id().expect("id")),
+        trust,
+        path: vec![builtin_seal(), t.rel_a.clone()],
+        current: Some(PackId { pack_hash: t.rel_a.root, byte_len: t.file_a.len() as u64, seq: t.rel_a.seq, seal_id: sid(&t.rel_a) }),
+        backup: None,
+    };
+    let mut dir = t.fleet.mem.clone();
+    dir.insert(STATE_NAME, encode(&state).expect("encode"), 0);
+    dir
+}
+
+/// ATK-1, written back: A's state with a later routine anchor's public
+/// trust file (one that holds B, and one that stops at A) is not served,
+/// and the release the device hands back for the app to keep is not A.
+#[test]
+fn a_newer_anchor_does_not_lift_the_kept_release_on_a_written_back_state() {
+    let t = two("newer-written");
+    let s2 = s2_with(|_| {});
+    for seals in [vec![builtin_seal(), t.rel_a.clone(), t.rel_b.clone()], vec![builtin_seal(), t.rel_a.clone()]] {
+        let mut old = a_state_under(&t, &s2, trust_under(&s2, &seals));
+        let mut booted = Device::boot(&old, t.kept.clone());
+        assert!(!holds(&booted, &t.rel_a), "the device went back to A under the kept floors ({} seals)", seals.len());
+        assert!(holds_builtin(&booted));
+        assert!(booted.resume_blocked() && booted.needs_refetch());
+        let _ = booted.confirm_durable(&mut old);
+        assert_ne!(booted.durable_release(), Some((t.rel_a.seq, sid(&t.rel_a))), "the kept release was moved back to A");
+    }
+}
+
+/// ATK-1, lost state: A with a later routine anchor's trust file does not
+/// install while the app keeps B.
+#[test]
+fn a_newer_anchor_does_not_reopen_an_older_release_after_a_lost_state() {
+    let t = two("newer-lost");
+    let inputs = inputs_of(&db_profile(&["w"], &[], &[]));
+    let s2 = s2_with(|_| {});
+    for seals in [vec![builtin_seal(), t.rel_a.clone()], vec![builtin_seal(), t.rel_a.clone(), t.rel_b.clone()]] {
+        let mut empty = MemDir::new();
+        let mut booted = Device::boot(&empty, t.kept.clone());
+        assert!(booted.resume_blocked());
+        let got = booted.install_bytes(&mut empty, t.file_a.clone(), trust_under(&s2, &seals), &inputs);
+        assert_eq!(got.err(), Some(StateFault::Release("release-floor")), "an older release installed past the kept floor ({} seals)", seals.len());
+        assert!(!holds(&booted, &t.rel_a));
+        assert_eq!(booted.durable_release(), None);
+    }
+}
+
+/// The other side of ATK-1: a newer anchor that withdraws B takes the
+/// device back to A, from a written-back state and by an install after the
+/// state was lost, and the release handed back to keep is then A.
+#[test]
+fn a_newer_anchor_that_withdraws_the_kept_release_lets_the_device_back_to_a() {
+    let t = two("withdrawn");
+    let s2 = s2_with(|next| next.withdrawn = vec![(t.rel_b.seq, sid(&t.rel_b))]);
+    let trust = trust_under(&s2, &[builtin_seal(), t.rel_a.clone(), t.rel_b.clone()]);
+    let a = Some((t.rel_a.seq, sid(&t.rel_a)));
+
+    let mut old = a_state_under(&t, &s2, trust.clone());
+    let mut booted = Device::boot(&old, t.kept.clone());
+    assert!(holds(&booted, &t.rel_a), "a device whose kept release is withdrawn does not go back to A");
+    assert!(!booted.resume_blocked());
+    assert!(booted.confirm_durable(&mut old).expect("confirm").is_some());
+    assert_eq!(booted.durable_release(), a);
+
+    let mut empty = MemDir::new();
+    let mut lost = Device::boot(&empty, t.kept.clone());
+    let inputs = inputs_of(&db_profile(&["w"], &[], &[]));
+    let got = lost.install_bytes(&mut empty, t.file_a.clone(), trust, &inputs);
+    assert_eq!(got, Ok(cretula::frozen_state::Service::Serving));
+    assert!(holds(&lost, &t.rel_a));
+    assert_eq!(lost.durable_release(), a);
+}
+
+/// The other side of ATK-1: a newer anchor that retires the release key
+/// with a cut at A voids B on the device's own path; the device booted
+/// with the kept floors moves back to A and hands A back to keep, and a
+/// restart before the app kept the new floors still serves A.
+#[test]
+fn a_cut_that_voids_the_kept_release_on_the_device_path_moves_it_back_to_a() {
+    let t = two("cut");
+    let a = Some((t.rel_a.seq, sid(&t.rel_a)));
+    let s2 = s2_with(|next| {
+        next.release_keys = Vec::new();
+        next.revoked = vec![Revoked { key: epk(REL), role: Role::Release, kind: Revocation::Retired, cut: a }];
+    });
+    let mut mem = t.fleet.mem.clone();
+    let mut dev = Device::boot(&mem, t.kept.clone());
+    assert!(holds(&dev, &t.rel_b));
+    let notice = dev.apply_notice(&mut mem, trust_under(&s2, &[builtin_seal(), t.rel_a.clone()]));
+    assert_eq!(notice, Ok(cretula::frozen_state::Service::Serving));
+    assert!(holds(&dev, &t.rel_a), "the device did not fall back to A");
+    assert!(!dev.resume_blocked());
+    assert_eq!(dev.durable_release(), a);
+
+    let restarted = Device::boot(&mem, t.kept.clone());
+    assert!(holds(&restarted, &t.rel_a), "a restart under the old floors did not serve A");
+    assert!(!restarted.resume_blocked());
+    let kept = DeviceConfig { anchor_floor: dev.durable_anchor(), release_floor: dev.durable_release(), ..device_cfg() };
+    assert!(holds(&Device::boot(&mem, kept), &t.rel_a));
 }

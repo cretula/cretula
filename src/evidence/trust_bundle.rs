@@ -318,7 +318,9 @@ impl TrustBundle {
     ///    ([`verify_anchor_chain`]; a shorter or forked chain fails);
     /// 2. the release seals from seq 1, each a well-formed release seal
     ///    whose signature verifies, each `seq` the previous plus 1 and each
-    ///    `prev` the previous `seal_id`;
+    ///    `prev` the previous `seal_id`; from the first seal whose key the
+    ///    anchor chain never named as a release key on, signatures are not
+    ///    checked, since step 3 refuses the file from that seal anyway;
     /// 3. under the newest anchor, the release chain is
     ///    [`Position::Valid`] ([`position_status`]: every key was a release
     ///    key, every revoked key's seals at or before its cut, the chain
@@ -341,6 +343,13 @@ impl TrustBundle {
             index: e.index,
             fault: BundleFault::Anchor(e.fault),
         })?;
+        let view = chain.latest();
+        // A seal whose key the anchor chain never named as a release key
+        // voids the chain from there on (`position_status`), whatever its
+        // signature says: from the first such seal on, a signature is not
+        // checked, so a file of seals by a stranger key costs no signature
+        // check each.
+        let mut stranger = false;
         let mut ids: Vec<Hash> = Vec::with_capacity(self.seals.len());
         for (i, seal) in self.seals.iter().enumerate() {
             let at = |fault| BundleError {
@@ -356,14 +365,20 @@ impl TrustBundle {
             if seal.prev != ids.last().copied() {
                 return Err(at(ReleaseFault::Prev));
             }
-            if seal.verify_sig().is_err() {
+            stranger |= view.ever_role(seal.sig.key()) != Some(Role::Release);
+            if !stranger && seal.verify_sig().is_err() {
                 return Err(at(ReleaseFault::BadSignature));
             }
             ids.push(seal.id().map_err(|_| at(ReleaseFault::NotRelease))?);
         }
-        let view = chain.latest();
         if !self.seals.is_empty() {
             match position_status(&view, &self.seals) {
+                Ok(Position::Valid) if stranger => {
+                    return Err(BundleError {
+                        index: 0,
+                        fault: BundleFault::Release(ReleaseFault::NotReleaseKey),
+                    });
+                }
                 Ok(Position::Valid) if !first_seal_pinned(&view, &self.seals, &ids) => {
                     return Err(BundleError {
                         index: 0,

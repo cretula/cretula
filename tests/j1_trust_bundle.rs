@@ -415,6 +415,33 @@ fn the_release_chain_runs_from_seq_one_on_one_chain() {
     assert_eq!(fault(build(&[a0(), a1], &seals[..2], &NONE)), (1, BundleFault::ReleaseVoided));
 }
 
+/// Attack round 0.2 (pack), ATK-2: from the first seal whose key the
+/// anchor chain never named as a release key, the chain is voided whatever
+/// the signatures say, so none is checked: a file of seals signed by a
+/// stranger key costs no signature check each. A broken signature after
+/// such a seal is not what refuses the file; one before it still is.
+#[test]
+fn signatures_from_a_stranger_key_seal_on_are_not_checked() {
+    const STRANGER: u8 = 0x66;
+    let broken = |mut seal: Seal| {
+        let mut raw = seal.sig.sig().to_vec();
+        raw[10] ^= 1;
+        seal.sig = Sig::new(seal.sig.key().clone(), &raw).expect("sig");
+        seal
+    };
+    for (signers, voided_at) in [(vec![REL, STRANGER, STRANGER], 1), (vec![STRANGER, STRANGER], 0), (vec![STRANGER, REL], 0)] {
+        let mut seals = chain_of(&signers);
+        let last = seals.len() - 1;
+        seals[last] = broken(seals[last].clone());
+        let file = frame_seals(&[a0()], &seals);
+        assert_eq!(fault(open(&file, &NONE)), (voided_at, BundleFault::ReleaseVoided), "{signers:?}");
+    }
+    let mut seals = chain_of(&[REL, STRANGER]);
+    seals[0] = broken(seals[0].clone());
+    let file = frame_seals(&[a0()], &seals);
+    assert_eq!(fault(open(&file, &NONE)), (0, BundleFault::Release(ReleaseFault::BadSignature)));
+}
+
 // ---------------------------------------------------------------- leaked key, tightening
 
 #[test]

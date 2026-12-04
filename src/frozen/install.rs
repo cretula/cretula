@@ -10,7 +10,11 @@
 //!
 //! Only names the device itself writes are served: `pack-state`,
 //! `pack-state.tmp`, and `<pack_hash hex>-<seal_id hex>`. Anything else,
-//! including a path part, is refused. Directory sync is a call on Unix. The
+//! including a path part, is refused. A served name that is not a regular
+//! file (a symbolic link, a named pipe, a device) does not read and is not
+//! waited on: such a `pack-state` boots the built-in pack with
+//! `resume_blocked` set, and such a pack file is not served. Directory sync
+//! is a call on Unix. The
 //! standard library has no directory sync elsewhere, so there it does nothing
 //! and the rename alone is the order. On Unix the files and directories it
 //! creates are the owner's alone (mode 0600 and 0700), and a directory it
@@ -315,8 +319,12 @@ impl Durable for FsDir {
         if !device_name(name) {
             return Ok(None);
         }
-        let file = match File::open(self.root.join(name)) {
-            Ok(file) => file,
+        // Someone who can write the directory may put a link, a named pipe,
+        // or a device at the name: it does not read, and the open does not
+        // wait on it.
+        let file = match crate::fsperm::open_regular(&self.root.join(name)) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(StateFault::Io("io-read")),
         };

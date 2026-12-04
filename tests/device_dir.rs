@@ -300,3 +300,50 @@ fn a_same_name_file_is_kept_only_when_it_is_the_very_bytes() {
     assert_eq!(fs::read(other.0.join(&name)).expect("pack"), fx.file, "replaced by the verified bytes");
     assert!(holds(open(&other.0, &fx).device(), &fx.rel));
 }
+
+/// Attack round 0.2 (pack), ATK-3: a named pipe put at `pack-state` does
+/// not hold the open (the app's boot), which returns at once with the
+/// built-in pack and says the state did not read.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_as_pack_state_does_not_hold_the_boot() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp("fifo");
+    let state = root.0.join(STATE_NAME);
+    assert!(std::process::Command::new("mkfifo").arg(&state).status().expect("mkfifo").success());
+    let (tx, rx) = mpsc::channel();
+    let dir = root.0.clone();
+    std::thread::spawn(move || {
+        let got = DeviceDir::open(dir, device_cfg(), inputs(&db_profile(&["w"], &[], &[])));
+        let _ = tx.send(got.map(|d| (holds_builtin(d.device()), d.device().resume_blocked())).map_err(|e| e.code()));
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5));
+    if first.is_err() {
+        // Let the reader go so the test process can end.
+        let _ = fs::OpenOptions::new().write(true).open(&state);
+    }
+    assert_eq!(first, Ok(Ok((true, true))), "the boot waited on a named pipe");
+}
+
+/// Attack round 0.2 (pack), ATK-3: `pack-state` as a symbolic link to a
+/// state that verifies is not followed: the open serves the built-in pack
+/// and says the state did not read.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_as_pack_state_is_not_followed() {
+    let fx = fixture("link");
+    let root = tmp("link-dir");
+    let mut dir = open(&root.0, &fx);
+    dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).expect("installs");
+    drop(dir);
+    let away = tmp("link-away");
+    let target = away.0.join("state");
+    fs::rename(root.0.join(STATE_NAME), &target).expect("move the state");
+    std::os::unix::fs::symlink(&target, root.0.join(STATE_NAME)).expect("link");
+    let linked = open(&root.0, &fx);
+    assert!(!holds(linked.device(), &fx.rel), "the link was followed");
+    assert!(holds_builtin(linked.device()));
+    assert!(linked.device().resume_blocked());
+}
