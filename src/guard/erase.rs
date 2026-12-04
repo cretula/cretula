@@ -14,27 +14,41 @@
 //! Lists, maps, and bytes opened as canonical `CE` share one depth budget of
 //! [`ce::MAX_DEPTH`] levels, counted across the outer value and everything
 //! opened inside it. Malformed `CE` bytes use a bounded per-offset scalar
-//! scan whose total UTF-8/number validation and hashing work is capped at
-//! `4 * len + 64 KiB`. A value exceeding either budget fails closed with
-//! [`Error::Limit`]: building a credential, the residue scan, and the write
-//! gate all fail closed on it.
+//! scan with two meters, each linear in the value's length: bytes
+//! inspected (UTF-8, number, long varint, and NUL checks) up to
+//! `16 * len + 64 KiB`, and hash work (each salted digest 320 plus the
+//! bytes it hashes) up to `4 * len + 1 MiB`. A value exceeding the depth
+//! budget fails closed with [`Error::Limit`] everywhere. A value exceeding
+//! the work budget fails closed with [`Error::Limit`] when a credential is
+//! built over it and in the write gate ([`GATE_WORK`]); the residue scan of
+//! a purge lists it as a hit it cannot prove clean
+//! ([`ScanCredential::residue_fields`]), for the owner to add to the
+//! targets or keep, so no value passes unscanned.
 //!
 //! In malformed `CE` bytes, an untagged map key `varint(len) || utf8` is
 //! read at every offset where a key can start or end: right after a map or
 //! list header, after any value read at an earlier offset, at the start of
 //! the bytes, or right before the end of the bytes or a `CE` tag. Whether
-//! an earlier key of the same map reads does not matter.
+//! an earlier key of the same map reads does not matter. An untagged key
+//! holding a NUL byte is not read: arrays of small integers, sparse
+//! zero-filled data, and NUL-terminated string tables would otherwise give
+//! a candidate key every few bytes. A string target holding a NUL byte
+//! written as such a key is therefore not found; as a tagged string it
+//! still is.
 //!
 //! A value hits when any of its contents does, except a key position: a
 //! string of a system record (table name starting with `_`) that is
-//! exactly a table name or record id equal to a target value; or a map
-//! key of a record the engine writes itself (the append-only system tables
-//! and `_reverts`) that is one of the engine's fixed schema keys (the
-//! report's, and those of claim bodies, confirmations, signatures, grant
-//! limits, and seal states), when the map decodes whole. Keys are outside the
-//! purge and the preview lists them; a data value of a user record, a map
-//! key of a user record or of a control table (`_actors`, `_guard`,
-//! `_policy`, `_schema`), and a key read from malformed bytes still hit.
+//! exactly a table name or record id equal to a target value; or, in a
+//! record the engine writes itself (the append-only system tables and
+//! `_reverts`), a map key that is one of the engine's fixed schema keys
+//! (the report's, and those of claim bodies, confirmations, signatures,
+//! grant limits, and seal states) when the map decodes whole, or a string
+//! value that is an engine constant (session and operation kinds, write
+//! entries, claim kinds and subject tags, verdicts and severities, the
+//! reserved actors). Keys are outside the purge and the preview lists
+//! them; a data value of a user record, a map key or constant of a user
+//! record or of a control table (`_actors`, `_guard`, `_policy`,
+//! `_schema`), and a string read from malformed bytes still hit.
 //! The credential never holds a value or an unsalted digest; it lives in
 //! the local store only and the purge rewrite drops it with the old file.
 //!
@@ -59,11 +73,12 @@ use std::collections::BTreeSet;
 
 use super::codes::ReasonInstance;
 use super::report::{REPORT_KEYS, Report};
-use super::{CONFIRM_KEYS, bad, ce_bytes, sha};
+use super::{CONFIRM_KEYS, Entry, OpKind, Severity, bad, ce_bytes, sha};
 use crate::ce::{self, Value};
 use crate::digest::Hash;
 use crate::error::{Error, Result};
-use crate::record::{Nonce, Record};
+use crate::evidence::RESERVED_ACTORS;
+use crate::record::{Field, Nonce, Record};
 use crate::systables::{APPEND_ONLY_TABLES, REVERTS_TABLE};
 use crate::text;
 
@@ -152,14 +167,30 @@ fn too_deep() -> Error {
 /// and 0-3 byte `Str`/`Bytes`/`Num`/`Ref` payloads so large random binary
 /// blobs (up to 16 MiB) have negligible false-positive probability.
 const MIN_TOLERANT_CE_LEN: usize = 6;
-/// Work-budget multiplier relative to the malformed buffer length.
-const TOLERANT_WORK_MULTIPLIER: u64 = 4;
-/// Fixed work allowance added on top of `TOLERANT_WORK_MULTIPLIER * len`
-/// so small malformed values always complete.
-const TOLERANT_WORK_BASE: u64 = 64 * 1024;
-/// Fixed work accounted per salted SHA-256 invocation (domain + salt + header
-/// padding spans two 64-byte compression blocks plus lookup/normalization cost).
-const HASH_FIXED_WORK: u64 = 192;
+/// Bytes the scan of malformed bytes may inspect (UTF-8, number, long
+/// varint, and NUL checks) per byte of the value.
+const INSPECT_PER_BYTE: u64 = 16;
+/// Hash work the scan of malformed bytes may spend per byte of the value:
+/// each salted digest costs [`HASH_CALL_WORK`] plus the bytes it hashes.
+const HASH_PER_BYTE: u64 = 4;
+/// Allowance added to the inspection meter so small malformed values
+/// always complete.
+const INSPECT_BASE: u64 = 64 * 1024;
+/// Allowance added to the hash meter so small malformed values always
+/// complete (a few thousand digests, milliseconds).
+const HASH_BASE: u64 = 1 << 20;
+/// Hash work of one salted digest besides its payload: the domain and salt
+/// block, the lookup, and for a string its normal form. Measured, these
+/// cost about as much as hashing 320 more bytes.
+const HASH_CALL_WORK: u64 = 320;
+/// The `what` of the [`Error::Limit`] of a value the scan of malformed
+/// bytes cannot finish within its work budget. The residue scan of a purge
+/// lists such a position as a hit it cannot prove clean
+/// ([`ScanCredential::residue_fields`]).
+pub const SCAN_WORK: &str = "purge scan work";
+/// The `what` of the [`Error::Limit`] of [`write_gate`] for such a value.
+pub const GATE_WORK: &str =
+    "purge write gate work: the value cannot be proven free of the erased values while the purge waits for its rewrite (finish the purge, then write it)";
 
 /// Borrowed scalar visited during credential construction or scanning.
 #[derive(Clone, Copy)]
@@ -172,6 +203,26 @@ enum ScalarRef<'a> {
     Ref(&'a str),
     /// A key of a map that decoded whole: compared as [`ScalarRef::Str`].
     Key(&'a str),
+    /// A string read from malformed bytes: compared as [`ScalarRef::Str`],
+    /// never an engine constant.
+    Scanned(&'a str),
+}
+
+/// String values the engine writes itself at fixed places of its own
+/// records: session and operation kinds, write entries, claim kinds and
+/// subject tags, verdicts and severities, and the reserved actor codes
+/// ([`RESERVED_ACTORS`]).
+const ENGINE_VALUES: [&str; 11] = [
+    "purge", "confirm", "retract", "void", "allow", "reject", "version", "key", "claim", "batch", "change",
+];
+
+/// Whether `s` is an engine constant value (module docs).
+fn engine_value(s: &str) -> bool {
+    ENGINE_VALUES.contains(&s)
+        || RESERVED_ACTORS.contains(&s)
+        || OpKind::of_code(s).is_some()
+        || Entry::of_code(s).is_some()
+        || Severity::of_code(s).is_some()
 }
 
 /// Map keys of the engine's own system records, each fixed by the layout
@@ -261,32 +312,92 @@ impl KeyStarts {
     }
 }
 
-struct WorkBudget {
+/// One meter of a [`WorkBudget`].
+struct Meter {
     used: u64,
     max: u64,
 }
 
-impl WorkBudget {
-    fn for_len(len: usize) -> Self {
-        let max = (len as u64)
-            .saturating_mul(TOLERANT_WORK_MULTIPLIER)
-            .saturating_add(TOLERANT_WORK_BASE);
-        Self { used: 0, max }
+impl Meter {
+    fn for_len(len: usize, per_byte: u64, base: u64) -> Self {
+        Meter {
+            used: 0,
+            max: (len as u64).saturating_mul(per_byte).saturating_add(base),
+        }
     }
 
     fn charge(&mut self, amount: u64) -> Result<()> {
         self.used = self.used.saturating_add(amount);
         if self.used > self.max {
-            return Err(Error::Limit {
-                what: "purge scan work",
-                max: self.max,
-            });
+            return Err(Error::Limit { what: SCAN_WORK, max: self.max });
         }
         Ok(())
     }
+}
 
-    fn remaining(&self) -> u64 {
-        self.max.saturating_sub(self.used)
+/// The work the scan of one malformed value may do, linear in its length:
+/// bytes inspected, and hash work (digests and the bytes they hash).
+struct WorkBudget {
+    inspect: Meter,
+    hash: Meter,
+}
+
+impl WorkBudget {
+    fn for_len(len: usize) -> Self {
+        WorkBudget {
+            inspect: Meter::for_len(len, INSPECT_PER_BYTE, INSPECT_BASE),
+            hash: Meter::for_len(len, HASH_PER_BYTE, HASH_BASE),
+        }
+    }
+
+    fn inspect(&mut self, bytes: u64) -> Result<()> {
+        self.inspect.charge(bytes)
+    }
+
+    /// Charges `digests` salted digests over a payload of `bytes`.
+    fn hash(&mut self, digests: u64, bytes: usize) -> Result<()> {
+        self.hash.charge(digests.saturating_mul(HASH_CALL_WORK.saturating_add(bytes as u64)))
+    }
+
+    fn inspect_remaining(&self) -> u64 {
+        self.inspect.max.saturating_sub(self.inspect.used)
+    }
+}
+
+/// Whether `e` is the [`Error::Limit`] of [`SCAN_WORK`].
+#[must_use]
+pub fn is_scan_work_limit(e: &Error) -> bool {
+    matches!(e, Error::Limit { what, .. } if *what == SCAN_WORK)
+}
+
+/// The text of an untagged map key: UTF-8 without a NUL byte (module
+/// docs). Stops at the first NUL or invalid byte and charges the bytes
+/// looked at.
+fn key_text<'a>(slice: &'a [u8], budget: &mut WorkBudget) -> Result<Option<&'a str>> {
+    let ascii = slice.iter().position(|&x| x == 0 || x >= 0x80).unwrap_or(slice.len());
+    if slice.get(ascii) == Some(&0) {
+        budget.inspect(ascii as u64 + 1)?;
+        return Ok(None);
+    }
+    budget.inspect(ascii as u64)?;
+    let rest = &slice[ascii..];
+    if !rest.is_empty() && (checked_utf8(rest, budget)?.is_none() || has_nul(rest, budget)?) {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(slice).ok())
+}
+
+/// Whether `slice` holds a NUL byte, charging the bytes looked at.
+fn has_nul(slice: &[u8], budget: &mut WorkBudget) -> Result<bool> {
+    match slice.iter().position(|&x| x == 0) {
+        Some(p) => {
+            budget.inspect(p as u64 + 1)?;
+            Ok(true)
+        }
+        None => {
+            budget.inspect(slice.len() as u64)?;
+            Ok(false)
+        }
     }
 }
 
@@ -324,7 +435,7 @@ fn decode_u64_relaxed(input: &[u8], budget: &mut WorkBudget) -> Result<Option<(u
     let mut shift = 0u32;
     for (i, &byte) in input.iter().enumerate() {
         if i >= 10 {
-            budget.charge(1)?;
+            budget.inspect(1)?;
         }
         let low = u64::from(byte & 0x7F);
         if shift < 63 {
@@ -365,17 +476,17 @@ fn take_len_range(b: &[u8], offset: usize, budget: &mut WorkBudget) -> Result<Op
 }
 
 /// Validates `slice` as UTF-8 while charging every inspected byte against
-/// `budget`. Never inspects more than `budget.remaining() + 1` bytes.
+/// `budget`. Never inspects more than its remaining inspection + 1 bytes.
 fn checked_utf8<'a>(slice: &'a [u8], budget: &mut WorkBudget) -> Result<Option<&'a str>> {
-    let rem = budget.remaining();
+    let rem = budget.inspect_remaining();
     if (slice.len() as u64) <= rem {
         return match std::str::from_utf8(slice) {
             Ok(s) => {
-                budget.charge(slice.len() as u64)?;
+                budget.inspect(slice.len() as u64)?;
                 Ok(Some(s))
             }
             Err(e) => {
-                budget.charge((e.valid_up_to() + 1) as u64)?;
+                budget.inspect((e.valid_up_to() + 1) as u64)?;
                 Ok(None)
             }
         };
@@ -383,15 +494,15 @@ fn checked_utf8<'a>(slice: &'a [u8], budget: &mut WorkBudget) -> Result<Option<&
     let probe_len = usize::try_from(rem.saturating_add(1)).unwrap_or(slice.len()).min(slice.len());
     match std::str::from_utf8(&slice[..probe_len]) {
         Ok(_) => {
-            budget.charge(probe_len as u64)?;
+            budget.inspect(probe_len as u64)?;
             Err(Error::Limit {
-                what: "purge scan work",
-                max: budget.max,
+                what: SCAN_WORK,
+                max: budget.inspect.max,
             })
         }
         Err(e) => {
             let scanned = if e.error_len().is_none() { probe_len } else { e.valid_up_to() + 1 };
-            budget.charge(scanned as u64)?;
+            budget.inspect(scanned as u64)?;
             Ok(None)
         }
     }
@@ -493,7 +604,7 @@ where
                     key_starts.set(next + used);
                     let canon_len = 1 + canonical_varint_len(crate::varint::zigzag_encode(n));
                     if canon_len >= MIN_TOLERANT_CE_LEN {
-                        budget.charge(HASH_FIXED_WORK + canon_len as u64)?;
+                        budget.hash(1, canon_len)?;
                         if f(ScalarRef::Int(n))? {
                             return Ok(());
                         }
@@ -506,11 +617,11 @@ where
                     let len = de - ds;
                     let canon_len = 1 + canonical_varint_len(len as u64) + len;
                     if canon_len >= MIN_TOLERANT_CE_LEN {
-                        let max_scan = usize::try_from(budget.remaining().saturating_add(1)).unwrap_or(len).min(len);
+                        let max_scan = usize::try_from(budget.inspect_remaining().saturating_add(1)).unwrap_or(len).min(len);
                         let (ok, inspected) = ce::check_json_number_bytes_bounded(&b[ds..de], max_scan);
-                        budget.charge(inspected as u64)?;
+                        budget.inspect(inspected as u64)?;
                         if ok && let Ok(text) = std::str::from_utf8(&b[ds..de]) {
-                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            budget.hash(1, len)?;
                             if f(ScalarRef::Num(text))? {
                                 return Ok(());
                             }
@@ -527,12 +638,12 @@ where
                         && let Some(text) = checked_utf8(&b[ds..de], &mut budget)?
                     {
                         if tag == ce::TAG_STR {
-                            budget.charge(2 * HASH_FIXED_WORK + 2 * (len as u64))?;
-                            if f(ScalarRef::Str(text))? {
+                            budget.hash(2, len)?;
+                            if f(ScalarRef::Scanned(text))? {
                                 return Ok(());
                             }
                         } else {
-                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            budget.hash(1, len)?;
                             if f(ScalarRef::Ref(text))? {
                                 return Ok(());
                             }
@@ -548,14 +659,14 @@ where
                     if canon_len >= MIN_TOLERANT_CE_LEN {
                         let slice = &b[ds..de];
                         if large_bytes_boundary_plausible(b, i, de, len) {
-                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            budget.hash(1, len)?;
                             if f(ScalarRef::Bytes(slice))? {
                                 return Ok(());
                             }
                         }
                         if let Some(text) = checked_utf8(slice, &mut budget)? {
-                            budget.charge(2 * HASH_FIXED_WORK + 2 * (len as u64))?;
-                            if f(ScalarRef::Str(text))? {
+                            budget.hash(2, len)?;
+                            if f(ScalarRef::Scanned(text))? {
                                 return Ok(());
                             }
                         }
@@ -568,9 +679,10 @@ where
         // Probe an untagged CE map-key string `varint(len) || utf8` at offset `i`
         // when a key can start here (after a container header or any value) or
         // when it is followed by EOF (truncated map) or a CE value tag
-        // (`0x00..=0x09`). Skip when `b[i - 1]` is TAG_STR or TAG_BYTES, because
-        // offset `i - 1` already checked and emitted the exact same
-        // `ScalarRef::Str` slice, whatever the boundaries.
+        // (`0x00..=0x09`), unless the key holds a NUL byte (module docs). Skip
+        // when `b[i - 1]` is TAG_STR or TAG_BYTES, because offset `i - 1`
+        // already checked and emitted the exact same string slice, whatever
+        // the boundaries and NUL bytes.
         let already_emitted_as_str = i > 0 && matches!(b[i - 1], ce::TAG_STR | ce::TAG_BYTES);
         if !already_emitted_as_str
             && let Some((ks, ke)) = take_len_range(b, i, &mut budget)?
@@ -579,10 +691,10 @@ where
             let canon_len = 1 + canonical_varint_len(klen as u64) + klen;
             if canon_len >= MIN_TOLERANT_CE_LEN
                 && (key_starts.get(i) || ke == b.len() || b[ke] <= ce::TAG_REF)
-                && let Some(text) = checked_utf8(&b[ks..ke], &mut budget)?
+                && let Some(text) = key_text(&b[ks..ke], &mut budget)?
             {
-                budget.charge(2 * HASH_FIXED_WORK + 2 * (klen as u64))?;
-                if f(ScalarRef::Str(text))? {
+                budget.hash(2, klen)?;
+                if f(ScalarRef::Scanned(text))? {
                     return Ok(());
                 }
             }
@@ -626,7 +738,7 @@ where
             // Bytes may be a text stored as raw UTF-8, whether or not they
             // also read as an encoded value: compared as that text as well.
             if let Ok(s) = std::str::from_utf8(b) {
-                let _ = f(ScalarRef::Str(s))?;
+                let _ = f(ScalarRef::Scanned(s))?;
             }
             match ce::decode(b) {
                 Ok(inner) if depth < ce::MAX_DEPTH => {
@@ -694,7 +806,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
         }
-        ScalarRef::Str(t) | ScalarRef::Key(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) => {
             c.push(ce::TAG_STR);
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
@@ -711,7 +823,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
         }
     }
     out.push(c);
-    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s {
+    if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s {
         let n = text::normalize(t);
         if !n.is_empty() {
             let mut nc = Vec::with_capacity(1 + n.len());
@@ -743,7 +855,7 @@ fn scalar_value_digest(salt: &[u8; 32], s: ScalarRef<'_>) -> Result<Hash> {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_NUM], &vb[..vl], t.as_bytes()])
         }
-        ScalarRef::Str(t) | ScalarRef::Key(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) => {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_STR], &vb[..vl], t.as_bytes()])
         }
@@ -786,7 +898,7 @@ impl ScanCredential {
             for f in rec.fields.iter().filter(|f| fields.contains(&f.name)) {
                 visit_scalars(&f.value, 0, &mut |s| {
                     c.digests.insert(scalar_value_digest(&c.salt, s)?);
-                    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
+                    if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s
                         && let Some(nd) = scalar_norm_digest(&c.salt, t)
                     {
                         c.digests.insert(nd);
@@ -803,7 +915,7 @@ impl ScanCredential {
         if self.digests.contains(&scalar_value_digest(&self.salt, s)?) {
             return Ok(true);
         }
-        if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
+        if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s
             && let Some(nd) = scalar_norm_digest(&self.salt, t)
             && self.digests.contains(&nd)
         {
@@ -864,22 +976,37 @@ impl ScanCredential {
     /// Whether string `s` in a record of `table` is a key position: the
     /// table is a system table and `s` is exactly a recorded key, or the
     /// table is one the engine alone writes and `s` is a map key of its
-    /// fixed schema.
+    /// fixed schema or a string value that is an engine constant.
     fn key_position(&self, table: &str, s: ScalarRef<'_>) -> bool {
         match s {
             ScalarRef::Key(t) if engine_table(table) && engine_map_key(t) => true,
-            ScalarRef::Str(t) | ScalarRef::Key(t) if table.starts_with('_') && !self.keys.is_empty() => {
+            ScalarRef::Str(t) if engine_table(table) && engine_value(t) => true,
+            ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) if table.starts_with('_') && !self.keys.is_empty() => {
                 self.keys.contains(&self.key_digest(t))
             }
             _ => false,
         }
     }
 
+    /// Whether field `f` of a record of `table` hits.
+    fn field_hits(&self, table: &str, f: &Field) -> Result<bool> {
+        let mut hit = self.hits_nonce(&f.nonce);
+        if !hit {
+            visit_scalars(&f.value, 0, &mut |s| {
+                if !hit && !self.key_position(table, s) && self.matches_scalar(s)? {
+                    hit = true;
+                }
+                Ok(hit)
+            })?;
+        }
+        Ok(hit)
+    }
+
     /// The fields of `rec` whose value or nonce hits, in record order. A
     /// string of a system record that is exactly a recorded key, and a
-    /// fixed schema map key of a record the engine alone writes, are key
-    /// positions and do not hit; the same text in a user record is a data
-    /// value and does.
+    /// fixed schema map key or engine constant value of a record the
+    /// engine alone writes, are key positions and do not hit; the same
+    /// text in a user record is a data value and does.
     ///
     /// # Errors
     ///
@@ -887,20 +1014,37 @@ impl ScanCredential {
     pub fn hit_fields(&self, rec: &Record) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for f in &rec.fields {
-            let mut hit = self.hits_nonce(&f.nonce);
-            if !hit {
-                visit_scalars(&f.value, 0, &mut |s| {
-                    if !hit && !self.key_position(&rec.table, s) && self.matches_scalar(s)? {
-                        hit = true;
-                    }
-                    Ok(hit)
-                })?;
-            }
-            if hit {
+            if self.field_hits(&rec.table, f)? {
                 out.push(f.name.clone());
             }
         }
         Ok(out)
+    }
+
+    /// As [`ScanCredential::hit_fields`] for the residue scan of a purge:
+    /// `(hits, unproven)`, where `unproven` are the fields whose malformed
+    /// bytes the scan could not finish within its work budget (an
+    /// [`Error::Limit`] of [`SCAN_WORK`]). They cannot be proven free of a
+    /// target value, so the purge treats them as hits; `hits` lists them
+    /// too, in record order.
+    ///
+    /// # Errors
+    ///
+    /// As [`value_contents`], except the work budget.
+    pub fn residue_fields(&self, rec: &Record) -> Result<(Vec<String>, Vec<String>)> {
+        let (mut hits, mut unproven) = (Vec::new(), Vec::new());
+        for f in &rec.fields {
+            match self.field_hits(&rec.table, f) {
+                Ok(false) => {}
+                Ok(true) => hits.push(f.name.clone()),
+                Err(e) if is_scan_work_limit(&e) => {
+                    hits.push(f.name.clone());
+                    unproven.push(f.name.clone());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((hits, unproven))
     }
 
     /// The bytes stored for this credential.
@@ -1031,19 +1175,39 @@ pub fn output_hit() -> Error {
     }
 }
 
+/// The [`PURGE_OUTPUT_HIT`] refusal of a record P1 writes itself: the
+/// text names its table and field and says what to change (`why`).
+#[must_use]
+pub fn output_hit_in(table: &str, field: &str, why: &str) -> Error {
+    match ReasonInstance::new(PURGE_OUTPUT_HIT, None, None, None) {
+        Ok(i) => Error::invalid(&format!(
+            "{PURGE_OUTPUT_HIT}: {:?}; the purge's own {table} record holds a target value in field {field}: {why}",
+            i.object_value()
+        )),
+        Err(e) => e,
+    }
+}
+
 /// The purge gate of a local write while a purge waits for its rewrite:
 /// every value and nonce of every
 /// record version the write stores, and every dimension value of the
 /// report it lands. A hit is [`PURGE_TARGET_REINTRODUCED`], object
-/// `[table, Null, Null]`; no confirmation releases it.
+/// `[table, Null, Null]`; no confirmation releases it. A value whose
+/// malformed bytes the scan cannot finish within its work budget is
+/// refused too, as [`Error::Limit`] of [`GATE_WORK`].
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] naming [`PURGE_TARGET_REINTRODUCED`] on a hit.
+/// [`Error::Invalid`] naming [`PURGE_TARGET_REINTRODUCED`] on a hit;
+/// [`Error::Limit`] of [`GATE_WORK`] for a value the scan cannot finish.
 pub fn write_gate(cred: &ScanCredential, written: &[Record], report: Option<&Report>) -> Result<()> {
+    let gate_limit = |e: Error| match e {
+        Error::Limit { what, max } if what == SCAN_WORK => Error::Limit { what: GATE_WORK, max },
+        e => e,
+    };
     let mut table = None;
     for rec in written {
-        if !cred.hit_fields(rec)?.is_empty() {
+        if !cred.hit_fields(rec).map_err(gate_limit)?.is_empty() {
             table = Some(rec.table.clone());
             break;
         }
@@ -1051,7 +1215,7 @@ pub fn write_gate(cred: &ScanCredential, written: &[Record], report: Option<&Rep
     if table.is_none()
         && let Some(r) = report
     {
-        table = report_hit(cred, r)?;
+        table = report_hit(cred, r).map_err(gate_limit)?;
     }
     match table {
         Some(t) => Err(refusal(

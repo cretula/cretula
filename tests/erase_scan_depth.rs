@@ -589,7 +589,7 @@ fn large_random_and_adversarial_blobs_stay_bounded_and_clean_data_passes() {
 }
 
 fn is_work_limit(e: &Error) -> bool {
-    matches!(e, Error::Limit { what: "purge scan work", .. })
+    matches!(e, Error::Limit { what, .. } if *what == erase::SCAN_WORK || *what == erase::GATE_WORK)
 }
 
 #[test]
@@ -960,9 +960,12 @@ fn engine_schema_map_keys_are_key_positions_only_in_engine_tables() {
             let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("a user map key hits");
             assert!(reintroduced(&e), "{word} in {table}: {e:?}");
         }
-        // A string value equal to the word still hits in an engine record.
+        // A string value equal to the word still hits in an engine record,
+        // unless the word is also an engine constant value (`version` is a
+        // claim subject tag).
         let value_rec = stored("_reports", "value", map_of(vec![("note", Value::Str(key.clone()))]));
-        assert_eq!(cred.hit_fields(&value_rec).expect("scans"), vec!["x".to_owned()], "{word} as a value");
+        let want: Vec<String> = if key == "version" { vec![] } else { vec!["x".to_owned()] };
+        assert_eq!(cred.hit_fields(&value_rec).expect("scans"), want, "{word} as a value");
         // A key read from malformed bytes is no schema key: hit.
         let malformed = stored("_reports", "malformed", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Null), (key.as_str(), Value::Null)]))));
         assert_eq!(cred.hit_fields(&malformed).expect("scans"), vec!["x".to_owned()], "{word} in malformed bytes");
@@ -974,4 +977,129 @@ fn engine_schema_map_keys_are_key_positions_only_in_engine_tables() {
     let cred = credential();
     let rec = stored("_reports", "other-key", map_of(vec![(SECRET, Value::Int(1))]));
     assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()]);
+}
+
+/// Structured binary of the four shapes of the second recheck, cut to
+/// `len` bytes and ended by `0xFF` so it is never a whole `CE` value.
+fn structured(shape: &str, len: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(len + 32);
+    let mut i: u32 = 0;
+    while b.len() < len {
+        match shape {
+            "counters" => b.extend_from_slice(&(i % 100).to_le_bytes()),
+            "index" => b.extend_from_slice(&i.to_le_bytes()),
+            "strings" => {
+                b.extend_from_slice(format!("name-{i}").as_bytes());
+                b.push(0);
+            }
+            _ => {
+                let mut block = [0u8; 16];
+                block[i as usize % 16] = (i % 50) as u8 + 1;
+                b.extend_from_slice(&block);
+            }
+        }
+        i += 1;
+    }
+    b.truncate(len - 1);
+    b.push(0xFF);
+    b
+}
+
+const SHAPES: [&str; 4] = ["counters", "index", "strings", "sparse"];
+
+/// Small counters, an index, a NUL-terminated string table, and sparse
+/// zero-filled data, 1 KiB to 15 MiB: the write gate passes them, the
+/// residue scan proves them clean, and each can be a target.
+#[test]
+fn structured_binaries_stay_within_the_work_budget() {
+    let cred = credential();
+    for shape in SHAPES {
+        for len in [1 << 10, 2 << 10, 4 << 10, 64 << 10, 1 << 20, 15 << 20] {
+            let blob = structured(shape, len);
+            assert!(ce::decode(&blob).is_err(), "{shape} {len}: must be malformed CE");
+            let rec = record("other", shape, Value::Bytes(blob.clone()), 0x5a);
+            let t = std::time::Instant::now();
+            erase::write_gate(&cred, std::slice::from_ref(&rec), None).unwrap_or_else(|e| panic!("{shape} {len}: {e:?}"));
+            let took = t.elapsed();
+            assert!(took.as_secs_f64() < 2.0, "{shape} {len} took {took:?}");
+            assert_eq!(cred.residue_fields(&rec).expect("scans"), (vec![], vec![]), "{shape} {len}");
+            if len <= 1 << 20 {
+                credential_over(Value::Bytes(blob));
+            }
+        }
+    }
+}
+
+/// Adversarial 15 MiB inputs finish or fail closed within 2 seconds; the
+/// write gate names what to do.
+#[test]
+fn adversarial_blobs_fail_closed_within_two_seconds() {
+    let cred = credential();
+    let size = 15 << 20;
+    let pattern = |pat: &[u8]| {
+        let mut v = Vec::with_capacity(size + 1);
+        while v.len() + pat.len() < size {
+            v.extend_from_slice(pat);
+        }
+        v.push(0xFF);
+        v
+    };
+    let mut under_cap = vec![0x06, 0x7F];
+    under_cap.extend_from_slice(&[0xFF; 127]);
+    let mut str_cap = vec![0x05, 0x7F];
+    str_cap.extend(std::iter::repeat_n(b'a', 127));
+    let mut gray = Vec::new();
+    for i in 0..64u8 {
+        gray.push(1 + i % 40);
+    }
+    for (label, blob) in [
+        ("dense6", pattern(&[0x05, 0x04, b'a', b'b', b'c', b'd'])),
+        ("null-key-ff", pattern(&[0x00, 0x05, b'a', b'b', b'c', b'd', b'e', 0xFF])),
+        ("tag-dense", pattern(&[0x05, 0x00, 0x06, 0x00, 0x03, 0x02, 0x01])),
+        ("bytes-127", pattern(&under_cap)),
+        ("str-127", pattern(&str_cap)),
+        ("dark-gray", pattern(&gray)),
+        ("utf8-quad", pattern(&[0x05, 0xC2, 0x80, 0x01])),
+    ] {
+        let rec = record("other", label, Value::Bytes(blob), 0x5a);
+        let t = std::time::Instant::now();
+        let res = erase::write_gate(&cred, std::slice::from_ref(&rec), None);
+        let took = t.elapsed();
+        assert!(took.as_secs_f64() < 2.0, "{label} took {took:?}");
+        match res {
+            Ok(()) => {}
+            Err(Error::Limit { what, .. }) => {
+                assert_eq!(what, erase::GATE_WORK, "{label}");
+                assert!(what.contains("finish the purge"), "{label}: {what}");
+            }
+            Err(e) => panic!("{label}: {e:?}"),
+        }
+    }
+}
+
+/// Engine constant values (session and claim kinds, write entries, reserved
+/// actors) are key positions in the engine's own records only.
+#[test]
+fn engine_constant_values_are_key_positions_only_in_engine_tables() {
+    for word in ["purge", "maintenance", "owner", "allow", "Purge"] {
+        let cred = credential_over(Value::Str(word.to_owned()));
+        let value = Value::Str(word.to_lowercase());
+        for table in ["_claims", "_sessions", "_reports"] {
+            let rec = stored(table, "sys", value.clone());
+            assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{word} in {table}");
+            let rec = stored(table, "sys-bytes", bytes_of(&Value::List(vec![value.clone()])));
+            assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{word} in {table} bytes");
+        }
+        for table in ["other", "_policy", "_guard"] {
+            let rec = stored(table, "user", value.clone());
+            assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{word} in {table}");
+        }
+        // Raw bytes holding the word, and the word read from malformed bytes, still hit.
+        let raw = stored("_claims", "raw", Value::Bytes(word.to_lowercase().into_bytes()));
+        assert_eq!(cred.hit_fields(&raw).expect("scans"), vec!["x".to_owned()], "{word} as raw bytes");
+        let mut malformed = ce::encode(&value).expect("enc");
+        malformed.push(0xFF);
+        let rec = stored("_claims", "malformed", Value::Bytes(malformed));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{word} in malformed bytes");
+    }
 }

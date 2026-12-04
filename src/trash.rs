@@ -680,6 +680,10 @@ pub struct PurgePreview {
     /// Positions holding a target value or nonce that are neither targets
     /// nor on the keep list: add them to the targets or keep them.
     pub hits: Vec<Position>,
+    /// The hits the scan could not prove clean within its work budget
+    /// (a value too costly to scan, not a value known to hold a target):
+    /// like any hit, add them to the targets or keep them.
+    pub unproven: Vec<Position>,
     /// Hits on the keep list.
     pub kept: Vec<Position>,
     /// What cannot be erased.
@@ -816,7 +820,7 @@ impl PendingCause {
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            PendingCause::NewHits(hits) => format!("{} new positions hold a target value", hits.len()),
+            PendingCause::NewHits(hits) => format!("{} new positions hold a target value or cannot be proven free of one within the scan's work budget", hits.len()),
             PendingCause::Capacity(e) | PendingCause::DiskFull(e) | PendingCause::Io(e) | PendingCause::Other(e) => e.to_string(),
         }
     }
@@ -1049,7 +1053,7 @@ impl PurgeRefusal {
         match self {
             PurgeRefusal::Stale { .. } => Error::Stale,
             PurgeRefusal::NewHits(hits) => Error::invalid(&format!(
-                "purge: {} positions hold a target value and are neither targets nor kept; preview again",
+                "purge: {} positions hold a target value, or cannot be proven free of one within the scan's work budget, and are neither targets nor kept; preview again",
                 hits.len()
             )),
             PurgeRefusal::PurgePending => Error::PurgePending,
@@ -1547,6 +1551,9 @@ fn plan_purge(r: &dyn BackendRead, req: &PurgeRequest, formal: Option<&LocalBase
 #[derive(Default)]
 struct Found {
     hits: Vec<Position>,
+    /// Hits the scan could not finish within its work budget (also in
+    /// `hits`).
+    unproven: Vec<Position>,
     kept: Vec<Position>,
     unerasable: BTreeSet<Unerasable>,
 }
@@ -1567,7 +1574,9 @@ fn hits_dims(cred: &ScanCredential, dims: Option<&[Value]>) -> Result<bool> {
 /// A first pass records in `cred` every table name and record id equal to
 /// a target value (listed as [`Unerasable::Key`]); the second pass counts
 /// hits, where a string of a system record equal to such a key is a key
-/// position, not a hit.
+/// position, not a hit. A field the scan cannot finish within its work
+/// budget cannot be proven clean: it is a hit too, also listed in
+/// `unproven`.
 fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -> Result<Found> {
     let mut out = Found::default();
     let mut full: Vec<Hash> = Vec::new();
@@ -1606,7 +1615,7 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
         {
             confirms.push((Hash(a), c.claim.id()?));
         }
-        let fields = cred.hit_fields(&rec)?;
+        let (fields, unproven) = cred.residue_fields(&rec)?;
         if fields.is_empty() {
             continue;
         }
@@ -1629,6 +1638,9 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
             if cred.keep.contains(&p) {
                 out.kept.push(p);
             } else {
+                if unproven.contains(&p.field) {
+                    out.unproven.push(p.clone());
+                }
                 out.hits.push(p);
             }
         }
@@ -2131,7 +2143,7 @@ fn preview_purge_with(
         let rep = judged.report;
         let rh = guard::report_hash(&body);
         let report_sim = systables::Report { hash: rh, body: body.clone() }.to_record(&mut nonces)?;
-        match erase::output_gate(&cred, &rep).and_then(|()| products_gate(&cred, &[&req.header, &claim_sim, &report_sim])) {
+        match erase::output_gate(&cred, &rep).and_then(|()| products_gate(&cred, &[&req.header, &claim_sim, &report_sim], req)) {
             Err(e) => refusal = Some(e.to_string()),
             Ok(()) => {
                 // Admission of P1 without confirmations, as the lock counts it,
@@ -2160,6 +2172,7 @@ fn preview_purge_with(
             base: planned.base,
             deletes: planned.deletes,
             hits: found.hits,
+            unproven: found.unproven,
             kept: found.kept,
             unerasable: found.unerasable.into_iter().collect(),
             refusal,
@@ -2448,7 +2461,7 @@ fn p1(
     let report_rec = systables::Report { hash: report_hash, body: body.clone() }.to_record(&mut os_nonce)?;
     let mut products: Vec<&Record> = vec![&req.header, claim_rec, &report_rec];
     products.extend(confirm_recs.iter());
-    products_gate(&cred, &products).map_err(PurgeRefusal::Policy)?;
+    products_gate(&cred, &products, req).map_err(PurgeRefusal::Policy)?;
     // 4. The report, recomputed here: its bytes, then its hash.
     if body.as_slice() != auth.report_body {
         return Err(stale(guard::gate::first_difference(auth.report_body, &body)));
@@ -2564,14 +2577,39 @@ fn target_keys(cred: &mut ScanCredential, full: &[Record]) -> Result<()> {
 }
 
 /// A record P1 writes whose value or
-/// nonce hits, outside a key position, is `purge-output-hit`.
-fn products_gate(cred: &ScanCredential, products: &[&Record]) -> Result<()> {
+/// nonce hits, outside a key position, is `purge-output-hit`; the text
+/// names the record's table and field and what to change.
+fn products_gate(cred: &ScanCredential, products: &[&Record], req: &PurgeRequest) -> Result<()> {
     for rec in products {
-        if !cred.hit_fields(rec)?.is_empty() {
-            return Err(erase::output_hit());
+        if let Some(field) = cred.hit_fields(rec)?.first() {
+            return Err(erase::output_hit_in(&rec.table, field, &output_hit_cause(cred, req)?));
         }
     }
     Ok(())
+}
+
+/// What a P1 product hit comes from, as advice: a value of the purge's own
+/// header or request equal to a target value, or else a value P1 makes.
+fn output_hit_cause(cred: &ScanCredential, req: &PurgeRequest) -> Result<String> {
+    let hd = Session::from_record(&req.header)?;
+    if cred.hits_text(&hd.actor)? {
+        return Ok("the target equals the actor id of the purge's session header; run the purge as another actor".to_owned());
+    }
+    let mut reason_hit = cred.hits_text(&req.reason)?;
+    for d in &hd.deletes {
+        reason_hit = reason_hit || cred.hits_text(&d.reason)?;
+    }
+    if reason_hit {
+        return Ok("the target equals the purge reason; choose another reason code".to_owned());
+    }
+    for (name, v) in [("instruction_ref", Some(&hd.instruction_ref)), ("tool", Some(&hd.tool)), ("scope", hd.scope.as_ref())] {
+        if let Some(v) = v
+            && cred.hits_text(v)?
+        {
+            return Ok(format!("the target equals the {name} of the purge's session header; use another {name}"));
+        }
+    }
+    Ok("a value P1 writes itself (a time, a count, or a hash) equals a target value; keeping other positions does not change it".to_owned())
 }
 
 /// The `purge` claim record a preview expects P1 to write: the request's

@@ -561,6 +561,130 @@ fn a_user_map_key_equal_to_the_target_still_hits() {
     assert!(!done(&purge(&mut b, &req, &j, &opts())), "a hit outside the targets stops P1");
 }
 
+/// Structured binary of the four shapes of the second recheck, ended by
+/// `0xFF` so it is never a whole `CE` value.
+fn structured(shape: &str, len: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(len + 32);
+    let mut i: u32 = 0;
+    while b.len() < len {
+        match shape {
+            "counters" => b.extend_from_slice(&(i % 100).to_le_bytes()),
+            "index" => b.extend_from_slice(&i.to_le_bytes()),
+            "strings" => {
+                b.extend_from_slice(format!("name-{i}").as_bytes());
+                b.push(0);
+            }
+            _ => {
+                let mut block = [0u8; 16];
+                block[i as usize % 16] = (i % 50) as u8 + 1;
+                b.extend_from_slice(&block);
+            }
+        }
+        i += 1;
+    }
+    b.truncate(len - 1);
+    b.push(0xFF);
+    b
+}
+
+/// A store holding structured binary (small counters, an index, a string
+/// table, sparse data; 1 KiB and 15 MiB current, 4 KiB in history): the
+/// preview proves it clean and P1 completes.
+#[test]
+fn stored_structured_binaries_do_not_stop_a_purge() {
+    let mut b = mem();
+    let x = t("x", "x-secret", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut blobs = Vec::new();
+    for shape in ["counters", "index", "strings", "sparse"] {
+        for (len, tag) in [(1 << 10, "1k"), (15 << 20, "15m"), (4 << 10, "old")] {
+            blobs.push(rec_v("o", &format!("{shape}-{tag}"), vec![("v", Value::Bytes(structured(shape, len)))], "bin"));
+        }
+    }
+    let mut first: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w))];
+    first.extend(blobs.iter().map(|r| ("o", r.id.as_str(), Some(r))));
+    write(&mut b, "S", &first, &["S", "T"], None);
+    let later: Vec<Record> = blobs.iter().filter(|r| r.id.ends_with("-old")).map(|r| rec_v("o", &r.id, vec![("v", s("later"))], "later")).collect();
+    let edits: Vec<(&str, &str, Option<&Record>)> = later.iter().map(|r| ("o", r.id.as_str(), Some(r))).collect();
+    write(&mut b, "T", &edits, &[], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    assert!(pv.hits.is_empty() && pv.unproven.is_empty() && pv.refusal.is_none(), "{:?} {:?} {:?}", pv.hits, pv.unproven, pv.refusal);
+    let out = purge(&mut b, &req, &j, &opts());
+    assert!(done(&out), "{out:?}");
+}
+
+/// A value too costly to scan is a hit the preview cannot prove clean, not
+/// a failed preview: kept by the owner, the purge completes.
+#[test]
+fn a_value_too_costly_to_scan_can_be_kept_and_the_purge_completes() {
+    let mut b = mem();
+    let x = t("x", "x-secret", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut dense = Vec::new();
+    while dense.len() < (1 << 20) - 7 {
+        dense.extend_from_slice(&[0x05, 0x04, b'a', b'b', b'c', b'd']);
+    }
+    dense.push(0xFF);
+    let costly = rec_v("o", "costly", vec![("v", Value::Bytes(dense))], "costly");
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("o", "costly", Some(&costly))], &["S", "T"], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("the work budget does not fail the preview");
+    let at: Vec<(&str, &str)> = pv.hits.iter().map(|p| (p.table.as_str(), p.id.as_str())).collect();
+    assert_eq!(at, vec![("o", "costly")]);
+    assert_eq!(pv.unproven, pv.hits);
+    assert!(!done(&purge(&mut b, &req, &j, &opts())), "an unproven hit stops P1 like any hit");
+    let keep: BTreeSet<Position> = pv.hits.iter().cloned().collect();
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], keep);
+    let out = purge(&mut b, &req, &j, &opts());
+    assert!(done(&out), "{out:?}");
+}
+
+/// A target value equal to an engine constant P1 writes itself (`purge`,
+/// `maintenance`, the `owner` actor of the claim) purges.
+#[test]
+fn a_target_equal_to_an_engine_constant_purges() {
+    for word in ["purge", "maintenance", "owner"] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        let sysrow = report_row(plain_report(0x51), "r1");
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", &sysrow.id, Some(&sysrow))], &["S", "T"], None);
+        let vx = x.hash().expect("h");
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", vx)], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{word}: hits {:?}, refusal {:?}", pv.hits, pv.refusal);
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(done(&out), "{word}: {out:?}");
+        assert_eq!(repr(&*b.snapshot().expect("s"), &vx), Some(Repr::Masked), "{word}");
+    }
+}
+
+/// A target value equal to the acting actor id or to the purge reason is
+/// refused, and the refusal names the field and what to change.
+#[test]
+fn an_output_hit_names_the_field_and_the_remedy() {
+    for (word, header, want) in [("alice-ops", "alice-ops", ["field actor", "actor id"]), (REASON, "P", ["field deletes", "reason"])] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w))], &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, header, vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        let refusal = pv.refusal.clone().unwrap_or_default();
+        assert!(refusal.contains("purge-output-hit"), "{word}: {refusal}");
+        for w in want {
+            assert!(refusal.contains(w), "{word}: {refusal}");
+        }
+        assert!(!refusal.contains(word), "{word}: the refusal must not repeat the value");
+        let claim = purge_claim(&req, pv.plan_hash, OWN);
+        let out = apply(&mut b, &req, &pv, &claim, &j, &opts());
+        assert!(what(&out).starts_with("purge-output-hit") && what(&out).contains(want[0]), "{out:?}");
+    }
+}
+
 fn header_at(r: &dyn BackendRead, c: &Commit) -> Session {
     let v = leaf(r, "_sessions", &c.session.to_hex()).expect("header row");
     Session::from_record(&Record::decode(&r.object(&v).expect("o").expect("s").bytes).expect("rec")).expect("header")

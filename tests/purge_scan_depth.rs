@@ -29,7 +29,7 @@ use cretula::prolly;
 use cretula::record::{Field, Record};
 use cretula::replay;
 use cretula::session::{Deletion, SessionKind};
-use cretula::guard::erase::{PURGE_TARGET_REINTRODUCED, ScanCredential};
+use cretula::guard::erase::{self, PURGE_TARGET_REINTRODUCED, ScanCredential};
 use cretula::storage::mem::MemBackend;
 use cretula::storage::{Backend, BackendRead, BackendTxn, Durability, LocalChange, ObjKind, ReadStore, RewriteState, SpaceBudget, WriteClass};
 use cretula::systables::SystemRecord;
@@ -554,6 +554,55 @@ fn preview_and_erase_gate_catch_h1_h2_h3_h5_probes() {
     }
     trash::erase_gate(&*snap, &[other("ok-01", Value::Bytes(lead_01), "g1"), other("ok-64k", deep_rand64k, "g2")], None)
         .expect("clean binary and deep 64k pass erase_gate");
+}
+
+/// 1 MiB of `05 04 "abcd"`: more hash work than the budget allows.
+fn too_costly_blob() -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 << 20);
+    while v.len() < (1 << 20) - 7 {
+        v.extend_from_slice(&[0x05, 0x04, b'a', b'b', b'c', b'd']);
+    }
+    v.push(0xFF);
+    v
+}
+
+/// A value the scan cannot finish within its work budget does not stop the
+/// preview: it is a hit the scan cannot prove clean, listed in `hits` and
+/// `unproven`, current or old. The write gate refuses it with a readable
+/// `Limit`.
+#[test]
+fn a_value_too_costly_to_scan_is_an_unproven_hit_not_a_failed_preview() {
+    let costly = other("costly", Value::Bytes(too_costly_blob()), "c");
+    let old = other("old-costly", Value::Bytes(too_costly_blob()), "c-old");
+    let mut b = store(std::slice::from_ref(&costly), std::slice::from_ref(&old));
+    let pv = trash::preview_purge(&b, &request(&b), &J).expect("the preview does not fail on the work budget");
+    let ids: BTreeSet<&str> = pv.hits.iter().map(|p| p.id.as_str()).collect();
+    let unproven: BTreeSet<&str> = pv.unproven.iter().map(|p| p.id.as_str()).collect();
+    let expected: BTreeSet<&str> = ["costly", "old-costly"].into_iter().collect();
+    assert_eq!(ids, expected, "{:?}", pv.hits);
+    assert_eq!(unproven, expected, "{:?}", pv.unproven);
+
+    // Kept by the owner: no hit left, nothing unproven.
+    let mut req = request(&b);
+    req.keep = pv.hits.iter().cloned().collect();
+    let pv = trash::preview_purge(&b, &req, &J).expect("preview with keep");
+    assert!(pv.hits.is_empty() && pv.unproven.is_empty(), "{:?} {:?}", pv.hits, pv.unproven);
+    assert_eq!(pv.kept.len(), 2, "{:?}", pv.kept);
+
+    let cred = ScanCredential::new(Hash([0x47; 32]), [0x48; 32], &[target_row()], &["name".to_owned()], BTreeSet::new()).expect("cred");
+    {
+        let mut m = b.maintain().expect("maintain");
+        let mut txn = m.begin(WriteClass::Remedy, SpaceBudget::new(1 << 30)).expect("begin");
+        let purge_id = txn.put_object(ObjKind::BLOB, &cred.encode().expect("encode cred")).expect("put cred");
+        txn.set_local(LocalChange::SetRewrite(RewriteState::Masked { purge_id, plan_hash: cred.plan_hash })).expect("set local");
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let snap = b.snapshot().expect("snapshot");
+    let e = trash::erase_gate(&*snap, &[other("new-costly", Value::Bytes(too_costly_blob()), "w")], None)
+        .expect_err("the write gate fails closed");
+    assert!(matches!(&e, Error::Limit { what, .. } if *what == erase::GATE_WORK), "{e:?}");
+    assert!(e.to_string().contains("finish the purge"), "{e}");
 }
 
 /// Hydrogen recheck H3: a map key after the first, or after the header of
