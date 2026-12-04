@@ -887,9 +887,10 @@ pub struct PurgeCall {
     /// This call committed a transaction of the purge: P1 or the change to
     /// `Rewriting`.
     pub store: bool,
-    /// This call wrote the purge's new file (`.rewrite-pending`) and
-    /// renamed it over the store file; with `renamed` false the file it
-    /// wrote, if any, was not renamed.
+    /// This call wrote the purge's new file and synced it. `renamed`
+    /// says whether that file was also renamed over the store file.
+    /// A Git check that refuses the rename after the sync leaves this
+    /// true and `renamed` false: the pending file stays.
     pub rewritten: bool,
     /// This call, or the locked recovery of its open or maintenance
     /// session, renamed a rewrite over the store file.
@@ -2784,7 +2785,7 @@ fn finish(
         Ok(rep) => {
             call.rewritten = true;
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(rep.head);
             Ok(PurgeProgress::Done {
                 purge_id,
                 generation: rep.generation,
@@ -2792,11 +2793,20 @@ fn finish(
                 after: None,
             })
         }
-        Err(e) if git.is_some_and(|g| g.drifted.get()) => halted(phase, e, wrote),
-        Err(e) => match after_rename(e, call, true) {
-            Ok(r) => r.map_err(GitPurgeStop::Purge),
-            Err(e) => pending(phase, PendingCause::of(e), wrote),
-        },
+        Err(e) => {
+            // The candidate was synced before the Git gate refused the
+            // rename. The error itself is unchanged.
+            if m.rewrite_kept_candidate() {
+                call.rewritten = true;
+            }
+            if git.is_some_and(|g| g.drifted.get()) {
+                return halted(phase, e, wrote);
+            }
+            match after_rename(e, call, true) {
+                Ok(r) => r.map_err(GitPurgeStop::Purge),
+                Err(e) => pending(phase, PendingCause::of(e), wrote),
+            }
+        }
     }
 }
 
@@ -3380,9 +3390,12 @@ fn git_recover(
     let mut check = || gate.source();
     let mut bound_gate = crate::storage::BoundGate::new(&mut check);
     match m.adopt_bound_pending(&mut bound_gate) {
-        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation })) => {
+        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head })) => {
+            let Some(head) = head else {
+                return Some(Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into()));
+            };
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(head);
             Some(Ok(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
         }
         Ok(_) => match m.candidate_kept() {
@@ -3410,13 +3423,44 @@ fn adopted_done<V: crate::storage::vfs::Vfs>(
     call: &mut PurgeCall,
 ) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
     match b.recovered() {
-        Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation }) => {
-            // The locked recovery of this call renamed it.
+        Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head }) => {
+            // The locked recovery of this call renamed it. The head is the
+            // one that rename checked, not a later sample of the file.
             call.renamed = true;
+            let Some(head) = head else {
+                return Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into());
+            };
             let s = b.snapshot()?;
-            call.head = Some(s.head());
-            let none = s.local().rewrite == RewriteState::None;
-            Ok(none.then_some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
+            if s.local().rewrite == RewriteState::None {
+                call.head = Some(head);
+                Ok(Some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
+            } else {
+                call.head = Some(s.head());
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// [`adopted_done`] while a maintenance session still borrows the backend.
+/// The session's own recovery is what renamed the file.
+#[cfg(feature = "admin")]
+fn adopted_done_session(m: &dyn Maintenance, call: &mut PurgeCall) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
+    match m.last_recovered() {
+        Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head }) => {
+            call.renamed = true;
+            let Some(head) = head else {
+                return Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into());
+            };
+            let s = m.snapshot()?;
+            if s.local().rewrite == RewriteState::None {
+                call.head = Some(head);
+                Ok(Some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
+            } else {
+                call.head = Some(s.head());
+                Ok(None)
+            }
         }
         _ => Ok(None),
     }
@@ -3493,6 +3537,13 @@ fn resume_opened<V: crate::storage::vfs::Vfs>(
         Ok(m) => m,
         Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())),
     };
+    // This session may have renamed a candidate that appeared after the
+    // previous maintenance released its locks. Report that before reading
+    // `RewriteState`: the rename clears it, and confirming evidence alone
+    // would say this call wrote nothing.
+    if let Some(done) = adopted_done_session(&*m, call)? {
+        return Ok(done);
+    }
     {
         let s = m.snapshot()?;
         match (&s.local().rewrite, recovery) {

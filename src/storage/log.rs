@@ -127,6 +127,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -557,6 +558,9 @@ pub struct LogBackend<V: Vfs = OsVfs> {
     /// every pending file; it renames one only through
     /// `Maintenance::adopt_bound_pending`, behind the Git check.
     git_resume: bool,
+    /// The last rewrite wrote and synced its candidate, then kept that
+    /// file because the Git gate refused the rename.
+    wrote_candidate: AtomicBool,
 }
 
 /// What a recovery under the writer lock and the exclusive open lock did
@@ -569,6 +573,11 @@ pub struct Recovered {
     pub purge_id: Option<Hash>,
     /// Generation of the file in force afterwards.
     pub generation: u64,
+    /// Head the renamed purge rewrite commits, transaction included.
+    /// `Some` when a purge rewrite was renamed (`purge_id` is `Some`).
+    /// After a durable rename the file read back is checked against it.
+    /// `None` when a pending file that was not a purge rewrite was removed.
+    pub head: Option<Head>,
 }
 
 /// The error a recovery gives when something failed after it renamed a
@@ -994,6 +1003,7 @@ impl PreparedCheckBase {
             adopted: Mutex::new(None),
             expect: None,
             git_resume: false,
+            wrote_candidate: AtomicBool::new(false),
         })
     }
 }
@@ -1157,6 +1167,7 @@ impl<V: Vfs> LogBackend<V> {
             adopted: Mutex::new(None),
             expect,
             git_resume,
+            wrote_candidate: AtomicBool::new(false),
         };
         let mut slot = None;
         // A rewrite left by a crash is finished only under both locks.
@@ -1621,7 +1632,7 @@ impl<V: Vfs> LogBackend<V> {
                 }
                 PendingAction::Leave | PendingAction::Nothing => false,
             };
-            let r = removed.then_some(Recovered { purge_id: None, generation });
+            let r = removed.then_some(Recovered { purge_id: None, generation, head: None });
             if let Some(r) = r {
                 self.note_recovered(r);
             }
@@ -1684,6 +1695,7 @@ impl<V: Vfs> LogBackend<V> {
         let r = Recovered {
             purge_id: Some(purge_id),
             generation,
+            head: Some(p.head),
         };
         let renamed = Some(RenamedRewrite {
             purge_id,
@@ -1849,6 +1861,7 @@ impl<V: Vfs> LogBackend<V> {
     }
 
     fn rewrite_now(&self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: Option<&mut dyn FnMut() -> Result<()>>) -> Result<RewriteReport> {
+        self.wrote_candidate.store(false, Ordering::Relaxed);
         let p = self.prepare_rewrite(plan, walker, gate.is_some())?;
         let RewritePurpose::Purge { purge_id } = plan.purpose else {
             return self.publish_rewrite(&p, &mut |_| {}, gate);
@@ -1877,7 +1890,12 @@ impl<V: Vfs> LogBackend<V> {
                     head: p.head,
                     local_hash: p.local_hash,
                 };
-                Err(interrupted(Recovered { purge_id: Some(purge_id), generation }, Some(evidence), synced, e))
+                Err(interrupted(
+                    Recovered { purge_id: Some(purge_id), generation, head: Some(p.head) },
+                    Some(evidence),
+                    synced,
+                    e,
+                ))
             }
             other => other,
         }
@@ -2034,8 +2052,12 @@ impl<V: Vfs> LogBackend<V> {
             return Err(e);
         }
         // Check the Git source before the final image check and rename.
-        if let Some(gate) = gate {
-            gate()?;
+        // The candidate is already written and synced; a refusal keeps it.
+        if let Some(gate) = gate
+            && let Err(e) = gate()
+        {
+            self.wrote_candidate.store(true, Ordering::Relaxed);
+            return Err(e);
         }
         // Final check immediately before rename so an external replacement
         // during index removal or `gate` cannot overwrite `.vlog`.
@@ -2102,6 +2124,7 @@ impl<V: Vfs> LogBackend<V> {
             objects_dropped: p.dropped,
             bytes_before: p.bytes_before,
             bytes_after: p.end,
+            head: new_ix.head,
         })
     }
 
@@ -2455,6 +2478,14 @@ impl<V: Vfs> Maintenance for LogMaint<'_, V> {
         self.be.rewrite_now(plan, walker, Some(&mut || gate.check()))
     }
 
+    fn rewrite_kept_candidate(&self) -> bool {
+        self.be.wrote_candidate.load(Ordering::Relaxed)
+    }
+
+    fn last_recovered(&self) -> Option<Recovered> {
+        self.be.recovered()
+    }
+
     fn adopt_bound_pending(&mut self, gate: &mut super::BoundGate<'_>) -> Result<Option<Recovered>> {
         let mut g = self.be.live();
         self.be.resolve_pending_as(&mut g, PENDING_GIT, Some(&mut || gate.check()))
@@ -2634,6 +2665,7 @@ impl<V: Vfs> LockedStore<V> {
             adopted: Mutex::new(None),
             expect: None,
             git_resume: false,
+            wrote_candidate: AtomicBool::new(false),
         };
         match Self::settle(&be) {
             Ok(physical) => Ok(LockedStore {

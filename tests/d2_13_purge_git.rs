@@ -1291,6 +1291,29 @@ fn a_drift_after_p1_before_the_new_file_leaves_the_purge_masked() {
     finished_once(&c, &mut git, &binding, p1_head, "drift-4");
 }
 
+/// The candidate is written and synced, then the Git source check refuses
+/// the rename. The receipt says this call wrote that file (`rewritten`)
+/// and did not rename it. The pending file stays; the store file does not.
+#[test]
+fn a_git_block_after_the_candidate_is_synced_reports_the_file_written() {
+    require_git();
+    let c = Case::new("rewritten-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    let pending = c.pending().expect("the synced candidate is kept");
+    // P1 commits into the store file before the candidate is written, so that
+    // file is not the bytes from before the call. A rename would have put the
+    // candidate there and removed it. A pending file also stops every ordinary
+    // open; `source_stale` already requires generation 0.
+    let vlog = fs::read(c.dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    assert!(vlog != pending, "the store file was not replaced by the candidate");
+}
+
 /// The rename succeeded and the directory sync after it failed: renamed,
 /// unconfirmed; the Git resume with the evidence only confirms that rename
 /// (nothing written, no second rename).

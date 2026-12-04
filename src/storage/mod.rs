@@ -1320,6 +1320,10 @@ pub struct RewriteReport {
     pub bytes_before: u64,
     /// Size after.
     pub bytes_after: u64,
+    /// Head of the file the rewrite published, transaction included.
+    /// A log rewrite checks it against the file read back before returning
+    /// this report, so a caller does not sample the head again.
+    pub head: Head,
 }
 
 /// A purge's rewrite writes its completion mark into upper table
@@ -1659,9 +1663,28 @@ pub trait Maintenance {
     /// new file is written and synced and the file in force checked to be
     /// the one it copies; `gate` (the Git source check) runs immediately
     /// before the rename. An error of `gate` renames nothing and returns as
-    /// it is, the complete new file left as the pending file.
+    /// it is, the complete new file left as the pending file. On a log
+    /// store that file was synced first: [`Self::rewrite_kept_candidate`]
+    /// is then true.
     #[doc(hidden)]
     fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut BoundGate<'_>) -> Result<RewriteReport>;
+    /// Whether the last [`Self::rewrite_bound`] of this session wrote and
+    /// synced the new file and then kept it, because `gate` refused the
+    /// rename. False when the rewrite did not get that far. A memory
+    /// backend runs `gate` before it changes anything, so this stays false.
+    #[doc(hidden)]
+    fn rewrite_kept_candidate(&self) -> bool {
+        false
+    }
+    /// The purge rewrite a locked recovery of this session renamed into
+    /// place, head included, when that recovery has run. `None` when this
+    /// session renamed nothing. A caller still holding the session reads it
+    /// here: the session borrows the backend, so the backend method is not
+    /// reachable until the session is dropped.
+    #[doc(hidden)]
+    fn last_recovered(&self) -> Option<log::Recovered> {
+        None
+    }
     /// Under the session's locks, renames into place the complete
     /// rewrite of the Git-bound purge in progress left as the pending file:
     /// synced, its identity judged against the file in force, and `gate`

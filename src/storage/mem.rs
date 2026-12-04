@@ -495,6 +495,7 @@ impl MemMaint<'_> {
         st.used = used;
         st.meta.generation += 1;
         let generation = st.meta.generation;
+        let published_head = st.head;
         drop(st);
         if let Some(builder) = self.shared.cfg.derived.clone() {
             self.rebuild_derived(&*builder)?;
@@ -506,6 +507,7 @@ impl MemMaint<'_> {
             objects_dropped: before_count.saturating_sub(kept),
             bytes_before,
             bytes_after,
+            head: published_head,
         })
     }
 }

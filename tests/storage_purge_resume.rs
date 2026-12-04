@@ -320,6 +320,18 @@ struct Plan {
     replace_after_rename: Option<Vec<u8>>,
     /// The directory sync this many syncs from now fails (0: none).
     dir_syncs_until_fail: u32,
+    /// After a pending file is renamed, fail this 1-based `ReadWrite` open
+    /// of the store file (0: none). The rewrite's own reopen is the first;
+    /// a later open is only a second sample of a file already checked.
+    fail_vlog_open_after: u32,
+    vlog_opens_after: u32,
+    /// On this 1-based successful lock of the writer lock, write
+    /// `late_pending` into place (0: none). The open does not take that
+    /// lock when no candidate is there yet; the resume's first maintenance
+    /// is 1 and the one it keeps is 2.
+    place_on_lock: u32,
+    writer_locks: u32,
+    late_pending: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// The OS file layer with the faults of a [`Plan`].
@@ -344,6 +356,7 @@ struct FaultFile {
     f: <OsVfs as Vfs>::File,
     store: bool,
     pending: bool,
+    writer_lock: bool,
     plan: Arc<Mutex<Plan>>,
 }
 
@@ -384,7 +397,18 @@ impl VfsFile for FaultFile {
         self.f.len()
     }
     fn try_lock(&self) -> io::Result<bool> {
-        self.f.try_lock()
+        let got = self.f.try_lock()?;
+        if got && self.writer_lock {
+            let mut p = self.plan.lock().expect("plan");
+            p.writer_locks += 1;
+            if p.place_on_lock > 0
+                && p.writer_locks == p.place_on_lock
+                && let Some((path, bytes)) = p.late_pending.take()
+            {
+                std::fs::write(path, bytes).expect("place the candidate as the lock is taken");
+            }
+        }
+        Ok(got)
     }
     fn try_lock_shared(&self) -> io::Result<bool> {
         self.f.try_lock_shared()
@@ -400,10 +424,22 @@ impl Vfs for Faults {
         if is_pending(path) && matches!(mode, OpenMode::CreateNew) && self.0.lock().expect("plan").refuse_new_pending {
             return Err(injected("a new rewrite"));
         }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let store = name == format!("{NAME}.vlog");
+        if store && matches!(mode, OpenMode::ReadWrite) {
+            let mut p = self.0.lock().expect("plan");
+            if p.renamed {
+                p.vlog_opens_after += 1;
+                if p.fail_vlog_open_after > 0 && p.vlog_opens_after == p.fail_vlog_open_after {
+                    return Err(injected("reading the store after the rewrite"));
+                }
+            }
+        }
         Ok(FaultFile {
             f: OsVfs.open(path, mode)?,
-            store: path.file_name().is_some_and(|n| n == format!("{NAME}.vlog").as_str()),
+            store,
             pending: is_pending(path),
+            writer_lock: name == format!("{NAME}.lock"),
             plan: self.0.clone(),
         })
     }
@@ -646,7 +682,11 @@ fn a_rename_whose_directory_sync_failed_is_not_done_and_names_the_purge() {
     let Ok(PurgeProgress::RenamedUnconfirmed { evidence, cause, renamed_now: true }) = &out else { panic!("{out:?}") };
     let evidence = *evidence;
     assert_eq!((evidence.purge_id, evidence.generation, evidence.source), (purge_id, 1, (0, evidence.head.txn - 1)), "{evidence:?}");
-    assert_eq!(recovered_in(cause), Some((Recovered { purge_id: Some(purge_id), generation: 1 }, false)), "{cause}");
+    assert_eq!(
+        recovered_in(cause),
+        Some((Recovered { purge_id: Some(purge_id), generation: 1, head: Some(evidence.head) }, false)),
+        "{cause}"
+    );
     assert!(cause.to_string().contains(&purge_id.to_hex()), "{cause}");
     let path = path_of(&d);
     let files = std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file");
@@ -1472,4 +1512,110 @@ fn a_resume_that_only_rechecks_a_rename_wrote_nothing() {
     let done = trash::purge_resume_receipt_on(Faults::default(), &path_of(&d), Some(&evidence), NOW);
     assert!(matches!(done.result, Ok(PurgeProgress::Done { wrote: false, .. })), "{done:?}");
     assert_eq!((done.call.store, done.call.renamed, done.call.head), (false, false, Some(evidence.head)));
+}
+
+/// Hides the pending rewrite and arms `vfs` to put `bytes` back when the
+/// writer lock is taken for the `lock`-th time.
+fn appear_on_lock(d: &Dir, vfs: &Faults, bytes: &[u8], lock: u32) {
+    let pending = pending_of(d);
+    assert!(std::fs::read(&pending).expect("candidate") == bytes, "the bytes are this purge's rewrite");
+    std::fs::remove_file(&pending).expect("hide the candidate until the lock");
+    vfs.set(|p| {
+        p.refuse_new_pending = true;
+        p.place_on_lock = lock;
+        p.late_pending = Some((pending, bytes.to_vec()));
+    });
+}
+
+/// The resume's kept maintenance is the one that adopts a candidate which
+/// was not on disk for the open or the maintenance before it. That adoption
+/// is this call's: `Done` with `wrote`, `renamed`, and the new file's head,
+/// with evidence and without it. A confirmation of evidence alone would
+/// report that this call wrote nothing.
+#[test]
+fn a_candidate_that_appears_as_maintenance_locks_is_reported_adopted() {
+    for with_evidence in [false, true] {
+        let d = fresh_dir(&format!("late-adopt-{with_evidence}"));
+        let (purge_id, rewrite) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("late-adopt-twin-{with_evidence}"));
+        assert_eq!(evidence.purge_id, purge_id);
+        let vfs = Faults::default();
+        // Lock 1 is the maintenance the resume drops; lock 2 is the one it keeps.
+        appear_on_lock(&d, &vfs, &rewrite, 2);
+        let old = std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file");
+        let recovery = with_evidence.then_some(evidence);
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), recovery.as_ref(), NOW);
+        let locks = vfs.0.lock().expect("plan").writer_locks;
+        assert!(
+            matches!(r.result, Ok(PurgeProgress::Done { purge_id: p, generation: 1, wrote: true, after: None }) if p == purge_id),
+            "with_evidence {with_evidence}, locks {locks}: {:?}",
+            r.result
+        );
+        assert!(r.call.renamed && !r.call.rewritten && r.call.head == Some(evidence.head), "with_evidence {with_evidence}: {:?}", r.call);
+        assert!(std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file") == rewrite, "the candidate that appeared was adopted");
+        assert!(std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file") != old);
+        finished(&d, "late-adopt");
+    }
+}
+
+/// Evidence of this purge (same store, genesis, and purge id) that differs
+/// in only `head`, `local_hash`, or `source` does not adopt the candidate,
+/// including when the candidate appears as the kept maintenance takes its
+/// lock. The pending file and the store file stay byte for byte.
+#[test]
+fn same_purge_evidence_differing_in_one_field_is_not_adopted() {
+    for (at, late) in [("head", false), ("local_hash", false), ("source", true)] {
+        let d = fresh_dir(&format!("ev-field-{at}-{late}"));
+        let (purge_id, rewrite) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("ev-field-twin-{at}-{late}"));
+        assert_eq!(evidence.purge_id, purge_id);
+        let forged = match at {
+            "head" => RenamedRewrite { head: cretula::storage::Head { commit: h(0x44), ..evidence.head }, ..evidence },
+            "local_hash" => RenamedRewrite { local_hash: h(0x55), ..evidence },
+            "source" => RenamedRewrite { source: (evidence.source.0, evidence.source.1.saturating_add(1)), ..evidence },
+            _ => unreachable!(),
+        };
+        assert_eq!((forged.store_uuid, forged.genesis, forged.purge_id), (evidence.store_uuid, evidence.genesis, evidence.purge_id));
+        let vlog = d.0.join(format!("{NAME}.vlog"));
+        let old = std::fs::read(&vlog).expect("store file");
+        let vfs = Faults::default();
+        if late {
+            appear_on_lock(&d, &vfs, &rewrite, 2);
+        } else {
+            vfs.set(|p| p.refuse_new_pending = true);
+        }
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), Some(&forged), NOW);
+        let locks = vfs.0.lock().expect("plan").writer_locks;
+        assert!(
+            matches!(&r.result, Err(PurgeStop::Refused(PurgeRefusal::RecoveryUnproven { at: got })) if *got == "candidate"),
+            "{at} late {late}, locks {locks}: {:?}",
+            r.result
+        );
+        assert!(!r.call.renamed && !r.call.rewritten, "{at}: this call adopted nothing: {:?}", r.call);
+        assert!(std::fs::read(pending_of(&d)).expect("kept") == rewrite, "{at}: the pending file is kept byte for byte");
+        assert!(std::fs::read(&vlog).expect("store file") == old, "{at}: the store file is the old one");
+        let vfs = Faults::default();
+        vfs.set(|p| p.refuse_new_pending = true);
+        let adopted = trash::purge_resume_on(vfs, &path_of(&d), Some(&evidence), NOW);
+        assert!(matches!(adopted, Ok(PurgeProgress::Done { purge_id: p, generation: 1, .. }) if p == purge_id), "{at}: {adopted:?}");
+        assert!(std::fs::read(&vlog).expect("store file") == rewrite, "{at}: the matching evidence adopts that file");
+        finished(&d, at);
+    }
+}
+
+/// The rewrite checked the new file before it returned. A read of that
+/// file failing afterwards still reports the head the check already
+/// verified: `Done` does not arrive without it.
+#[test]
+fn a_finished_rewrite_reports_its_verified_head_when_a_later_read_fails() {
+    let d = fresh_dir("head-after");
+    interrupted(&d.0, Left::Absent);
+    let vfs = Faults::default();
+    vfs.set(|p| p.fail_vlog_open_after = 2);
+    let r = trash::purge_resume_receipt_on(vfs, &path_of(&d), None, NOW);
+    assert!(matches!(r.result, Ok(PurgeProgress::Done { generation: 1, wrote: true, after: None, .. })), "{:?}", r.result);
+    let fresh = open_os(&path_of(&d)).expect("the renamed file opens").head();
+    assert_eq!(r.call.head, Some(fresh), "verified head, not a later sample: {:?}", r.call);
+    assert!(r.call.rewritten && r.call.renamed, "{:?}", r.call);
+    finished(&d, "head-after");
 }
