@@ -19,11 +19,11 @@
 //! `16 * len + 64 KiB`, and hash work (each salted digest 320 plus the
 //! bytes it hashes) up to `4 * len + 1 MiB`. A value exceeding the depth
 //! budget fails closed with [`Error::Limit`] everywhere. A value exceeding
-//! the work budget fails closed with [`Error::Limit`] when a credential is
-//! built over it and in the write gate ([`GATE_WORK`]); the residue scan of
-//! a purge lists it as a hit it cannot prove clean
-//! ([`ScanCredential::residue_fields`]), for the owner to add to the
-//! targets or keep, so no value passes unscanned.
+//! the work budget fails closed with [`Error::Limit`] in the write gate
+//! ([`GATE_WORK`]); the residue scan of a purge lists it as a hit it cannot
+//! prove clean ([`ScanCredential::residue_fields`]), for the owner to add
+//! to the targets or keep, so no value passes unscanned (see "Values the
+//! scan cannot finish").
 //!
 //! In malformed `CE` bytes, an untagged map key `varint(len) || utf8` is
 //! read at every offset where a key can start or end: right after a map or
@@ -42,13 +42,30 @@
 //! record the engine writes itself (the append-only system tables and
 //! `_reverts`), a map key that is one of the engine's fixed schema keys
 //! (the report's, and those of claim bodies, confirmations, signatures,
-//! grant limits, and seal states) when the map decodes whole, or a string
-//! value that is an engine constant (session and operation kinds, write
-//! entries, claim kinds and subject tags, verdicts and severities, the
-//! reserved actors). Keys are outside the purge and the preview lists
-//! them; a data value of a user record, a map key or constant of a user
-//! record or of a control table (`_actors`, `_guard`, `_policy`,
-//! `_schema`), and a string read from malformed bytes still hit.
+//! grant limits, and seal states) when the map decodes whole; or a code
+//! the engine fills in at a fixed place: the `kind` of a session header;
+//! an engine claim kind (`purge`, `confirm`, `retract`, `void`), a reserved
+//! actor, and the subject tag of a claim; and in a report body that
+//! decodes as a report, the op kind and entry, the verdict, the grant
+//! status, and each reason row's code and severities, export kind,
+//! unverified cause, invariant status, and disabled detector. Keys are
+//! outside the purge and the preview lists them; a data value of a user
+//! record, a map key or code word of a user record or of a control table
+//! (`_actors`, `_guard`, `_policy`, `_schema`), user-derived text in an
+//! engine record (report dimension values, actors, session scope,
+//! instruction references, claim bodies), and a string read from malformed
+//! bytes still hit.
+//!
+//! # Values the scan cannot finish
+//!
+//! Text dense in tabs (TSV and similar), 8-bit data whose bytes mostly lie
+//! in 1 to 40, and adversarial inputs can exceed the work budget from about
+//! 4 KiB on: the residue scan lists them as unproven hits and the write
+//! gate refuses them with [`Error::Limit`] of [`GATE_WORK`]. As a target,
+//! such a value is no error: its whole value and nonce are recorded and the
+//! purge masks it, but the scalars inside it that the scan does not reach
+//! within the budget are not recorded, so the write gate and later residue
+//! scans do not look for them elsewhere.
 //! The credential never holds a value or an unsalted digest; it lives in
 //! the local store only and the purge rewrite drops it with the old file.
 //!
@@ -73,13 +90,13 @@ use std::collections::BTreeSet;
 
 use super::codes::ReasonInstance;
 use super::report::{REPORT_KEYS, Report};
-use super::{CONFIRM_KEYS, Entry, OpKind, Severity, bad, ce_bytes, sha};
+use super::{CONFIRM_KEYS, OpKind, bad, ce_bytes, decode_report, sha};
 use crate::ce::{self, Value};
 use crate::digest::Hash;
 use crate::error::{Error, Result};
 use crate::evidence::RESERVED_ACTORS;
 use crate::record::{Field, Nonce, Record};
-use crate::systables::{APPEND_ONLY_TABLES, REVERTS_TABLE};
+use crate::systables::{APPEND_ONLY_TABLES, CLAIMS_TABLE, REPORTS_TABLE, REVERTS_TABLE, SESSIONS_TABLE};
 use crate::text;
 
 /// Domain of credential digests.
@@ -203,26 +220,77 @@ enum ScalarRef<'a> {
     Ref(&'a str),
     /// A key of a map that decoded whole: compared as [`ScalarRef::Str`].
     Key(&'a str),
-    /// A string read from malformed bytes: compared as [`ScalarRef::Str`],
-    /// never an engine constant.
-    Scanned(&'a str),
 }
 
-/// String values the engine writes itself at fixed places of its own
-/// records: session and operation kinds, write entries, claim kinds and
-/// subject tags, verdicts and severities, and the reserved actor codes
-/// ([`RESERVED_ACTORS`]).
-const ENGINE_VALUES: [&str; 11] = [
-    "purge", "confirm", "retract", "void", "allow", "reject", "version", "key", "claim", "batch", "change",
-];
+/// Claim kinds the engine itself states (`purge`, confirmations,
+/// retractions, void claims).
+const ENGINE_CLAIM_KINDS: [&str; 4] = ["purge", "confirm", "retract", "void"];
+/// The tags of a claim subject.
+const SUBJECT_TAGS: [&str; 5] = ["version", "key", "claim", "batch", "change"];
 
-/// Whether `s` is an engine constant value (module docs).
-fn engine_value(s: &str) -> bool {
-    ENGINE_VALUES.contains(&s)
-        || RESERVED_ACTORS.contains(&s)
-        || OpKind::of_code(s).is_some()
-        || Entry::of_code(s).is_some()
-        || Severity::of_code(s).is_some()
+/// A field value with its engine-filled code positions set to `Null`
+/// (module docs), or `None` when the field has none. In `_sessions` the
+/// `kind`; in `_claims` an engine claim `kind`, a reserved `actor`, and the
+/// subject tag; in `_reports` the codes of a body that decodes as a report.
+fn without_engine_codes(table: &str, field: &str, v: &Value) -> Option<Value> {
+    match (table, field, v) {
+        (SESSIONS_TABLE, "kind", Value::Str(s)) if OpKind::of_code(s).is_some() => Some(Value::Null),
+        (CLAIMS_TABLE, "kind", Value::Str(s)) if ENGINE_CLAIM_KINDS.contains(&s.as_str()) => Some(Value::Null),
+        (CLAIMS_TABLE, "actor", Value::Str(s)) if RESERVED_ACTORS.contains(&s.as_str()) => Some(Value::Null),
+        (CLAIMS_TABLE, "subject", Value::List(items))
+            if items.first().is_some_and(|t| matches!(t, Value::Str(s) if SUBJECT_TAGS.contains(&s.as_str()))) =>
+        {
+            let mut items = items.clone();
+            items[0] = Value::Null;
+            Some(Value::List(items))
+        }
+        (REPORTS_TABLE, "body", Value::Bytes(b)) if decode_report(b).is_ok() => {
+            let mut body = ce::decode(b).ok()?;
+            strip_report_codes(&mut body);
+            Some(body)
+        }
+        _ => None,
+    }
+}
+
+/// Sets the code positions of a decoded report to `Null`: the op kind and
+/// entry, the verdict, the grant status, each reason row's code and
+/// severities, each export row's kind, each unverified row's cause, each
+/// invariant row's status, and the disabled detector ids. Table names,
+/// dimension values, actors, and every other text stay.
+fn strip_report_codes(report: &mut Value) {
+    let null_keys = |m: &mut Vec<(String, Value)>, keys: &[&str]| {
+        for (k, x) in m.iter_mut() {
+            if keys.contains(&k.as_str()) {
+                *x = Value::Null;
+            }
+        }
+    };
+    let null_items = |rows: &mut Vec<Value>, at: &[usize]| {
+        for row in rows.iter_mut() {
+            if let Value::List(items) = row {
+                for &i in at {
+                    if let Some(x) = items.get_mut(i) {
+                        *x = Value::Null;
+                    }
+                }
+            }
+        }
+    };
+    let Value::Map(entries) = report else { return };
+    for (k, x) in entries.iter_mut() {
+        match (k.as_str(), x) {
+            ("op", Value::Map(m)) => null_keys(m, &["kind", "entry"]),
+            ("verdict", Value::Map(m)) => null_keys(m, &["kind", "severity"]),
+            ("grant", Value::Map(m)) => null_keys(m, &["status"]),
+            ("reasons", Value::List(rows)) => null_items(rows, &[0, 3, 4, 5]),
+            ("export", Value::List(rows)) => null_items(rows, &[3]),
+            ("unverified", Value::List(rows)) => null_items(rows, &[1]),
+            ("invariants", Value::List(rows)) => null_items(rows, &[1]),
+            ("disabled", Value::List(names)) => names.iter_mut().for_each(|n| *n = Value::Null),
+            _ => {}
+        }
+    }
 }
 
 /// Map keys of the engine's own system records, each fixed by the layout
@@ -639,7 +707,7 @@ where
                     {
                         if tag == ce::TAG_STR {
                             budget.hash(2, len)?;
-                            if f(ScalarRef::Scanned(text))? {
+                            if f(ScalarRef::Str(text))? {
                                 return Ok(());
                             }
                         } else {
@@ -666,7 +734,7 @@ where
                         }
                         if let Some(text) = checked_utf8(slice, &mut budget)? {
                             budget.hash(2, len)?;
-                            if f(ScalarRef::Scanned(text))? {
+                            if f(ScalarRef::Str(text))? {
                                 return Ok(());
                             }
                         }
@@ -694,7 +762,7 @@ where
                 && let Some(text) = key_text(&b[ks..ke], &mut budget)?
             {
                 budget.hash(2, klen)?;
-                if f(ScalarRef::Scanned(text))? {
+                if f(ScalarRef::Str(text))? {
                     return Ok(());
                 }
             }
@@ -719,18 +787,28 @@ fn visit_scalars<F>(v: &Value, depth: usize, f: &mut F) -> Result<()>
 where
     F: FnMut(ScalarRef<'_>) -> Result<bool>,
 {
+    visit_scalars_with(v, depth, false, f)
+}
+
+/// [`visit_scalars`]; with `partial`, malformed bytes the scan cannot
+/// finish within its work budget give the scalars read before the budget
+/// ran out instead of an error (building a credential over a target).
+fn visit_scalars_with<F>(v: &Value, depth: usize, partial: bool, f: &mut F) -> Result<()>
+where
+    F: FnMut(ScalarRef<'_>) -> Result<bool>,
+{
     match v {
         Value::Null => {}
         Value::List(_) | Value::Map(_) if depth >= ce::MAX_DEPTH => return Err(too_deep()),
         Value::List(items) => {
             for i in items {
-                visit_scalars(i, depth + 1, f)?;
+                visit_scalars_with(i, depth + 1, partial, f)?;
             }
         }
         Value::Map(entries) => {
             for (k, i) in entries {
                 let _ = f(ScalarRef::Key(k))?;
-                visit_scalars(i, depth + 1, f)?;
+                visit_scalars_with(i, depth + 1, partial, f)?;
             }
         }
         Value::Bytes(b) => {
@@ -738,16 +816,17 @@ where
             // Bytes may be a text stored as raw UTF-8, whether or not they
             // also read as an encoded value: compared as that text as well.
             if let Ok(s) = std::str::from_utf8(b) {
-                let _ = f(ScalarRef::Scanned(s))?;
+                let _ = f(ScalarRef::Str(s))?;
             }
             match ce::decode(b) {
                 Ok(inner) if depth < ce::MAX_DEPTH => {
-                    visit_scalars(&inner, depth + 1, f)?;
+                    visit_scalars_with(&inner, depth + 1, partial, f)?;
                 }
                 Ok(_) | Err(ce::Error::DepthLimit) => return Err(too_deep()),
-                Err(_) if !b.is_empty() => {
-                    scan_malformed_bytes(b, f)?;
-                }
+                Err(_) if !b.is_empty() => match scan_malformed_bytes(b, f) {
+                    Err(e) if partial && is_scan_work_limit(&e) => {}
+                    r => r?,
+                },
                 Err(_) => {}
             }
         }
@@ -806,7 +885,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
         }
-        ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) => {
             c.push(ce::TAG_STR);
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
@@ -823,7 +902,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
         }
     }
     out.push(c);
-    if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s {
+    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s {
         let n = text::normalize(t);
         if !n.is_empty() {
             let mut nc = Vec::with_capacity(1 + n.len());
@@ -855,7 +934,7 @@ fn scalar_value_digest(salt: &[u8; 32], s: ScalarRef<'_>) -> Result<Hash> {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_NUM], &vb[..vl], t.as_bytes()])
         }
-        ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) => {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_STR], &vb[..vl], t.as_bytes()])
         }
@@ -881,7 +960,10 @@ fn scalar_norm_digest(salt: &[u8; 32], text: &str) -> Option<Hash> {
 
 impl ScanCredential {
     /// A credential over `fields` of every target version in `targets`
-    /// (full records). A field a version does not have adds nothing.
+    /// (full records). A field a version does not have adds nothing. A
+    /// target value whose malformed bytes the scan cannot finish within its
+    /// work budget is no error: its whole value, nonce, and the scalars read
+    /// within the budget are recorded (module docs).
     ///
     /// # Errors
     ///
@@ -896,9 +978,9 @@ impl ScanCredential {
         };
         for rec in targets {
             for f in rec.fields.iter().filter(|f| fields.contains(&f.name)) {
-                visit_scalars(&f.value, 0, &mut |s| {
+                visit_scalars_with(&f.value, 0, true, &mut |s| {
                     c.digests.insert(scalar_value_digest(&c.salt, s)?);
-                    if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s
+                    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
                         && let Some(nd) = scalar_norm_digest(&c.salt, t)
                     {
                         c.digests.insert(nd);
@@ -915,7 +997,7 @@ impl ScanCredential {
         if self.digests.contains(&scalar_value_digest(&self.salt, s)?) {
             return Ok(true);
         }
-        if let ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) = s
+        if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
             && let Some(nd) = scalar_norm_digest(&self.salt, t)
             && self.digests.contains(&nd)
         {
@@ -980,24 +1062,37 @@ impl ScanCredential {
     fn key_position(&self, table: &str, s: ScalarRef<'_>) -> bool {
         match s {
             ScalarRef::Key(t) if engine_table(table) && engine_map_key(t) => true,
-            ScalarRef::Str(t) if engine_table(table) && engine_value(t) => true,
-            ScalarRef::Str(t) | ScalarRef::Key(t) | ScalarRef::Scanned(t) if table.starts_with('_') && !self.keys.is_empty() => {
+            ScalarRef::Str(t) | ScalarRef::Key(t) if table.starts_with('_') && !self.keys.is_empty() => {
                 self.keys.contains(&self.key_digest(t))
             }
             _ => false,
         }
     }
 
-    /// Whether field `f` of a record of `table` hits.
+    /// Whether field `f` of a record of `table` hits. The engine-filled
+    /// code positions of the field ([`without_engine_codes`]) are key
+    /// positions; a report body is still compared whole as bytes.
     fn field_hits(&self, table: &str, f: &Field) -> Result<bool> {
         let mut hit = self.hits_nonce(&f.nonce);
-        if !hit {
-            visit_scalars(&f.value, 0, &mut |s| {
-                if !hit && !self.key_position(table, s) && self.matches_scalar(s)? {
-                    hit = true;
+        if hit {
+            return Ok(true);
+        }
+        let mut visit = |s: ScalarRef<'_>| -> Result<bool> {
+            if !hit && !self.key_position(table, s) && self.matches_scalar(s)? {
+                hit = true;
+            }
+            Ok(hit)
+        };
+        match (without_engine_codes(table, &f.name, &f.value), &f.value) {
+            (Some(stripped), Value::Bytes(b)) => {
+                visit(ScalarRef::Bytes(b))?;
+                if let Ok(s) = std::str::from_utf8(b) {
+                    visit(ScalarRef::Str(s))?;
                 }
-                Ok(hit)
-            })?;
+                visit_scalars(&stripped, 1, &mut visit)?;
+            }
+            (Some(stripped), _) => visit_scalars(&stripped, 0, &mut visit)?,
+            (None, v) => visit_scalars(v, 0, &mut visit)?,
         }
         Ok(hit)
     }

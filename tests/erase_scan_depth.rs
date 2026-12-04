@@ -960,12 +960,9 @@ fn engine_schema_map_keys_are_key_positions_only_in_engine_tables() {
             let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("a user map key hits");
             assert!(reintroduced(&e), "{word} in {table}: {e:?}");
         }
-        // A string value equal to the word still hits in an engine record,
-        // unless the word is also an engine constant value (`version` is a
-        // claim subject tag).
+        // A string value equal to the word still hits in an engine record.
         let value_rec = stored("_reports", "value", map_of(vec![("note", Value::Str(key.clone()))]));
-        let want: Vec<String> = if key == "version" { vec![] } else { vec!["x".to_owned()] };
-        assert_eq!(cred.hit_fields(&value_rec).expect("scans"), want, "{word} as a value");
+        assert_eq!(cred.hit_fields(&value_rec).expect("scans"), vec!["x".to_owned()], "{word} as a value");
         // A key read from malformed bytes is no schema key: hit.
         let malformed = stored("_reports", "malformed", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Null), (key.as_str(), Value::Null)]))));
         assert_eq!(cred.hit_fields(&malformed).expect("scans"), vec!["x".to_owned()], "{word} in malformed bytes");
@@ -1077,29 +1074,73 @@ fn adversarial_blobs_fail_closed_within_two_seconds() {
     }
 }
 
-/// Engine constant values (session and claim kinds, write entries, reserved
-/// actors) are key positions in the engine's own records only.
+/// Third recheck N1: a target too costly to scan still gives a credential:
+/// its whole value and the scalars read within the budget, not the ones
+/// past it.
 #[test]
-fn engine_constant_values_are_key_positions_only_in_engine_tables() {
-    for word in ["purge", "maintenance", "owner", "allow", "Purge"] {
+fn a_target_too_costly_to_scan_still_gives_a_credential() {
+    let mut padded = Vec::new();
+    while padded.len() < 1 << 20 {
+        padded.extend_from_slice(&[0x05, 0x04, b'a', b'b', b'c', b'd']);
+    }
+    padded.extend_from_slice(&ce::encode(&Value::Str(SECRET.to_owned())).expect("enc"));
+    padded.push(0xFF);
+    let cred = credential_over(Value::Bytes(padded.clone()));
+    let copy = stored("other", "copy", Value::Bytes(padded));
+    let e = erase::write_gate(&cred, std::slice::from_ref(&copy), None).expect_err("the whole value is recorded");
+    assert!(reintroduced(&e), "{e:?}");
+    let early = stored("other", "early", Value::Str("abcd".to_owned()));
+    assert_eq!(cred.hit_fields(&early).expect("scans"), vec!["x".to_owned()], "a scalar read within the budget");
+    let late = stored("other", "late", Value::Str(SECRET.to_owned()));
+    assert!(cred.hit_fields(&late).expect("scans").is_empty(), "a scalar past the budget is not recorded (module docs)");
+}
+
+/// A one-field record of `table` that stores, its field named `field`.
+fn stored_in(table: &str, field: &str, value: Value) -> Record {
+    let rec = Record { table: table.to_owned(), id: "sys".to_owned(), fields: vec![Field { name: field.to_owned(), nonce: [0x5a; 16], value }] };
+    let bytes = rec.encode().expect("the record encodes");
+    assert_eq!(Record::decode(&bytes).expect("the record decodes"), rec);
+    rec
+}
+
+/// Engine codes are key positions only where the engine writes them: a
+/// session header's `kind`; a claim's engine `kind`, reserved `actor`, and
+/// subject tag. The same word in any other field of the same records, in
+/// a user record, or in a control table still hits.
+#[test]
+fn engine_codes_are_key_positions_only_at_their_fixed_fields() {
+    let tag_subject = |tag: &str| Value::List(vec![Value::Str(tag.to_owned()), Value::Bytes(vec![7; 32])]);
+    let cases: [(&str, &str, &str, Value); 5] = [
+        ("maintenance", "_sessions", "kind", Value::Str("maintenance".to_owned())),
+        ("purge", "_claims", "kind", Value::Str("purge".to_owned())),
+        ("Purge", "_claims", "kind", Value::Str("purge".to_owned())),
+        ("owner", "_claims", "actor", Value::Str("owner".to_owned())),
+        ("change", "_claims", "subject", tag_subject("change")),
+    ];
+    for (word, table, field, value) in cases {
         let cred = credential_over(Value::Str(word.to_owned()));
-        let value = Value::Str(word.to_lowercase());
-        for table in ["_claims", "_sessions", "_reports"] {
-            let rec = stored(table, "sys", value.clone());
-            assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{word} in {table}");
-            let rec = stored(table, "sys-bytes", bytes_of(&Value::List(vec![value.clone()])));
-            assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{word} in {table} bytes");
-        }
-        for table in ["other", "_policy", "_guard"] {
-            let rec = stored(table, "user", value.clone());
-            assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{word} in {table}");
+        let at_code = stored_in(table, field, value.clone());
+        assert!(cred.hit_fields(&at_code).expect("scans").is_empty(), "{word} at {table}.{field}");
+        let lower = Value::Str(word.to_lowercase());
+        let hit = vec!["x".to_owned()];
+        for (t, f, v) in [
+            (table, "x", lower.clone()),
+            ("_sessions", "scope", lower.clone()),
+            ("_sessions", "instruction_ref", lower.clone()),
+            ("_claims", "body", Value::Map(vec![("reason".to_owned(), lower.clone())])),
+            ("other", field, value.clone()),
+            ("_policy", field, value.clone()),
+        ] {
+            let rec = stored_in(t, f, v);
+            let want: Vec<String> = if f == "x" { hit.clone() } else { vec![f.to_owned()] };
+            assert_eq!(cred.hit_fields(&rec).expect("scans"), want, "{word} at {t}.{f}");
         }
         // Raw bytes holding the word, and the word read from malformed bytes, still hit.
-        let raw = stored("_claims", "raw", Value::Bytes(word.to_lowercase().into_bytes()));
-        assert_eq!(cred.hit_fields(&raw).expect("scans"), vec!["x".to_owned()], "{word} as raw bytes");
-        let mut malformed = ce::encode(&value).expect("enc");
+        let raw = stored_in(table, field, Value::Bytes(word.to_lowercase().into_bytes()));
+        assert_eq!(cred.hit_fields(&raw).expect("scans"), vec![field.to_owned()], "{word} as raw bytes");
+        let mut malformed = ce::encode(&lower).expect("enc");
         malformed.push(0xFF);
-        let rec = stored("_claims", "malformed", Value::Bytes(malformed));
-        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{word} in malformed bytes");
+        let rec = stored_in(table, field, Value::Bytes(malformed));
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec![field.to_owned()], "{word} in malformed bytes");
     }
 }

@@ -680,9 +680,9 @@ pub struct PurgePreview {
     /// Positions holding a target value or nonce that are neither targets
     /// nor on the keep list: add them to the targets or keep them.
     pub hits: Vec<Position>,
-    /// The hits the scan could not prove clean within its work budget
-    /// (a value too costly to scan, not a value known to hold a target):
-    /// like any hit, add them to the targets or keep them.
+    /// The hits the scan could not prove clean within its work budget:
+    /// each may hold a target value. Like any hit, add them to the targets
+    /// (the purge then masks the whole version) or keep them.
     pub unproven: Vec<Position>,
     /// Hits on the keep list.
     pub kept: Vec<Position>,
