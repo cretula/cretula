@@ -2,17 +2,22 @@
 // Copyright (C) 2026 h4lo-void
 //! Verifies `docs/spec/FORMAT_INVENTORY.md` against the source tree.
 //!
-//! Checks four invariants:
-//! 1. All 21 byte formats are present in Table 1 with complete columns and valid
-//!    `file:line` source anchors.
+//! Line numbers in the document are kept as human-readable references and are
+//! not matched strictly, so unrelated edits elsewhere in `src/` do not cause
+//! false failures. Checks four invariants:
+//! 1. All 21 byte formats are present in Table 1 with complete columns,
+//!    well-formed `file:line` references to existing files, and expected anchor
+//!    tokens present in each format's source file.
 //! 2. Every module-level `MAX_*`, `*_MAX`, `*_VERSION`, `*_MINOR`, `FORMAT`,
 //!    and `IX_FORMAT` constant in the 23 serialization modules matches Table 2
-//!    one-to-one (file, line, name, value, and cross-referenced format IDs).
+//!    one-to-one by `(file, const_name)` and value, with valid Table 1 format
+//!    IDs.
 //! 3. All 15 stored public-key and signature fields (including all D2 bare-key
-//!    and signature fields) are present in Table 3 and anchored to real source
-//!    lines, and every `src/` module decoding stored keys/signatures is covered.
-//! 4. All 7 `PublicKey::is_rsa()` call sites across `src/` match Table 4
-//!    one-to-one.
+//!    and signature fields) are present in Table 3 with expected field tokens
+//!    in their source files, and every `src/` module decoding stored keys or
+//!    signatures is covered.
+//! 4. Per-file counts of `PublicKey::is_rsa()` call sites across `src/` match
+//!    Table 4 one-to-one (total 7 sites).
 
 #![forbid(unsafe_code)]
 
@@ -52,32 +57,34 @@ const SERIALIZATION_MODULES: &[&str] = &[
     "src/vtx.rs",
 ];
 
-const REQUIRED_FORMAT_IDS: &[&str] = &[
-    "proof-text",
-    "proof-bin",
-    "slice",
-    "member",
-    "recomputed",
-    "vpk-1.0",
-    "vpk-1.1",
-    "vtb1",
-    "vps1",
-    "seal",
-    "anchor",
-    "claim",
-    "batch",
-    "maint-auth",
-    "grants",
-    "guard-freeze",
-    "hold-leaf",
-    "vlog",
-    "vidx",
-    "vtx",
-    "vlz1",
+/// Required byte format IDs and an anchor token expected in each row's
+/// `Source Anchor` file (independent of line number).
+const REQUIRED_FORMAT_ANCHORS: &[(&str, &str)] = &[
+    ("proof-text", "cretula-proof 1"),
+    ("proof-bin", "pub const FORMAT: u8 = 1;"),
+    ("slice", "const KIND_SLICE: u8 = 2;"),
+    ("member", "cretula-member 1"),
+    ("recomputed", "cretula/v1/recomputed"),
+    ("vpk-1.0", "b\"VPK1\""),
+    ("vpk-1.1", "b\"VTRL\""),
+    ("vtb1", "b\"VTB1\""),
+    ("vps1", "b\"VPS1\""),
+    ("seal", "pub struct Seal"),
+    ("anchor", "pub struct AnchorStatement"),
+    ("claim", "pub struct Claim"),
+    ("batch", "pub struct Batch"),
+    ("maint-auth", "cretula/v1/maintenance-authorization"),
+    ("grants", "pub struct SignedGrant"),
+    ("guard-freeze", "pub struct FreezeRow"),
+    ("hold-leaf", "pub struct HoldLeaf"),
+    ("vlog", "b\"CRETLOG1\""),
+    ("vidx", "b\"CRETIDX1\""),
+    ("vtx", "cretula-text 1 table="),
+    ("vlz1", "b\"VLZ1\""),
 ];
 
-/// Required public-key / signature field IDs and a token expected on each row's
-/// primary `File:Line`.
+/// Required public-key / signature field IDs and a token expected in each
+/// row's referenced source file (independent of line number).
 const REQUIRED_KEY_SIG_FIELDS: &[(&str, &str)] = &[
     ("anchor.owner_keys", "owner_keys"),
     ("anchor.maintainer_keys", "maintainer_keys"),
@@ -85,8 +92,8 @@ const REQUIRED_KEY_SIG_FIELDS: &[(&str, &str)] = &[
     ("anchor.automation_keys", "automation_keys"),
     ("anchor.revoked.key", "r.key"),
     ("anchor.sigs", "self.sigs"),
-    ("actors.keys", "keys"),
-    ("actors.revoked", "revoked"),
+    ("actors.keys", "\"keys\""),
+    ("actors.revoked", "\"revoked\""),
     ("guard.freeze.sig", "pub sig:"),
     ("hold_leaf.signer", "pub signer:"),
     ("grants.sigs", "pub sigs:"),
@@ -105,8 +112,8 @@ fn read_text(rel: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
-fn read_lines(rel: &str) -> Vec<String> {
-    read_text(rel).lines().map(str::to_owned).collect()
+fn read_cached<'a>(cache: &'a mut BTreeMap<String, String>, file: &str) -> &'a str {
+    cache.entry(file.to_owned()).or_insert_with(|| read_text(file))
 }
 
 /// Splits one Markdown table row on unescaped `|`, trimming each cell.
@@ -225,21 +232,9 @@ fn extract_backtick_locations(text: &str) -> Vec<(String, usize)> {
     out
 }
 
-fn assert_valid_source_line(
-    cache: &mut BTreeMap<String, Vec<String>>,
-    file: &str,
-    line_no: usize,
-    context: &str,
-) -> String {
-    let lines = cache.entry(file.to_owned()).or_insert_with(|| read_lines(file));
-    let line = lines
-        .get(line_no - 1)
-        .unwrap_or_else(|| panic!("{context}: `{file}:{line_no}` is past EOF ({} lines)", lines.len()));
-    assert!(
-        !line.trim().is_empty(),
-        "{context}: `{file}:{line_no}` points to a blank line"
-    );
-    line.clone()
+fn assert_source_file_exists(cache: &mut BTreeMap<String, String>, file: &str, context: &str) {
+    let content = read_cached(cache, file);
+    assert!(!content.is_empty(), "{context}: `{file}` is empty");
 }
 
 fn matches_const_name(name: &str) -> bool {
@@ -301,7 +296,7 @@ fn byte_formats_table_is_complete_and_anchored() {
     let doc = read_text(INVENTORY_REL);
     let rows = parse_section_table(&doc, "## 1. Byte Formats");
     let mut cache = BTreeMap::new();
-    let mut seen_ids = BTreeSet::new();
+    let mut seen_anchors: BTreeMap<String, String> = BTreeMap::new();
 
     for (idx, row) in rows.iter().enumerate() {
         assert_eq!(
@@ -321,41 +316,58 @@ fn byte_formats_table_is_complete_and_anchored() {
         }
 
         let id = strip_code_ticks(&row[0]);
-        assert!(
-            seen_ids.insert(id.to_owned()),
-            "duplicate format ID `{id}` in Table 1"
-        );
-
         let class = row[2].as_str();
         assert!(
             class == "Verification" || class == "Storage",
             "Table 1 `{id}` has invalid Class `{class}` (expected Verification or Storage)"
         );
 
-        let anchor = parse_file_line(&row[12]).unwrap_or_else(|| {
+        let (anchor_file, _anchor_line) = parse_file_line(&row[12]).unwrap_or_else(|| {
             panic!(
                 "Table 1 `{id}` Source Anchor must be `src/...:<line>`, got `{}`",
                 row[12]
             )
         });
-        assert_valid_source_line(&mut cache, &anchor.0, anchor.1, &format!("Table 1 `{id}` anchor"));
+        assert_source_file_exists(&mut cache, &anchor_file, &format!("Table 1 `{id}` anchor"));
+        assert!(
+            seen_anchors.insert(id.to_owned(), anchor_file).is_none(),
+            "duplicate format ID `{id}` in Table 1"
+        );
 
-        // Verify every `src/...:<line>` reference mentioned anywhere in the row.
+        // Verify every `src/...:<line>` reference mentioned in the row points to an existing file.
         for cell in row {
-            for (file, line_no) in extract_backtick_locations(cell) {
-                assert_valid_source_line(&mut cache, &file, line_no, &format!("Table 1 `{id}` ref"));
+            for (file, _line_no) in extract_backtick_locations(cell) {
+                assert_source_file_exists(&mut cache, &file, &format!("Table 1 `{id}` ref"));
             }
         }
     }
 
-    let required: BTreeSet<String> = REQUIRED_FORMAT_IDS.iter().map(|s| (*s).to_owned()).collect();
-    let missing: Vec<&String> = required.difference(&seen_ids).collect();
-    let extra: Vec<&String> = seen_ids.difference(&required).collect();
+    let required_map: BTreeMap<String, &str> = REQUIRED_FORMAT_ANCHORS
+        .iter()
+        .map(|&(id, tok)| (id.to_owned(), tok))
+        .collect();
+    let required_ids: BTreeSet<&String> = required_map.keys().collect();
+    let seen_ids: BTreeSet<&String> = seen_anchors.keys().collect();
+    let missing: Vec<&&String> = required_ids.difference(&seen_ids).collect();
+    let extra: Vec<&&String> = seen_ids.difference(&required_ids).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
         "Table 1 format ID mismatch: missing={missing:?}, extra={extra:?}"
     );
-    println!("Table 1 ok: {} byte formats verified against source anchors", rows.len());
+
+    for (id, expected_token) in &required_map {
+        let file = &seen_anchors[id];
+        let src = read_cached(&mut cache, file);
+        assert!(
+            src.contains(expected_token),
+            "Table 1 `{id}` anchor file `{file}` does not contain `{expected_token}`"
+        );
+    }
+
+    println!(
+        "Table 1 ok: {} byte formats verified against source files and anchor tokens",
+        rows.len()
+    );
 }
 
 #[test]
@@ -378,22 +390,26 @@ fn serialization_constants_match_source_exactly() {
         .map(|row| strip_code_ticks(&row[0]).to_owned())
         .collect();
 
-    // Scan the 23 serialization modules.
-    let mut scanned: BTreeMap<(String, usize, String), String> = BTreeMap::new();
+    // Scan the 23 serialization modules by (file, const_name) -> value.
+    let mut scanned: BTreeMap<(String, String), String> = BTreeMap::new();
     for &module in SERIALIZATION_MODULES {
-        let lines = read_lines(module);
-        for (idx, line) in lines.iter().enumerate() {
+        let content = read_text(module);
+        for line in content.lines() {
             if let Some((name, rhs)) = parse_module_const(line)
                 && matches_const_name(&name)
             {
-                scanned.insert((module.to_owned(), idx + 1, name), rhs);
+                assert!(
+                    scanned.insert((module.to_owned(), name.clone()), rhs).is_none(),
+                    "duplicate constant `{name}` in `{module}`"
+                );
             }
         }
     }
 
-    // Parse Table 2.
+    // Parse Table 2 by (file, const_name) -> value; line numbers are reference-only.
     let rows = parse_section_table(&doc, "## 2. Serialization Constants");
-    let mut documented: BTreeMap<(String, usize, String), String> = BTreeMap::new();
+    let mut documented: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut cache = BTreeMap::new();
 
     for (idx, row) in rows.iter().enumerate() {
         assert_eq!(
@@ -403,13 +419,15 @@ fn serialization_constants_match_source_exactly() {
             idx + 1,
             row.len()
         );
-        let (file, line_no) = parse_file_line(&row[0]).unwrap_or_else(|| {
+        let (file, _line_no) = parse_file_line(&row[0]).unwrap_or_else(|| {
             panic!(
                 "Table 2 row {} File:Line must be `src/...:<line>`, got `{}`",
                 idx + 1,
                 row[0]
             )
         });
+        assert_source_file_exists(&mut cache, &file, &format!("Table 2 row {}", idx + 1));
+
         let name = strip_code_ticks(&row[1]).to_owned();
         let value = strip_code_ticks(&row[3]).to_owned();
 
@@ -419,40 +437,40 @@ fn serialization_constants_match_source_exactly() {
             let fid = strip_code_ticks(part);
             assert!(
                 format_ids.contains(fid),
-                "Table 2 `{file}:{line_no}` (`{name}`) references unknown format ID `{fid}`"
+                "Table 2 `{file}` (`{name}`) references unknown format ID `{fid}`"
             );
             ref_count += 1;
         }
-        assert!(ref_count > 0, "Table 2 `{file}:{line_no}` has no format IDs");
+        assert!(ref_count > 0, "Table 2 `{file}` (`{name}`) has no format IDs");
 
-        let key = (file.clone(), line_no, name.clone());
+        let key = (file.clone(), name.clone());
         assert!(
             documented.insert(key, value).is_none(),
-            "duplicate constant entry `{file}:{line_no}` (`{name}`) in Table 2"
+            "duplicate constant entry `{file}` (`{name}`) in Table 2"
         );
     }
 
-    let scanned_keys: BTreeSet<&(String, usize, String)> = scanned.keys().collect();
-    let doc_keys: BTreeSet<&(String, usize, String)> = documented.keys().collect();
-    let missing: Vec<&&(String, usize, String)> = scanned_keys.difference(&doc_keys).collect();
-    let extra: Vec<&&(String, usize, String)> = doc_keys.difference(&scanned_keys).collect();
+    let scanned_keys: BTreeSet<&(String, String)> = scanned.keys().collect();
+    let doc_keys: BTreeSet<&(String, String)> = documented.keys().collect();
+    let missing: Vec<&&(String, String)> = scanned_keys.difference(&doc_keys).collect();
+    let extra: Vec<&&(String, String)> = doc_keys.difference(&scanned_keys).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
         "Table 2 serialization constant mismatch:\n  missing from doc: {missing:?}\n  stale/extra in doc: {extra:?}"
     );
 
-    // Check constant RHS values match the source line.
+    // Check constant values match the source declaration (independent of line number).
     for (key, doc_val) in &documented {
         let src_val = &scanned[key];
         assert_eq!(
             doc_val, src_val,
-            "Table 2 value mismatch for `{}:{}` (`{}`): doc=`{doc_val}`, src=`{src_val}`",
-            key.0, key.1, key.2
+            "Table 2 value mismatch for `{}` (`{}`): doc=`{doc_val}`, src=`{src_val}`",
+            key.0, key.1
         );
     }
 
     println!(
-        "Table 2 ok: {} serialization constants across {} modules match source 1-to-1",
+        "Table 2 ok: {} serialization constants across {} modules match source 1-to-1 by (file, name) and value",
         documented.len(),
         SERIALIZATION_MODULES.len()
     );
@@ -463,7 +481,7 @@ fn key_and_signature_fields_table_matches_source() {
     let doc = read_text(INVENTORY_REL);
     let rows = parse_section_table(&doc, "## 3. Public Key and Signature Fields");
     let mut cache = BTreeMap::new();
-    let mut seen_fields: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut seen_fields: BTreeMap<String, String> = BTreeMap::new();
     let mut covered_files = BTreeSet::new();
 
     for (idx, row) in rows.iter().enumerate() {
@@ -484,24 +502,24 @@ fn key_and_signature_fields_table_matches_source() {
         }
 
         let field_id = strip_code_ticks(&row[0]).to_owned();
-        let (file, line_no) = parse_file_line(&row[5]).unwrap_or_else(|| {
+        let (file, _line_no) = parse_file_line(&row[5]).unwrap_or_else(|| {
             panic!(
                 "Table 3 `{field_id}` File:Line must be `src/...:<line>`, got `{}`",
                 row[5]
             )
         });
-        assert_valid_source_line(&mut cache, &file, line_no, &format!("Table 3 `{field_id}`"));
+        assert_source_file_exists(&mut cache, &file, &format!("Table 3 `{field_id}`"));
         covered_files.insert(file.clone());
 
         for cell in row {
-            for (ref_file, ref_line) in extract_backtick_locations(cell) {
-                assert_valid_source_line(&mut cache, &ref_file, ref_line, &format!("Table 3 `{field_id}` ref"));
+            for (ref_file, _ref_line) in extract_backtick_locations(cell) {
+                assert_source_file_exists(&mut cache, &ref_file, &format!("Table 3 `{field_id}` ref"));
                 covered_files.insert(ref_file);
             }
         }
 
         assert!(
-            seen_fields.insert(field_id.clone(), (file, line_no)).is_none(),
+            seen_fields.insert(field_id.clone(), file).is_none(),
             "duplicate Field ID `{field_id}` in Table 3"
         );
     }
@@ -520,11 +538,11 @@ fn key_and_signature_fields_table_matches_source() {
     );
 
     for (field_id, expected_token) in &required_map {
-        let (file, line_no) = &seen_fields[field_id];
-        let src_line = assert_valid_source_line(&mut cache, file, *line_no, field_id);
+        let file = &seen_fields[field_id];
+        let src = read_cached(&mut cache, file);
         assert!(
-            src_line.contains(expected_token),
-            "Table 3 `{field_id}` points to `{file}:{line_no}` which does not contain `{expected_token}`: {src_line}"
+            src.contains(expected_token),
+            "Table 3 `{field_id}` source file `{file}` does not contain `{expected_token}`"
         );
     }
 
@@ -536,7 +554,7 @@ fn key_and_signature_fields_table_matches_source() {
         if rel == "src/evidence/sig.rs" || rel.ends_with("_tests.rs") {
             continue;
         }
-        let content = read_text(&rel);
+        let content = read_cached(&mut cache, &rel);
         let decodes_stored_key_or_sig = content.lines().any(|line| {
             let trimmed = line.trim();
             !trimmed.starts_with("//")
@@ -565,23 +583,25 @@ fn is_rsa_call_sites_match_source_exactly() {
     let mut rs_files = Vec::new();
     collect_rs_files(&root.join("src"), &root, &mut rs_files);
 
-    let mut scanned = BTreeSet::new();
+    let mut scanned_counts: BTreeMap<String, usize> = BTreeMap::new();
     for rel in rs_files {
-        let lines = read_lines(&rel);
-        for (idx, line) in lines.iter().enumerate() {
+        let content = read_text(&rel);
+        for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
                 continue;
             }
             if trimmed.contains("is_rsa") && !trimmed.contains("fn is_rsa") {
-                scanned.insert((rel.clone(), idx + 1));
+                *scanned_counts.entry(rel.clone()).or_insert(0) += 1;
             }
         }
     }
 
     let doc = read_text(INVENTORY_REL);
     let rows = parse_section_table(&doc, "## 4. `PublicKey::is_rsa()` Call Sites");
-    let mut documented = BTreeSet::new();
+    let mut doc_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_refs = BTreeSet::new();
+    let mut cache = BTreeMap::new();
 
     for (idx, row) in rows.iter().enumerate() {
         assert_eq!(
@@ -606,26 +626,28 @@ fn is_rsa_call_sites_match_source_exactly() {
                 row[0]
             )
         });
+        assert_source_file_exists(&mut cache, &loc.0, &format!("Table 4 row {}", idx + 1));
         assert!(
-            documented.insert(loc.clone()),
-            "duplicate is_rsa call site `{}:{}` in Table 4",
+            seen_refs.insert(loc.clone()),
+            "duplicate is_rsa reference `{}:{}` in Table 4",
             loc.0,
             loc.1
         );
+        *doc_counts.entry(loc.0).or_insert(0) += 1;
     }
 
+    let total_scanned: usize = scanned_counts.values().sum();
     assert_eq!(
-        scanned.len(),
-        7,
-        "expected 7 is_rsa() call sites in src/, found {}: {scanned:?}",
-        scanned.len()
+        total_scanned, 7,
+        "expected 7 is_rsa() call sites in src/, found {total_scanned}: {scanned_counts:?}"
     );
-    let missing: Vec<&(String, usize)> = scanned.difference(&documented).collect();
-    let extra: Vec<&(String, usize)> = documented.difference(&scanned).collect();
-    assert!(
-        missing.is_empty() && extra.is_empty(),
-        "Table 4 is_rsa() call site mismatch: missing={missing:?}, extra={extra:?}"
+    assert_eq!(
+        scanned_counts, doc_counts,
+        "Table 4 per-file is_rsa() call count mismatch:\n  scanned: {scanned_counts:?}\n  doc:     {doc_counts:?}"
     );
 
-    println!("Table 4 ok: all {} PublicKey::is_rsa() call sites match source 1-to-1", documented.len());
+    println!(
+        "Table 4 ok: all {total_scanned} PublicKey::is_rsa() call sites match per-file counts across {} files",
+        doc_counts.len()
+    );
 }
