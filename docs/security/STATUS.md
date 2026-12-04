@@ -6,8 +6,8 @@ Update this page before every release. It records the state of this tree. It is 
 | --- | --- | --- |
 | No network code and no telemetry | Done | In this tree. See `FACTS.md`. |
 | No Cargo dependencies; default build forbids `unsafe` | Done | In this tree. Runtime still runs external `git`. |
-| Unix mode 0600 for new files, and tighten on a writable open | Done | In this tree (`src/fsperm.rs`, `src/storage/log.rs`). |
-| Grade stamp checked against a full regrade when this process has not accepted it | Done | In this tree (`check_stamp`). The same-process cache is a residual in `FACTS.md`, not a closed item. |
+| Unix mode 0600 for new files, and tighten on a writable open (refused for a link or a file that cannot be narrowed) | Done | In this tree (`src/fsperm.rs`, `src/storage/log.rs`). |
+| Grade stamp trusted only after this open store committed and read it back, or a full regrade matched | Done | In this tree (`check_stamp`). The in-process trust is a residual in `FACTS.md`, not a closed item. |
 | Vulnerability reporting policy | 0.2 | In this tree (`SECURITY.md`). |
 | Security facts and threat model | 0.2 | This page's companions, `FACTS.md` and `THREAT_MODEL.md`. |
 | Cryptographic inventory and the document checks | 0.2 | In this tree (`CRYPTO.md`, `tests/doc_claims.rs`, `tests/doc_crypto_inventory.rs`). |
