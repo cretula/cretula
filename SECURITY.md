@@ -28,7 +28,7 @@ Questions about licensing are not security reports. Send them to the commercial 
 
 ## What the engine does and does not do
 
-cretula checks signatures. It does not sign, and it has no private key.
+cretula checks signatures. It does not sign.
 
 It does not authenticate the caller. It does not keep a read audit of who read the store.
 
