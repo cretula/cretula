@@ -438,27 +438,32 @@ impl Frozen {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] when a part names nothing in the pack, and
-    /// [`Error::Corrupt`] when a cold block is not valid text.
+    /// Returns [`Error::Invalid`] when a part names nothing in the pack,
+    /// [`Error::Limit`] when the selected cold blocks together hold more
+    /// than a fixed multiple of the file length, and [`Error::Corrupt`] when
+    /// a cold block is not valid text.
     pub fn call_cx<'a>(&'a self, parts: &[PartKey<'_>]) -> Result<CallCx<'a>> {
-        let mut cold = Vec::with_capacity(self.frame.blocks.len());
-        for _ in 0..self.frame.blocks.len() {
-            cold.push(None);
-        }
+        let mut picked = vec![false; self.frame.blocks.len()];
+        let mut total = 0u64;
+        let max = cold_raw_max(self.hold.as_slice().len());
         for part in parts {
             let Some(part_index) = self.find_part(part.table, part.partition) else {
                 return Err(Error::invalid("unknown partition"));
             };
             for (index, block) in self.frame.blocks.iter().enumerate() {
-                if block.part != part_index || block.flags & BLOCK_HOT != 0 {
+                if block.part != part_index || block.flags & BLOCK_HOT != 0 || picked[index] {
                     continue;
                 }
-                if cold[index].is_some() {
-                    continue;
+                picked[index] = true;
+                total = total.saturating_add(u64::from(block.raw_len));
+                if total > max {
+                    return Err(Error::Limit { what: "cold string blocks", max });
                 }
-                let text = decode_block(self.hold.as_slice(), block)?;
-                cold[index] = Some(text);
             }
+        }
+        let mut cold = Vec::with_capacity(self.frame.blocks.len());
+        for (block, &load) in self.frame.blocks.iter().zip(&picked) {
+            cold.push(if load { Some(decode_block(self.hold.as_slice(), block)?) } else { None });
         }
         Ok(CallCx { pack: self, cold })
     }
@@ -728,7 +733,7 @@ impl<'a> RecordRef<'a> {
         if !self.pack.frame.has_proof {
             return Ok(None);
         }
-        let mut cache = Vec::new();
+        let mut cache = ProofCache::default();
         let hash = recompute_row(
             &mut ProofCx {
                 file: self.pack.file(),
@@ -1154,8 +1159,9 @@ impl<'a> ProofRef<'a> {
     pub fn fields(&self) -> Result<Vec<ProofField<'a>>> {
         let mut reader = Reader::new(self.bytes);
         let _hash = reader.take(32)?;
-        let count = reader.u32()?;
-        let mut out = Vec::with_capacity(count as usize);
+        let count = reader.u32()? as usize;
+        reader.fits(count, 8 + 16)?;
+        let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let kind = reader.u8()?;
             let _pad = reader.take(3)?;
@@ -1503,8 +1509,7 @@ fn frame_of(file: &[u8], dirs: &[DirEntry], generation: u64, root: Hash, profile
     let parts = parse_parts(file, section(dirs, SEC_PART)?)?;
     let blocks = parse_blocks(file, section(dirs, SEC_STRB)?)?;
     let tables = parse_tables(file, section(dirs, SEC_RECS)?, &names)?;
-    parse_hash(file, section(dirs, SEC_HIDX)?, &tables)?;
-    let tables = attach_slots(file, section(dirs, SEC_HIDX)?, tables)?;
+    let tables = parse_hash(file, section(dirs, SEC_HIDX)?, tables)?;
     let max_rows = tables.iter().map(|table| table.rows.len()).max().unwrap_or(0);
     let bundles = match optional(dirs, SEC_BNDL)? {
         Some(sec) => parse_bundles(file, sec, &tables, names.len())?,
@@ -1590,6 +1595,7 @@ fn parse_names(file: &[u8], dir: &DirEntry) -> Result<Vec<NameSpan>> {
     if count > MAX_ROWS {
         return Err(Error::Limit { what: "pack names", max: MAX_ROWS as u64 });
     }
+    reader.fits(count, 4)?;
     let mut names = Vec::with_capacity(count);
     for _ in 0..count {
         let len = reader.u32()? as usize;
@@ -1607,6 +1613,7 @@ fn parse_names(file: &[u8], dir: &DirEntry) -> Result<Vec<NameSpan>> {
 fn parse_parts(file: &[u8], dir: &DirEntry) -> Result<Vec<PartRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 8)?;
     let mut parts = Vec::with_capacity(count);
     for _ in 0..count {
         parts.push(PartRec {
@@ -1624,6 +1631,7 @@ fn parse_blocks(file: &[u8], dir: &DirEntry) -> Result<Vec<BlockMeta>> {
     if count > MAX_ROWS {
         return Err(Error::Limit { what: "string blocks", max: MAX_ROWS as u64 });
     }
+    reader.fits(count, 16)?;
     let mut blocks = Vec::with_capacity(count);
     for _ in 0..count {
         let part = reader.u32()?;
@@ -1654,13 +1662,28 @@ fn parse_tables(file: &[u8], dir: &DirEntry, _names: &[NameSpan]) -> Result<Vec<
     }
     let id_blob = reader.u32()? as usize;
     let body_blob = reader.u32()? as usize;
+    reader.fits(table_count, 12)?;
     let mut tables = Vec::with_capacity(table_count);
+    let mut total_rows = 0usize;
     for _ in 0..table_count {
         let name = reader.u32()?;
         let row_count = reader.u32()? as usize;
         let rows_off = reader.u32()? as usize;
         if row_count > MAX_ROWS {
             return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
+        }
+        // Tables may not share row entries: all of them together must fit.
+        total_rows = total_rows.saturating_add(row_count);
+        if total_rows.saturating_mul(24) > bytes.len() {
+            return Err(corrupt("truncated header"));
+        }
+        let rows_fit = row_count == 0
+            || row_count
+                .checked_mul(24)
+                .and_then(|need| rows_off.checked_add(need))
+                .is_some_and(|end| end <= bytes.len());
+        if !rows_fit {
+            return Err(corrupt("truncated header"));
         }
         let mut rows = Vec::with_capacity(row_count);
         let mut cursor = rows_off;
@@ -1692,17 +1715,21 @@ fn parse_tables(file: &[u8], dir: &DirEntry, _names: &[NameSpan]) -> Result<Vec<
     Ok(tables)
 }
 
-fn parse_hash(file: &[u8], dir: &DirEntry, tables: &[TableRec]) -> Result<()> {
+/// Checks the hash section and attaches each table's slots in one pass.
+/// A capacity must match the table's rows before its slots are reserved.
+fn parse_hash(file: &[u8], dir: &DirEntry, mut tables: Vec<TableRec>) -> Result<Vec<TableRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
     if count != tables.len() {
         return Err(corrupt("hash table count"));
     }
-    for table in tables {
+    for table in &mut tables {
         let capacity = reader.u32()? as usize;
         if capacity != slot_capacity(table.rows.len()) {
             return Err(corrupt("hash table capacity"));
         }
+        reader.fits(capacity, 4)?;
+        let mut slots = Vec::with_capacity(capacity);
         let mut filled = 0usize;
         for _ in 0..capacity {
             let slot = reader.u32()?;
@@ -1712,26 +1739,14 @@ fn parse_hash(file: &[u8], dir: &DirEntry, tables: &[TableRec]) -> Result<()> {
                     return Err(corrupt("hash slot is outside the table"));
                 }
             }
+            slots.push(slot);
         }
         if filled != table.rows.len() {
             return Err(corrupt("hash table occupancy"));
         }
-    }
-    reader.finish()?;
-    Ok(())
-}
-
-fn attach_slots(file: &[u8], dir: &DirEntry, mut tables: Vec<TableRec>) -> Result<Vec<TableRec>> {
-    let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
-    let _count = reader.u32()?;
-    for table in &mut tables {
-        let capacity = reader.u32()? as usize;
-        let mut slots = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            slots.push(reader.u32()?);
-        }
         table.slots = slots;
     }
+    reader.finish()?;
     Ok(tables)
 }
 
@@ -1743,6 +1758,7 @@ fn parse_bundles(
 ) -> Result<Vec<BundleRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut bundles = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1755,11 +1771,13 @@ fn parse_bundles(
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 8)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1774,6 +1792,7 @@ fn parse_bundles(
             if item_count > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(item_count, 12)?;
             let mut items = Vec::with_capacity(item_count);
             for _ in 0..item_count {
                 let table = reader.u32()?;
@@ -1801,6 +1820,7 @@ fn parse_bundles(
 fn parse_letters(file: &[u8], dir: &DirEntry) -> Result<Vec<LetterRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 4 + 676 * 4)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1817,6 +1837,7 @@ fn parse_letters(file: &[u8], dir: &DirEntry) -> Result<Vec<LetterRec>> {
 fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut pools = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1829,11 +1850,13 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 16)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1848,6 +1871,7 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
             if n > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(n, 16)?;
             let mut entries = Vec::with_capacity(n);
             let mut prev = 0u64;
             for _ in 0..n {
@@ -1874,10 +1898,12 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
 fn parse_tries(file: &[u8], dir: &DirEntry) -> Result<Vec<TrieRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 8)?;
     let mut tries = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
         let node_count = reader.u32()? as usize;
+        reader.fits(node_count, 11 * 4)?;
         let mut nodes = Vec::with_capacity(node_count);
         for _ in 0..node_count {
             let mut child = [EMPTY; 10];
@@ -1895,6 +1921,7 @@ fn parse_tries(file: &[u8], dir: &DirEntry) -> Result<Vec<TrieRec>> {
 fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<GroupRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut groups = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1907,11 +1934,13 @@ fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<Grou
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 8)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1925,6 +1954,7 @@ fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<Grou
             if n > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(n, 4)?;
             let mut rows = Vec::with_capacity(n);
             for _ in 0..n {
                 let row = reader.u32()?;
@@ -1948,6 +1978,7 @@ fn parse_proof_index(file: &[u8], dir: &DirEntry, rows: usize) -> Result<Vec<u32
     if count != rows + 1 {
         return Err(corrupt("proof count"));
     }
+    reader.fits(count, 4)?;
     let mut offs = Vec::with_capacity(count);
     for _ in 0..count {
         let rel = reader.u32()? as usize;
@@ -1960,7 +1991,24 @@ fn parse_proof_index(file: &[u8], dir: &DirEntry, rows: usize) -> Result<Vec<u32
     Ok(offs)
 }
 
+/// Refuses a pack whose compressed hot blocks together would decode past
+/// [`HOT_RAW_MAX`] or [`HOT_RAW_RATIO`] times the file, before any is decoded.
+fn check_hot_raw(file_len: usize, blocks: &[BlockMeta]) -> Result<()> {
+    let max = HOT_RAW_MAX.min((file_len as u64).saturating_mul(HOT_RAW_RATIO));
+    let mut total = 0u64;
+    for block in blocks {
+        if block.flags & BLOCK_HOT != 0 && block.flags & BLOCK_COMPRESSED != 0 {
+            total = total.saturating_add(u64::from(block.raw_len));
+            if total > max {
+                return Err(Error::Limit { what: "hot string blocks", max });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn materialize_static(file: &'static [u8], blocks: &[BlockMeta]) -> Result<Vec<HotStr>> {
+    check_hot_raw(file.len(), blocks)?;
     let mut hot = Vec::with_capacity(blocks.len());
     for block in blocks {
         if block.flags & BLOCK_HOT == 0 {
@@ -1979,6 +2027,7 @@ fn materialize_static(file: &'static [u8], blocks: &[BlockMeta]) -> Result<Vec<H
 }
 
 fn materialize_owned(file: &[u8], blocks: &[BlockMeta]) -> Result<Vec<HotStr>> {
+    check_hot_raw(file.len(), blocks)?;
     let mut hot = Vec::with_capacity(blocks.len());
     for block in blocks {
         if block.flags & BLOCK_HOT == 0 {
@@ -1999,6 +2048,9 @@ fn block_bytes<'a>(file: &'a [u8], block: &BlockMeta) -> Result<&'a [u8]> {
 fn decode_block(file: &[u8], block: &BlockMeta) -> Result<Box<str>> {
     let stored = block_bytes(file, block)?;
     let raw = if block.flags & BLOCK_COMPRESSED != 0 {
+        if u64::from(block.raw_len) > BLOCK_RAW_MAX {
+            return Err(Error::Limit { what: "string block", max: BLOCK_RAW_MAX });
+        }
         vlz::decompress(stored, block.raw_len as usize).map_err(|_| corrupt("string block compression"))?
     } else {
         if stored.len() != block.raw_len as usize {
@@ -2287,7 +2339,36 @@ struct ProofCx<'a> {
     file: &'a [u8],
     frame: &'a Frame,
     hot: &'a [HotStr],
-    cache: &'a mut Vec<Option<Box<str>>>,
+    cache: &'a mut ProofCache,
+}
+
+/// State shared by one proof pass: the cold blocks decoded so far and the
+/// bytes they hold, and every byte copied out of the file for hashing.
+#[derive(Default)]
+struct ProofCache {
+    blocks: Vec<Option<Box<str>>>,
+    total: u64,
+    copied: u64,
+}
+
+impl ProofCache {
+    /// Counts `len` more bytes copied out of a file of `file_len` bytes.
+    /// Many references may name the same text, so the copies, not the
+    /// file, are what this bounds.
+    fn charge(&mut self, file_len: usize, len: usize) -> Result<()> {
+        let max = (file_len as u64).saturating_mul(PROOF_COPY_RATIO);
+        let copied = self.copied.saturating_add(len as u64);
+        if copied > max {
+            return Err(Error::Limit { what: "proof copies", max });
+        }
+        self.copied = copied;
+        Ok(())
+    }
+}
+
+/// Most cold text one call context or one proof pass may decode for `file_len`.
+fn cold_raw_max(file_len: usize) -> u64 {
+    (file_len as u64).saturating_mul(COLD_RAW_RATIO)
 }
 
 struct LeafIn {
@@ -2324,29 +2405,26 @@ fn selftest_pair(pack: &Frozen) -> Result<([u8; 32], [u8; 32])> {
     if gets > MAX_ROWS {
         return Err(Error::Limit { what: "selftest", max: MAX_ROWS as u64 });
     }
+    // One cache for every query: a block is decoded once, and the cold and
+    // copy totals cover the whole self-test, repeated queries included.
+    let mut cache = ProofCache::default();
     for _ in 0..gets {
         let table = read_lp(&mut reader)?;
         let id = read_lp(&mut reader)?;
         let Some(rec) = pack.get(&table, &id)? else {
             return Err(tampered("selftest"));
         };
-        let hash = match rec.record_hash()? {
-            Some(hash) => hash,
-            None => {
-                let mut cache = Vec::new();
-                recompute_row(
-                    &mut ProofCx {
-                        file: pack.file(),
-                        frame: &pack.frame,
-                        hot: &pack.hot,
-                        cache: &mut cache,
-                    },
-                    rec.table,
-                    rec.row,
-                    false,
-                )?
-            }
-        };
+        let hash = recompute_row(
+            &mut ProofCx {
+                file: pack.file(),
+                frame: &pack.frame,
+                hot: &pack.hot,
+                cache: &mut cache,
+            },
+            rec.table,
+            rec.row,
+            pack.frame.has_proof,
+        )?;
         transcript.push(b'G');
         transcript.extend(table.as_bytes());
         transcript.push(0);
@@ -2446,7 +2524,7 @@ fn read_lp(reader: &mut Reader<'_>) -> Result<String> {
 }
 
 fn verify_roots(file: &[u8], frame: &Frame, hot: &[HotStr]) -> Result<()> {
-    let mut cache = Vec::new();
+    let mut cache = ProofCache::default();
     let mut pairs = Vec::new();
     for (table_index, table) in frame.tables.iter().enumerate() {
         if table.rows.is_empty() {
@@ -2465,11 +2543,14 @@ fn verify_roots(file: &[u8], frame: &Frame, hot: &[HotStr]) -> Result<()> {
                 row_index,
                 true,
             )?;
-            let id = id_text(file, &table.rows[row_index])?.as_bytes().to_vec();
-            entries.push((id, hash));
+            let id = id_text(file, &table.rows[row_index])?;
+            cache.charge(file.len(), id.len())?;
+            entries.push((id.as_bytes().to_vec(), hash));
         }
         let root = prolly_root(&entries)?;
-        let name = name_at(file, &frame.names, table.name)?.to_owned();
+        let name = name_at(file, &frame.names, table.name)?;
+        cache.charge(file.len(), name.len())?;
+        let name = name.to_owned();
         pairs.push((name, root));
     }
     if db_root_of(&pairs)? != frame.root {
@@ -2481,12 +2562,14 @@ fn verify_roots(file: &[u8], frame: &Frame, hot: &[HotStr]) -> Result<()> {
 fn recompute_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, check_proof: bool) -> Result<Hash> {
     let table = cx.frame.tables.get(table_index).ok_or(corrupt("row is missing"))?;
     let row = table.rows.get(row_index).ok_or(corrupt("row is missing"))?;
-    let table_name = name_at(cx.file, &cx.frame.names, table.name)?.to_owned();
-    let id = id_text(cx.file, row)?.to_owned();
+    let table_name = name_at(cx.file, &cx.frame.names, table.name)?;
+    let id = id_text(cx.file, row)?;
     let masked = row.masked;
     let start = row.body_off as usize;
     let end = start + row.body_len as usize;
-    let body = cx.file.get(start..end).ok_or(corrupt("record body is outside the pack"))?.to_vec();
+    let body = cx.file.get(start..end).ok_or(corrupt("record body is outside the pack"))?;
+    cx.cache.charge(cx.file.len(), table_name.len() + id.len() + body.len())?;
+    let (table_name, id, body) = (table_name.to_owned(), id.to_owned(), body.to_vec());
     let mut reader = Reader::new(&body);
     let count = reader.u32()? as usize;
     if count > 10_000 {
@@ -2495,7 +2578,9 @@ fn recompute_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, che
     let mut leaves = Vec::with_capacity(count);
     for _ in 0..count {
         let name_id = reader.u32()?;
-        let name = name_at(cx.file, &cx.frame.names, name_id)?.to_owned();
+        let name = name_at(cx.file, &cx.frame.names, name_id)?;
+        cx.cache.charge(cx.file.len(), name.len())?;
+        let name = name.to_owned();
         if masked {
             let bytes = reader.take(32)?;
             let mut commitment = [0u8; 32];
@@ -2634,7 +2719,10 @@ fn raw_to_ce(cx: &mut ProofCx<'_>, value: RawValue<'_>, depth: usize) -> Result<
         RawValue::Num(at) => ce::Value::Num(string_at(cx, at)?),
         RawValue::Str(at) => ce::Value::Str(string_at(cx, at)?),
         RawValue::Ref(at) => ce::Value::Ref(string_at(cx, at)?),
-        RawValue::Bytes(bytes) => ce::Value::Bytes(bytes.to_vec()),
+        RawValue::Bytes(bytes) => {
+            cx.cache.charge(cx.file.len(), bytes.len())?;
+            ce::Value::Bytes(bytes.to_vec())
+        }
         RawValue::List { body, .. } => {
             let mut reader = Reader::new(body);
             let mut items = Vec::new();
@@ -2649,7 +2737,9 @@ fn raw_to_ce(cx: &mut ProofCx<'_>, value: RawValue<'_>, depth: usize) -> Result<
             let mut pairs = Vec::new();
             while reader.rest() > 0 {
                 let name_id = reader.u32()?;
-                let name = name_at(cx.file, &cx.frame.names, name_id)?.to_owned();
+                let name = name_at(cx.file, &cx.frame.names, name_id)?;
+                cx.cache.charge(cx.file.len(), name.len())?;
+                let name = name.to_owned();
                 let (child, _) = read_value(&mut reader, depth + 1)?;
                 pairs.push((name, raw_to_ce(cx, child, depth + 1)?));
             }
@@ -2659,6 +2749,7 @@ fn raw_to_ce(cx: &mut ProofCx<'_>, value: RawValue<'_>, depth: usize) -> Result<
 }
 
 fn string_at(cx: &mut ProofCx<'_>, at: StrAt) -> Result<String> {
+    cx.cache.charge(cx.file.len(), at.len as usize)?;
     let index = at.block as usize;
     let block = *cx
         .frame
@@ -2683,14 +2774,20 @@ fn string_at(cx: &mut ProofCx<'_>, at: StrAt) -> Result<String> {
         };
         return Ok(piece(text, at.off, at.len)?.to_owned());
     }
-    if cx.cache.len() != cx.frame.blocks.len() {
+    if cx.cache.blocks.len() != cx.frame.blocks.len() {
         let count = cx.frame.blocks.len();
-        cx.cache.resize_with(count, || None);
+        cx.cache.blocks.resize_with(count, || None);
     }
-    if cx.cache[index].is_none() {
-        cx.cache[index] = Some(decode_block(cx.file, &block)?);
+    if cx.cache.blocks[index].is_none() {
+        let max = cold_raw_max(cx.file.len());
+        let total = cx.cache.total.saturating_add(u64::from(block.raw_len));
+        if total > max {
+            return Err(Error::Limit { what: "cold string blocks", max });
+        }
+        cx.cache.blocks[index] = Some(decode_block(cx.file, &block)?);
+        cx.cache.total = total;
     }
-    let text = cx.cache[index].as_deref().ok_or(corrupt("string block"))?;
+    let text = cx.cache.blocks[index].as_deref().ok_or(corrupt("string block"))?;
     Ok(piece(text, at.off, at.len)?.to_owned())
 }
 
@@ -3099,7 +3196,9 @@ pub struct BoundRelease {
 ///
 /// # Errors
 ///
-/// [`Error::Limit`] when `SLCW` is over the fixture cap.
+/// [`Error::Limit`] when `SLCW` is over the fixture cap, `REQM` is over
+/// `REQM_MAX`, or rebuilding the rows would decode or copy more than a
+/// fixed multiple of the file.
 /// [`Error::Invalid`] when the caller's profile, a column, a cut, or a kept
 /// row does not match the file.
 /// [`Error::Tampered`] when a nonce, a hash, a profile, or the cross-partition
@@ -3111,6 +3210,9 @@ pub fn bind_release(file: &[u8], candidate: &Candidate, trusted: &crate::frozen_
     let slcw_len = payload_len(candidate, SEC_SLCW)?;
     if slcw_len > crate::frozen_profile::SLCW_MAX {
         return Err(Error::Limit { what: "slcw", max: crate::frozen_profile::SLCW_MAX });
+    }
+    if payload_len(candidate, SEC_REQM)? > REQM_MAX {
+        return Err(Error::Limit { what: "reqm", max: REQM_MAX });
     }
     let reported = crate::frozen_profile::ReleaseProfile::from_ce(section_bytes(file, candidate, SEC_REQM)?)?;
     if reported.profile_hash()? != candidate.profile_hash() {
@@ -3184,8 +3286,7 @@ fn packed_rows(file: &[u8], candidate: &Candidate) -> Result<Vec<crate::frozen_p
     let parts = parse_parts(file, section(&dirs, SEC_PART)?)?;
     let blocks = parse_blocks(file, section(&dirs, SEC_STRB)?)?;
     let tables = parse_tables(file, section(&dirs, SEC_RECS)?, &names)?;
-    parse_hash(file, section(&dirs, SEC_HIDX)?, &tables)?;
-    let tables = attach_slots(file, section(&dirs, SEC_HIDX)?, tables)?;
+    let tables = parse_hash(file, section(&dirs, SEC_HIDX)?, tables)?;
     probe_identity(file, &tables)?;
     let total_rows: usize = tables.iter().map(|table| table.rows.len()).sum();
     let proof = parse_proof_index(file, section(&dirs, SEC_PROOF)?, total_rows)?;
@@ -3208,11 +3309,13 @@ fn packed_rows(file: &[u8], candidate: &Candidate) -> Result<Vec<crate::frozen_p
         selftest_len: 0,
     };
     let hot = materialize_owned(file, &frame.blocks)?;
-    let mut cache = Vec::new();
+    let mut cache = ProofCache::default();
     let mut cx = ProofCx { file, frame: &frame, hot: &hot, cache: &mut cache };
     let mut rows = Vec::new();
     for table_index in 0..cx.frame.tables.len() {
-        let table_name = name_at(cx.file, &cx.frame.names, cx.frame.tables[table_index].name)?.to_owned();
+        let table_name = name_at(cx.file, &cx.frame.names, cx.frame.tables[table_index].name)?;
+        cx.cache.charge(cx.file.len(), table_name.len())?;
+        let table_name = table_name.to_owned();
         let row_count = cx.frame.tables[table_index].rows.len();
         for row_index in 0..row_count {
             rows.push(packed_row(&mut cx, table_index, row_index, &table_name)?);
@@ -3244,17 +3347,22 @@ struct BodyField {
 
 #[cfg(feature = "frozen")]
 fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_name: &str) -> Result<crate::frozen_profile::PackedRow> {
+    // Every row keeps its own copy of the table name.
+    cx.cache.charge(cx.file.len(), table_name.len())?;
     let (id, masked, body) = {
         let row = &cx.frame.tables[table_index].rows[row_index];
-        let id = id_text(cx.file, row)?.to_owned();
+        let id = id_text(cx.file, row)?;
         let start = row.body_off as usize;
         let end = start + row.body_len as usize;
-        let body = cx.file.get(start..end).ok_or(corrupt("record body is outside the pack"))?.to_vec();
-        (id, row.masked, body)
+        let body = cx.file.get(start..end).ok_or(corrupt("record body is outside the pack"))?;
+        cx.cache.charge(cx.file.len(), id.len() + body.len())?;
+        (id.to_owned(), row.masked, body.to_vec())
     };
-    let body_fields = body_fields(cx, &body, masked)?;
+    let mut body_fields = body_fields(cx, &body, masked)?;
     let index = global_row(cx.frame, table_index, row_index);
-    let proof = proof_slice(cx.file, &cx.frame.proof, index)?.to_vec();
+    let proof = proof_slice(cx.file, &cx.frame.proof, index)?;
+    cx.cache.charge(cx.file.len(), proof.len())?;
+    let proof = proof.to_vec();
     let mut reader = Reader::new(&proof);
     let _stored = reader.take(32)?;
     let count = reader.u32()? as usize;
@@ -3267,7 +3375,9 @@ fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_
         let kind = reader.u8()?;
         let _pad = reader.take(3)?;
         let name_id = reader.u32()?;
-        let name = name_at(cx.file, &cx.frame.names, name_id)?.to_owned();
+        let name = name_at(cx.file, &cx.frame.names, name_id)?;
+        cx.cache.charge(cx.file.len(), name.len())?;
+        let name = name.to_owned();
         if kind == 0 {
             if masked {
                 return Err(corrupt("proof field kind"));
@@ -3275,14 +3385,15 @@ fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_
             let nonce_bytes = reader.take(16)?;
             let mut proof_nonce = [0u8; 16];
             proof_nonce.copy_from_slice(nonce_bytes);
-            let body = body_fields.get(body_at).ok_or(corrupt("proof kept field"))?;
+            let body = body_fields.get_mut(body_at).ok_or(corrupt("proof kept field"))?;
             if body.name_id != name_id {
                 return Err(corrupt("proof kept field"));
             }
             if body.nonce != proof_nonce {
                 return Err(tampered("nonce"));
             }
-            let ce = body.ce.clone();
+            // The value was charged when it was read; move it, do not copy it.
+            let ce = std::mem::take(&mut body.ce);
             let commitment = vcommit_of(&proof_nonce, &ce);
             fields.push(crate::frozen_profile::PackedField {
                 name,
