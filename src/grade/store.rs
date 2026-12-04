@@ -48,7 +48,7 @@ use crate::record::Record;
 use crate::rules::{Outcome, Policy, View};
 use crate::storage::{
     BackendRead, BackendTxn, DerivedBuilder, EmitKv, KeyRange, Kv, ObjKind, Repr, ScanStep, StepId, UpperKind,
-    UpperTable,
+    UpperTable, ViewOrigin,
 };
 use crate::systables::{self, parse_hex};
 
@@ -519,13 +519,14 @@ fn grade_store_parts(
 }
 
 /// Grades the head of `r` from the objects alone (no stored row, tag, or
-/// cache is read): the same result [`maintain`] stores.
+/// cache is read, and the anchor chain is followed through commits, not the
+/// derived history index): the same result [`maintain`] stores.
 ///
 /// # Errors
 ///
 /// I/O and damage.
 pub fn grade_head(r: &dyn BackendRead) -> Result<GradeState> {
-    grade_store(r, &Options::default(), head_anchor(r, None, true)?, false)
+    grade_store(r, &Options::default(), head_anchor(r, None, false)?, false)
 }
 
 /// [`super::why`] at the head of `r`.
@@ -541,7 +542,7 @@ pub fn why_at_head(r: &dyn BackendRead, table: &str, id: &str) -> Result<Option<
     let snap = load_snap(r, &head.db_root, None, 1)?;
     let holds = crate::replay::held_versions(r)?;
     let seen = seen_of(r, &snap, &holds, false)?;
-    let anchor = head_anchor(r, None, true)?;
+    let anchor = head_anchor(r, None, false)?;
     let view = trust_view(&snap, anchor.as_ref());
     super::why(&snap, view.as_ref(), &holds, &seen, head.time_ms, table, id)
 }
@@ -676,7 +677,7 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
                     super::inc::Done::Written(m) => {
                         record(m);
                         if let Some(s) = read_stamp(&*txn)? {
-                            note_checked(&*txn, &s);
+                            note_written(&*txn, &s);
                         }
                         return Ok(());
                     }
@@ -719,7 +720,7 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
         txn.kv_del(GRADE, k)?;
         writes += 1;
     }
-    note_checked(&*txn, &g.stamp);
+    note_written(&*txn, &g.stamp);
     record(Maintained {
         path: Path::Full(reason),
         status: g.stamp.status,
@@ -815,6 +816,9 @@ fn tagged(r: &dyn BackendRead, tag: &str, keep: &mut dyn FnMut(&[u8]) -> bool) -
 
 /// Every `(table, id)` with tag `tag` at the head, sorted.
 ///
+/// It reads the table as the store file holds it: someone who can write
+/// the file can change the answer. The gate does not rely on it.
+///
 /// # Errors
 ///
 /// I/O, damage, or an unregistered table.
@@ -824,6 +828,9 @@ pub fn ids(r: &dyn BackendRead, tag: &str) -> Result<Vec<(String, String)>> {
 
 /// Every `(table, id)` whose current status of an `ns` key is `status`, with
 /// the deciding claim's `valid_ms` in `[from_ms, until_ms)`, sorted.
+///
+/// It reads the table as the store file holds it: someone who can write
+/// the file can change the answer. The gate does not rely on it.
 ///
 /// # Errors
 ///
@@ -1084,38 +1091,72 @@ pub(crate) fn stored_row(r: &dyn BackendRead, table: &str, id: &str) -> Result<O
     r.kv_get(GRADE, &super::row_key(table, id))?.map(|v| decode_row(&v)).transpose()
 }
 
-/// Stamps, with the id of their store, of tables this process wrote or
-/// found equal to a full regrade: what a reader that acts on grades (the
-/// gate) may take from the file. Nothing the file holds is trusted across
-/// processes: anyone who can write it can write a stamp and its rows. The
-/// latest few are kept.
-static CHECKED: Mutex<Vec<Hash>> = Mutex::new(Vec::new());
+/// Tables a reader that acts on grades (the gate) may take from the file,
+/// each as `(open, stamp)`: the open store ([`ViewOrigin::open`], unique in
+/// the process, so two stores never share an entry whatever their id) and
+/// the digest of the stamp. An entry is made only from a committed state:
+/// a commit of this open that returned success and whose stamp reads back
+/// ([`check_stamp`]), or a table found equal to a full regrade. Nothing the
+/// file holds is trusted across processes: anyone who can write it can
+/// write a stamp and its rows. The latest few are kept.
+///
+/// The entries belong to the process, not to the process id: a child made by
+/// `fork` inherits them with the memory, and a store handle it shares with
+/// its parent keeps the parent's trust. After a `fork`, open the store again
+/// in the child (a new open has a new number and trusts nothing).
+static CHECKED: Mutex<Vec<(u64, Hash)>> = Mutex::new(Vec::new());
 
-/// Stamps [`CHECKED`] keeps.
+/// Stamps maintenance wrote in a transaction not known to be committed:
+/// `(open, transaction, stamp)`. Trusted inside that transaction only (its
+/// own writes); a later view whose committed state that transaction's
+/// commit made moves the entry to [`CHECKED`]. Like [`CHECKED`] it is not tied
+/// to the process id: after a `fork`, open the store again.
+static WRITTEN: Mutex<Vec<(u64, u64, Hash)>> = Mutex::new(Vec::new());
+
+/// Entries [`CHECKED`] and [`WRITTEN`] keep.
 const CHECKED_KEEP: usize = 16;
 
-fn checked_key(r: &dyn BackendRead, stamp: &Stamp) -> Hash {
-    let mut bytes = r.store_uuid().unwrap_or([0; 16]).to_vec();
-    bytes.extend_from_slice(&stamp.encode());
-    Hash(crate::hash::sha256::sha256(&bytes))
+fn stamp_digest(stamp: &Stamp) -> Hash {
+    Hash(crate::hash::sha256::sha256(&stamp.encode()))
 }
 
-fn note_checked(r: &dyn BackendRead, stamp: &Stamp) {
-    let k = checked_key(r, stamp);
-    if let Ok(mut c) = CHECKED.lock() {
-        c.retain(|x| *x != k);
+fn keep<T: PartialEq>(list: &Mutex<Vec<T>>, entry: T) {
+    if let Ok(mut c) = list.lock() {
+        c.retain(|x| *x != entry);
         if c.len() >= CHECKED_KEEP {
             c.remove(0);
         }
-        c.push(k);
+        c.push(entry);
     }
 }
 
-fn is_checked(r: &dyn BackendRead, stamp: &Stamp) -> bool {
-    let k = checked_key(r, stamp);
-    CHECKED.lock().is_ok_and(|c| c.contains(&k))
+/// Maintenance wrote `stamp` in the transaction `txn`.
+fn note_written(txn: &dyn BackendRead, stamp: &Stamp) {
+    if let Some(ViewOrigin { open, txn: Some(t), .. }) = txn.origin() {
+        keep(&WRITTEN, (open, t, stamp_digest(stamp)));
+    }
 }
 
+/// Whether `r` may use its stored `stamp` and rows as they are: checked
+/// for this open, written by `r` itself (an open transaction), or written
+/// by a transaction of this open whose commit made the committed state `r`
+/// reads (the read-back of that commit: then it becomes checked).
+fn is_checked(r: &dyn BackendRead, stamp: &Stamp) -> bool {
+    let Some(o) = r.origin() else { return false };
+    let d = stamp_digest(stamp);
+    if CHECKED.lock().is_ok_and(|c| c.contains(&(o.open, d))) {
+        return true;
+    }
+    let written = WRITTEN.lock().map(|w| w.iter().copied().filter(|(open, _, s)| *open == o.open && *s == d).map(|(_, t, _)| t).collect::<Vec<u64>>()).unwrap_or_default();
+    if o.txn.is_some_and(|t| written.contains(&t)) {
+        return true;
+    }
+    if o.committed_by.is_some_and(|t| written.contains(&t)) {
+        keep(&CHECKED, (o.open, d));
+        return true;
+    }
+    false
+}
 /// The grade table of the head as a reader that acts on grades sees it
 /// ([`check_stamp`]).
 pub(crate) enum HeadGrade {
@@ -1149,12 +1190,14 @@ impl HeadGrade {
 }
 
 /// `stamp`, read from `r`'s table, as a reader that acts on grades may use
-/// it. A table this process wrote (or already checked) is used as stored.
-/// Any other, which a process before this one or anyone who could write the
-/// file left, is checked once against a full regrade of the head (every
-/// signature checked, no cache): equal, it is used as stored; different,
-/// the regrade is used instead and the file is left as it is (the next
-/// maintenance writes the regrade).
+/// it. A table this open wrote and committed (or already checked) is used
+/// as stored ([`is_checked`]). Any other, which a process before this one,
+/// another open, or anyone who could write the file left, is checked
+/// against a full regrade of the head (every signature checked, no cache,
+/// the anchor chain walked through commits): equal, it is used as stored,
+/// and remembered when `r` is a committed state (not a transaction);
+/// different, the regrade is used instead and the file is left as it is
+/// (the next maintenance writes the regrade).
 ///
 /// # Errors
 ///
@@ -1165,7 +1208,9 @@ pub(crate) fn check_stamp(r: &dyn BackendRead, stamp: Stamp) -> Result<HeadGrade
     }
     let g = grade_head(r)?;
     if g.entries() == stored_entries(r)? {
-        note_checked(r, &stamp);
+        if let Some(ViewOrigin { open, txn: None, .. }) = r.origin() {
+            keep(&CHECKED, (open, stamp_digest(&stamp)));
+        }
         return Ok(HeadGrade::Stored(Box::new(stamp)));
     }
     Ok(HeadGrade::Fresh(Box::new(g)))
@@ -1190,6 +1235,9 @@ pub fn stored_entries(r: &dyn BackendRead) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 /// Whether `(table, id)` of the head is held or masked: it is in no level.
+///
+/// It reads the table as the store file holds it: someone who can write
+/// the file can change the answer. The gate does not rely on it.
 ///
 /// # Errors
 ///

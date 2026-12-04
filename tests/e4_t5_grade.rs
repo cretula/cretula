@@ -953,6 +953,47 @@ fn a_planted_cache_row_does_not_pass_a_forged_signature() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// H7b: an incremental step finds the records a key claim names from the
+/// grades this process holds, not from the file's `_ref:` tags: a tag
+/// someone dropped from the file does not hide the record from the step.
+#[test]
+fn an_incremental_key_claim_does_not_read_the_files_ref_tags() {
+    let _g = locked();
+    let refs = Value::Map(vec![("src".to_owned(), Value::List(vec![sv("k1")]))]);
+    let n = record("notes", "n1", vec![("_refs", refs), ("text", sv("x"))]);
+    let mut b = mem();
+    {
+        let mut txn = begin(&mut b);
+        step(&mut *txn, &[session_rec(), policy_rec(&policy()), actor_rec("ada", ADA, "ed"), n], &[], NOW);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let tag = "_ref:src:k1";
+    let n1 = vec![("notes".to_owned(), "n1".to_owned())];
+    assert_eq!(grade::ids(&*b.snapshot().expect("snap"), tag).expect("ids"), n1);
+    let dead = signed(
+        claim_of("src_check", Subject::Key { ns: "src".to_owned(), key: "k1".to_owned() }, "ada", 2, vec![("result".to_owned(), sv("dead"))]),
+        ADA,
+    );
+    {
+        let mut txn = begin(&mut b);
+        // The table as the step reads it has lost the tag (a separate commit
+        // would also end the incremental base, so it is dropped here).
+        let mut k = tag_prefix(tag);
+        k.extend_from_slice(b"notes\0n1");
+        txn.kv_del(Kv::Upper(grade::GRADE_UPPER_ID), &k).expect("drop the tag");
+        assert!(grade::ids(&*txn, tag).expect("ids").is_empty(), "the table lost the tag");
+        step(&mut *txn, &[claim_rec(&dead)], &[], NOW + 1000);
+        let m = grade::last_maintained().expect("ran");
+        assert!(!m.full(), "an incremental step: {:?}", m.path);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let s = b.snapshot().expect("snap");
+    assert!(has_tag(&grade::grade_head(&*s).expect("grade"), "_ref_status:src:dead", "notes", "n1"));
+    assert_eq!(grade::ids(&*s, "_ref_status:src:dead").expect("ids"), n1, "the step regraded n1");
+}
+
 // ---------------------------------------------------------------- publish ticket
 
 fn rec_of(table: &str, id: &str, fields: Vec<(&str, Value)>) -> Record {

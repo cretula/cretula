@@ -3301,6 +3301,85 @@ mod formal {
         Ok((TreeRows { tables }, kept))
     }
 
+    #[cfg(all(test, unix))]
+    #[allow(clippy::expect_used)]
+    mod scratch_tests {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::Ordering;
+
+        use super::*;
+
+        fn mode(p: &std::path::Path) -> u32 {
+            std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        }
+
+        /// Puts a link to `victim` at each of the next temporary names of
+        /// the file `target`.
+        fn take_the_next_names(target: &std::path::Path, victim: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let name = target.file_name().expect("name");
+            let first = FLOOR_TMP.load(Ordering::Relaxed);
+            (first..first + 256)
+                .map(|n| {
+                    let mut tmp = std::ffi::OsString::from(".");
+                    tmp.push(name);
+                    tmp.push(format!(".tmp-{}-{n}", std::process::id()));
+                    let at = target.with_file_name(tmp);
+                    symlink(victim, &at).expect("link");
+                    at
+                })
+                .collect()
+        }
+
+        fn is_taken(r: Result<()>) -> bool {
+            matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        }
+
+        /// The temporary files of the floor and of the line file, and the
+        /// floor lock: a symbolic link put at a name beforehand is neither
+        /// followed nor written through (the victim keeps its bytes), and
+        /// what is made is the owner's alone.
+        #[test]
+        fn the_floor_files_never_use_a_path_taken_beforehand() {
+            let dir = std::env::temp_dir().join(format!("cretula-floor-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::fsperm::create_private_dir(&dir).expect("dir");
+            let victim = dir.join("victim");
+            std::fs::write(&victim, b"someone's file").expect("victim");
+            let floor = dir.join("floor");
+            let no_floor = TrustFloor { anchor: None, release: None };
+            let line_hash = Hash([1; 32]);
+
+            let links = take_the_next_names(&floor, &victim);
+            assert!(is_taken(write_floor(&floor, &no_floor, &line_hash)), "the floor temporary");
+            assert!(!floor.exists());
+            let line = line_file(&floor).expect("line file");
+            let line_links = take_the_next_names(&line, &victim);
+            assert!(is_taken(write_line_bytes(&floor, b"line")), "the line temporary");
+            assert!(!line.exists());
+            assert_eq!(std::fs::read(&victim).expect("victim"), b"someone's file", "nothing written through a link");
+            for at in links.iter().chain(&line_links) {
+                std::fs::remove_file(at).expect("unlink");
+            }
+
+            write_floor(&floor, &no_floor, &line_hash).expect("floor");
+            write_line_bytes(&floor, b"line").expect("line");
+            assert_eq!(mode(&floor), 0o600);
+            assert_eq!(mode(&line), 0o600);
+
+            let mut lock_name = floor.file_name().expect("name").to_os_string();
+            lock_name.push(".lock");
+            let lock = floor.with_file_name(lock_name);
+            symlink(&victim, &lock).expect("link");
+            assert!(matches!(FloorLock::take(&floor), Err(Error::Busy { .. })), "a link at the lock name");
+            assert_eq!(std::fs::read(&victim).expect("victim"), b"someone's file");
+            std::fs::remove_file(&lock).expect("unlink");
+            let taken = FloorLock::take(&floor).expect("lock");
+            assert_eq!(mode(&lock), 0o600);
+            taken.release().expect("release");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use std::collections::HashMap;

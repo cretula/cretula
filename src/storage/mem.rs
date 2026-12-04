@@ -109,6 +109,10 @@ impl State {
 struct Shared {
     cfg: BackendConfig,
     state: Mutex<State>,
+    /// This store, unique in the process ([`super::ViewOrigin::open`]).
+    open: u64,
+    /// The commits made on it ([`super::ViewOrigin::committed_by`]).
+    committed: super::Committed,
 }
 
 impl Shared {
@@ -167,6 +171,7 @@ impl Shared {
             used: st.used,
             open: true,
             maintenance,
+            serial: super::next_origin(),
         })
     }
 }
@@ -238,6 +243,8 @@ impl MemStore {
             shared: Arc::new(Shared {
                 cfg,
                 state: Mutex::new(state),
+                open: super::next_origin(),
+                committed: super::Committed::default(),
             }),
         })
     }
@@ -616,6 +623,15 @@ impl BackendRead for MemSnap {
     fn store_uuid(&self) -> Option<[u8; 16]> {
         Some(self.shared.cfg.store_uuid)
     }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        let generation = self.shared.lock().meta.generation;
+        Some(super::ViewOrigin {
+            open: self.shared.open,
+            txn: None,
+            committed_by: self.shared.committed.by((generation, self.txn)),
+        })
+    }
 }
 
 impl BackendSnap for MemSnap {}
@@ -636,6 +652,8 @@ struct MemTxn<'a> {
     used: u64,
     open: bool,
     maintenance: bool,
+    /// This transaction ([`super::ViewOrigin::txn`]).
+    serial: u64,
 }
 
 fn view_in(objects: &BTreeMap<Hash, ObjVersion>, shared: &Shared, base_txn: u64, h: &Hash) -> Option<ObjVersion> {
@@ -802,6 +820,14 @@ impl BackendRead for MemTxn<'_> {
 
     fn store_uuid(&self) -> Option<[u8; 16]> {
         Some(self.shared.cfg.store_uuid)
+    }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        Some(super::ViewOrigin {
+            open: self.shared.open,
+            txn: Some(self.serial),
+            committed_by: self.shared.committed.by((self.identity.generation, self.identity.txn)),
+        })
     }
 }
 
@@ -1039,6 +1065,7 @@ impl BackendTxn for MemTxn<'_> {
         st.head = published;
         st.txn = txn;
         st.used += self.spent;
+        shared.committed.note((st.meta.generation, txn), self.serial);
         if !self.maintenance {
             st.writer = false;
         }

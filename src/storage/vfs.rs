@@ -61,8 +61,9 @@ pub trait Vfs: Send + Sync + 'static {
     /// Makes creates, renames, and removes in `dir` durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// Takes the group and other permissions off the existing file `path`
-    /// when it is the current user's (a writable open of a store made with
-    /// wider permissions). A missing file is no error. The default does
+    /// (a writable open of a store made with wider permissions). A missing
+    /// file is no error; one that is not a regular file (a symbolic link is
+    /// never followed) or whose mode cannot be changed is. The default does
     /// nothing: a file system without permissions.
     fn tighten(&self, path: &Path) -> io::Result<()> {
         let _ = path;

@@ -210,6 +210,10 @@ struct Shared<V: Vfs> {
     name: String,
     cfg: BackendConfig,
     candidate: bool,
+    /// This open, unique in the process ([`super::ViewOrigin::open`]).
+    open: u64,
+    /// The commits this open made ([`super::ViewOrigin::committed_by`]).
+    committed: super::Committed,
 }
 
 struct Live<V: Vfs> {
@@ -240,6 +244,20 @@ impl<V: Vfs> Shared<V> {
 
     fn limits(&self, local: &LocalState) -> SpaceLimits {
         local.limits.unwrap_or(self.cfg.limits)
+    }
+
+    /// A writable open takes the group and other permissions off the log,
+    /// the index, and every file a rewrite or a create leaves beside them (a
+    /// store made by 0.1.0 or with a wide umask), before a pending rewrite
+    /// can be renamed over the log. A file that is not a regular file (a
+    /// symbolic link is never followed) or whose mode cannot be changed
+    /// (another account's) fails the open. A read-only open
+    /// ([`open_snapshot`]) never changes them.
+    fn tighten_files(&self) -> Result<()> {
+        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING] {
+            self.vfs.tighten(&self.path(ext))?;
+        }
+        Ok(())
     }
 
     fn exists(&self, ext: &str) -> Result<bool> {
@@ -972,7 +990,7 @@ impl PreparedCheckBase {
     fn shared(image: Arc<Vec<u8>>, boundary: usize, name: &str, cfg: BackendConfig) -> Result<Shared<CandidateVfs>> {
         let dir = PathBuf::from("/ci");
         let vfs = CandidateVfs::new(dir.join(format!("{name}.{VLOG}")), image, boundary)?;
-        Ok(Shared { vfs, dir, name: name.to_owned(), cfg, candidate: true })
+        Ok(Shared { vfs, dir, name: name.to_owned(), cfg, candidate: true, open: super::next_origin(), committed: super::Committed::default() })
     }
 
     pub(crate) fn genesis(&self) -> Hash {
@@ -1021,6 +1039,8 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         let open_lock = sh.vfs.open(&sh.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
@@ -1115,6 +1135,8 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !sh.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
@@ -1138,6 +1160,8 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !sh.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
@@ -1146,13 +1170,7 @@ impl<V: Vfs> LogBackend<V> {
     }
 
     fn open_shared(shared: Arc<Shared<V>>, repair: bool, expect: Option<RenamedRewrite>, git_resume: bool) -> Result<Self> {
-        // A writable open takes the group and other permissions off the
-        // current user's log and index (a store made by 0.1.0 or with a
-        // wide umask); a failure is the open's error. A read-only open
-        // ([`open_snapshot`]) never changes them.
-        for ext in [VLOG, VIDX] {
-            shared.vfs.tighten(&shared.path(ext))?;
-        }
+        shared.tighten_files()?;
         let mode = if repair { OpenMode::Create } else { OpenMode::ReadWrite };
         // A read or a lock may create `<name>.open`; nothing else is created
         // without repair.
@@ -1792,6 +1810,7 @@ impl<V: Vfs> LogBackend<V> {
             budget,
             spent: 0,
             maintenance,
+            serial: super::next_origin(),
             #[cfg(feature = "fault-injection")]
             locked_at: None,
         }
@@ -2664,10 +2683,13 @@ impl<V: Vfs> LockedStore<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !shared.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
         }
+        shared.tighten_files()?;
         let open_lock = shared.vfs.open(&shared.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
             return Err(Error::Busy {
@@ -3276,6 +3298,14 @@ impl<V: Vfs> BackendRead for LogSnap<V> {
     fn file_identity(&self) -> Option<super::FileIdentity> {
         Some(super::FileIdentity { identity: identity_of(&self.ix), source: self.ix.source })
     }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        Some(super::ViewOrigin {
+            open: self.shared.open,
+            txn: None,
+            committed_by: self.shared.committed.by((self.ix.generation, self.ix.txn)),
+        })
+    }
 }
 
 impl<V: Vfs> BackendSnap for LogSnap<V> {}
@@ -3378,6 +3408,8 @@ fn open_snapshot_as<V: Vfs>(
         name: name.to_owned(),
         cfg,
         candidate: false,
+        open: super::next_origin(),
+        committed: super::Committed::default(),
     });
     let io_err = |e: io::Error| OpenSnap::Io(Error::Io(e));
     if !shared.exists(VLOG).map_err(OpenSnap::Io)? {
@@ -3480,6 +3512,10 @@ impl<V: Vfs> BackendRead for StoreSnapshot<V> {
 
     fn file_identity(&self) -> Option<super::FileIdentity> {
         self.snap.file_identity()
+    }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        self.snap.origin()
     }
 }
 
@@ -3786,6 +3822,10 @@ impl BackendRead for OsSnapshot {
     fn file_identity(&self) -> Option<super::FileIdentity> {
         self.0.file_identity()
     }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        self.0.origin()
+    }
 }
 
 impl BackendSnap for OsSnapshot {}
@@ -3904,6 +3944,8 @@ struct LogTxn<'a, V: Vfs> {
     budget: SpaceBudget,
     spent: u64,
     maintenance: bool,
+    /// This transaction ([`super::ViewOrigin::txn`]).
+    serial: u64,
     /// When [`LogBackend::begin_planned`] took the writer lock (the commit
     /// probe's in-lock phase).
     #[cfg(feature = "fault-injection")]
@@ -4177,6 +4219,15 @@ impl<V: Vfs> BackendRead for LogTxn<'_, V> {
 
     fn store_uuid(&self) -> Option<[u8; 16]> {
         Some(self.base.store_uuid)
+    }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        let sh = &self.be.shared;
+        Some(super::ViewOrigin {
+            open: sh.open,
+            txn: Some(self.serial),
+            committed_by: sh.committed.by((self.base.generation, self.base.txn)),
+        })
     }
 }
 
@@ -4490,6 +4541,7 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
         let uncertain = |_| Error::CommitUncertain { id: Box::new(id) };
         self.file.write_at(&slot_bytes(&sb), slot_offset(txn)).map_err(uncertain)?;
         self.file.sync().map_err(uncertain)?;
+        sh.committed.note((ix.generation, txn), self.serial);
         #[cfg(feature = "fault-injection")]
         LAST_COMMIT.with(|c| {
             c.set(Some(CommitProbe {

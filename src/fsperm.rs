@@ -44,31 +44,51 @@ pub(crate) fn private_options() -> OpenOptions {
 
 /// Takes the group and other permissions off the existing file `path`
 /// (Unix: 0644 becomes 0600). A missing file, or one only its owner may
-/// use already, is left as it is, and so is a file of another account
-/// (only its owner may change its mode: `chmod` refuses with
-/// `PermissionDenied`). Any other failure is an error that names the file.
-/// Elsewhere it does nothing.
+/// use already, is left as it is. A symbolic link is never followed: it,
+/// like anything else that is not a regular file, is an error. A file whose mode cannot be changed (another account's: only
+/// its owner may; a file system or a policy that refuses) is an error that
+/// names the file. The mode is changed through the file opened here, and
+/// only when it is the very file looked at (same device and inode), so a
+/// link swapped in meanwhile is not followed either. Elsewhere it does
+/// nothing.
 #[cfg_attr(not(feature = "store"), allow(dead_code))]
 pub(crate) fn tighten_private(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = match fs::metadata(path) {
-            Ok(m) => m.permissions().mode(),
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let seen = match fs::symlink_metadata(path) {
+            Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        if !seen.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file (a symbolic link?): a store file opened for writing must be one", path.display()),
+            ));
+        }
+        let mode = seen.permissions().mode();
         if mode & 0o077 == 0 {
             return Ok(());
         }
-        match fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-            Err(e) => Err(io::Error::new(
+        let refuse = |e: io::Error| {
+            io::Error::new(
                 e.kind(),
-                format!("{} could not be made private to its owner (mode {:o} to {:o}): {e}", path.display(), mode & 0o777, mode & 0o700),
-            )),
+                format!(
+                    "{} could not be made private to its owner (mode {:o} to {:o}, owner uid {}): {e}",
+                    path.display(),
+                    mode & 0o777,
+                    mode & 0o700,
+                    seen.uid()
+                ),
+            )
+        };
+        let file = File::open(path).map_err(refuse)?;
+        let opened = file.metadata().map_err(refuse)?;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(refuse(io::Error::other("the file changed while it was opened")));
         }
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o700)).map_err(refuse)
     }
     #[cfg(not(unix))]
     {
@@ -109,6 +129,36 @@ mod tests {
         tighten_private(&target).expect("tighten");
         assert_eq!(mode(&target), 0o600);
         tighten_private(&base.join("missing")).expect("missing");
+        // A symbolic link is refused, never followed: its target keeps its mode.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(tighten_private(&base.join("to-file")).expect_err("link").kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(mode(&target), 0o644);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A file whose mode this process may not change (another account's)
+    /// is an error that names it, never a silent success; its mode stays.
+    #[test]
+    fn a_file_whose_mode_cannot_be_changed_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("cretula-private-chmod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        create_private_dir(&base).expect("dir");
+        let own = base.join("own");
+        drop(create_private_file(&own).expect("own"));
+        let me = fs::metadata(&own).expect("metadata").uid();
+        let foreign = ["/etc/hosts", "/etc/passwd", "/etc/shells"].iter().map(Path::new).find(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() && m.uid() != me && m.permissions().mode() & 0o077 != 0)
+        });
+        // Root may change any mode, and there is no foreign file to try then.
+        if me != 0 {
+            let foreign = foreign.expect("a system file of another account with group or other bits");
+            let before = mode(foreign);
+            let err = tighten_private(foreign).expect_err("another account's file");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+            assert!(err.to_string().contains(&foreign.display().to_string()), "{err}");
+            assert_eq!(mode(foreign), before);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }
