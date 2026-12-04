@@ -1392,7 +1392,7 @@ fn verify_built(dir: &Path, oid: &[u8], git: &mut Git, genesis: Hash) -> std::re
     // Opened for writing (nothing is written): Windows flushes a file only
     // through a handle with write access, and a read-only handle's flush is
     // refused there.
-    fs::OpenOptions::new()
+    crate::fsperm::private_options()
         .write(true)
         .open(dir.join(format!("{STORE_NAME}.vlog")))
         .and_then(|f| f.sync_all())

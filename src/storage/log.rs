@@ -258,14 +258,16 @@ impl<V: Vfs> Shared<V> {
     }
 
     /// A writable open takes the group and other permissions off the log,
-    /// the index, and every file a rewrite or a create leaves beside them (a
-    /// store made by 0.1.0 or with a wide umask), before a pending rewrite
-    /// can be renamed over the log. A file that is not a regular file (a
-    /// symbolic link is never followed) or whose mode cannot be changed
-    /// (another account's) fails the open. A read-only open
-    /// ([`open_snapshot`]) never changes them.
+    /// the index, the two lock files, and every file a rewrite or a create
+    /// leaves beside them (a store made by 0.1.0 or with a wide umask),
+    /// before a pending rewrite can be renamed over the log. A lock file
+    /// another account may open is one it can hold locked: `flock` needs no
+    /// write access. A file that is not a regular file (a symbolic link is
+    /// never followed) or whose mode cannot be changed (another account's)
+    /// fails the open. A read-only open ([`open_snapshot`]) never changes
+    /// them.
     fn tighten_files(&self) -> Result<()> {
-        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING] {
+        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING, LOCK, OPEN] {
             self.vfs.tighten(&self.path(ext))?;
         }
         Ok(())

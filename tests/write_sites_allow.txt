@@ -1,10 +1,9 @@
 # Places in src that create a file, a directory, or a link without src/fsperm.rs.
-# One per line, tab separated: path, the exact source line (trimmed), how many lines of that file it covers, why.
+# One per line, tab separated: path, the site's whole statement (its trimmed lines from the site's line through the first ending in ; { or }, joined with one space), how many such sites of that file it covers, why.
 # tests/stage0_write_sites.rs fails on a site missing here and on an entry whose count is not the source's.
 src/dump.rs	fs::create_dir_all(p)?;	1	The dump root a caller names inside its Git working tree: the directory layout Git checks out; every dump file in it is created by create_private_file.
 src/dump.rs	fs::create_dir_all(parent)?;	1	Subdirectories of the dump tree inside the Git working tree, as above; the files are private.
 src/j1_ci.rs	fs::hard_link(self.0.0.join(format!("{STORE_NAME}.vlog")), stage.join(format!("{STORE_NAME}.vlog")))?;	1	Links the store file the engine created (0600) into the private staging directory of the publish output; a link has its target's mode.
-src/j1_ci.rs	fs::OpenOptions::new()	1	Opens the existing store file write-only to flush it (Windows flushes only through a writable handle); never creates a file.
 src/j1_ci.rs	fs::hard_link(tmp.0.join(format!("{STORE_NAME}.vlog")), out).map_err(|_| RefreshError::Publish)?;	1	Links the refreshed store file the engine created (0600) to the output name: the atomic no-overwrite step; a link has its target's mode.
 src/j1_ci.rs	use std::os::unix::fs::symlink;	1	Test only (scratch_tests): plants a symbolic link the scratch copy must refuse.
 src/j1_ci.rs	use std::os::unix::fs::{PermissionsExt, symlink};	2	Test only (land_tests, prepared_tests): plants a symbolic link the publish output and the build directory must refuse.
