@@ -332,6 +332,12 @@ struct Plan {
     place_on_lock: u32,
     writer_locks: u32,
     late_pending: Option<(PathBuf, Vec<u8>)>,
+    /// After this 1-based release of the writer lock, replace the store
+    /// file with `swap_store` (0: none). The first maintenance is 1 when
+    /// the open did not lock.
+    swap_after_unlock: u32,
+    writer_unlocks: u32,
+    swap_store: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// The OS file layer with the faults of a [`Plan`].
@@ -414,7 +420,23 @@ impl VfsFile for FaultFile {
         self.f.try_lock_shared()
     }
     fn unlock(&self) -> io::Result<()> {
-        self.f.unlock()
+        self.f.unlock()?;
+        if self.writer_lock {
+            let swap = {
+                let mut p = self.plan.lock().expect("plan");
+                p.writer_unlocks += 1;
+                if p.swap_after_unlock > 0 && p.writer_unlocks == p.swap_after_unlock {
+                    p.swap_store.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((vlog, bytes)) = swap {
+                std::fs::write(&vlog, bytes).expect("another purge finished between the locks");
+                let _ = std::fs::remove_file(vlog.with_file_name(format!("{NAME}.rewrite-pending")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1618,4 +1640,81 @@ fn a_finished_rewrite_reports_its_verified_head_when_a_later_read_fails() {
     assert_eq!(r.call.head, Some(fresh), "verified head, not a later sample: {:?}", r.call);
     assert!(r.call.rewritten && r.call.renamed, "{:?}", r.call);
     finished(&d, "head-after");
+}
+
+/// Another purge finishes in the gap after the first maintenance releases
+/// its locks and before the next one. This call must not report the earlier
+/// purge, or that purge's head, as its own `Done`.
+#[test]
+fn a_purge_finished_between_maintenance_locks_is_not_reported_as_this_one() {
+    for with_evidence in [false, true] {
+        let d = fresh_dir(&format!("between-locks-{with_evidence}"));
+        let (p1, pending) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("between-locks-twin-{with_evidence}"));
+        assert_eq!(evidence.purge_id, p1);
+        let vlog = d.0.join(format!("{NAME}.vlog"));
+        let vlog_before = std::fs::read(&vlog).expect("store before the other purge");
+        let pending_bytes = std::fs::read(pending_of(&d)).expect("candidate");
+        assert_eq!(pending_bytes, pending);
+        let done = trash::purge_resume_os(&path_of(&d), None);
+        assert!(matches!(done, Ok(PurgeProgress::Done { purge_id, generation: 1, .. }) if purge_id == p1), "{done:?}");
+        let a = rec("t", "a", vec![("name", s("ann")), ("tag", s("alpha"))]);
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open after the first purge");
+        let p2 = with_judge(|j| {
+            let req = request(&b, &a);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 2, .. })), "{out:?}");
+            cretula::storage::log::finished_purge(b.snapshot().expect("s").local()).expect("mark").0
+        });
+        assert_ne!(p2, p1);
+        let other = std::fs::read(&vlog).expect("the other purge's file");
+        drop(b);
+        std::fs::write(&vlog, &vlog_before).expect("restore the interrupted store");
+        std::fs::write(pending_of(&d), &pending_bytes).expect("restore the candidate");
+        let _ = std::fs::remove_file(d.0.join(format!("{NAME}.vidx")));
+        let _ = std::fs::remove_file(d.0.join(format!("{NAME}.vidx.tmp")));
+        std::fs::remove_file(pending_of(&d)).expect("hide the candidate until the lock");
+        let vfs = Faults::default();
+        vfs.set(|p| {
+            p.refuse_new_pending = true;
+            p.place_on_lock = 1;
+            p.late_pending = Some((pending_of(&d), pending_bytes.clone()));
+            p.swap_after_unlock = 1;
+            p.swap_store = Some((vlog.clone(), other.clone()));
+        });
+        let recovery = with_evidence.then_some(evidence);
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), recovery.as_ref(), NOW);
+        let (locks, unlocks) = {
+            let plan = vfs.0.lock().expect("plan");
+            (plan.writer_locks, plan.writer_unlocks)
+        };
+        assert_eq!(std::fs::read(&vlog).expect("store file"), other, "with_evidence {with_evidence}: locks {locks} unlocks {unlocks}");
+        assert!(
+            !matches!(r.result, Ok(PurgeProgress::Done { purge_id, .. }) if purge_id == p1),
+            "with_evidence {with_evidence}: stale purge reported: {:?}",
+            r.result
+        );
+        assert_ne!(r.call.head, Some(evidence.head), "with_evidence {with_evidence}: stale head: {:?}", r.call);
+        if with_evidence {
+            assert!(matches!(r.result, Err(PurgeStop::Refused(PurgeRefusal::RecoveryUnproven { .. }))), "{:?}", r.result);
+        } else {
+            assert!(matches!(r.result, Err(PurgeStop::Refused(PurgeRefusal::NoPurge))), "{:?}", r.result);
+        }
+    }
+}
+
+/// The new file is written and synced, then its rename fails. The receipt
+/// says this call wrote that file and did not rename it.
+#[test]
+fn a_synced_candidate_whose_rename_fails_was_written() {
+    let d = fresh_dir("rename-kept");
+    interrupted(&d.0, Left::Absent);
+    let vfs = Faults::default();
+    vfs.set(|p| p.refuse_renames = 1);
+    let r = trash::purge_resume_receipt_on(vfs, &path_of(&d), None, NOW);
+    assert!(r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    assert!(pending_of(&d).exists(), "the candidate is kept");
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
 }

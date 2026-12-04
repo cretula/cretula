@@ -558,8 +558,9 @@ pub struct LogBackend<V: Vfs = OsVfs> {
     /// every pending file; it renames one only through
     /// `Maintenance::adopt_bound_pending`, behind the Git check.
     git_resume: bool,
-    /// The last rewrite wrote and synced its candidate, then kept that
-    /// file because the Git gate refused the rename.
+    /// The last rewrite wrote and synced its candidate, then left that
+    /// file in place: the Git check, the check of the file, or the rename
+    /// failed.
     wrote_candidate: AtomicBool,
 }
 
@@ -1711,16 +1712,18 @@ impl<V: Vfs> LogBackend<V> {
         if let Err(e) = sh.vfs.sync_dir(&sh.dir) {
             return Err(interrupted(r, renamed, false, e.into()));
         }
-        self.note_recovered(r);
-        if let Some(n) = renamed {
-            *self.adopted.lock().unwrap_or_else(PoisonError::into_inner) = Some(n);
-        }
         let mut l = sh.open_main().and_then(|f| sh.load(f)).map_err(|e| interrupted(r, renamed, true, e))?;
         // The file read back is the one renamed, or the rename is
-        // contradicted (an invariant fault, never a success).
+        // contradicted (an invariant fault, never a success). Record the
+        // recovery only after that check: a contradicted rename must not
+        // stay on the handle for a later session to report as finished.
         let read_back = hash_copy(&*l.file, None).map_err(|e| interrupted(r, renamed, true, e.into()))?;
         if renamed.is_none_or(|n| !is_renamed(&l.index, &n)) || read_back != image {
             return Err(interrupted(r, renamed, true, corrupt("the reopened file is not the renamed rewrite")));
+        }
+        self.note_recovered(r);
+        if let Some(n) = renamed {
+            *self.adopted.lock().unwrap_or_else(PoisonError::into_inner) = Some(n);
         }
         match sh.write_vidx(&l.index) {
             Ok(tail) => l.vidx = Some(tail),
@@ -2048,6 +2051,9 @@ impl<V: Vfs> LogBackend<V> {
         if let Err(e) = sh.clear_rewrite_index(step, p.image.is_some()) {
             if !p.git {
                 let _ = sh.vfs.remove(&pending);
+            } else {
+                // The Git candidate was synced and is left in place.
+                self.wrote_candidate.store(true, Ordering::Relaxed);
             }
             return Err(e);
         }
@@ -2062,14 +2068,22 @@ impl<V: Vfs> LogBackend<V> {
         // Final check immediately before rename so an external replacement
         // during index removal or `gate` cannot overwrite `.vlog`.
         if let Some(image) = p.image {
-            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
-            if f.len()? != image.0 || hash_copy(&f, None)? != image {
-                return Err(corrupt("the rewrite on disk is not the one written"));
+            let checked = (|| {
+                let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
+                if f.len()? != image.0 || hash_copy(&f, None)? != image {
+                    return Err(corrupt("the rewrite on disk is not the one written"));
+                }
+                Ok(())
+            })();
+            if let Err(e) = checked {
+                self.wrote_candidate.store(true, Ordering::Relaxed);
+                return Err(e);
             }
         }
         *g = None;
         step(Published::RenameTried);
         if let Err(e) = sh.vfs.rename(&pending, &sh.path(VLOG)) {
+            self.wrote_candidate.store(true, Ordering::Relaxed);
             *g = Some(sh.load(sh.open_main()?)?);
             return Err(e.into());
         }
@@ -2388,7 +2402,7 @@ impl<V: Vfs> Backend for LogBackend<V> {
                 });
             }
         }
-        let m = LogMaint { be: &*self };
+        let m = LogMaint { be: &*self, session_recovered: std::cell::Cell::new(None) };
         // A controlled handle never finishes or removes a pending file;
         // explicit resume owns that recovery.
         if !m.be.repair && m.be.has_unhandled_pending()? {
@@ -2408,6 +2422,9 @@ impl<V: Vfs> Backend for LogBackend<V> {
                     Some(r) => interrupted(r, m.be.adopted(), true, e),
                     None => e,
                 });
+            }
+            if let Some(r) = adopted {
+                m.session_recovered.set(Some(r));
             }
         }
         Ok(Box::new(m))
@@ -2452,6 +2469,9 @@ impl<V: Vfs> Drop for LogBackend<V> {
 
 struct LogMaint<'a, V: Vfs> {
     be: &'a LogBackend<V>,
+    /// A purge rewrite this session renamed and read back. Not an earlier
+    /// recovery stored on the handle.
+    session_recovered: std::cell::Cell<Option<Recovered>>,
 }
 
 impl<V: Vfs> Drop for LogMaint<'_, V> {
@@ -2483,12 +2503,16 @@ impl<V: Vfs> Maintenance for LogMaint<'_, V> {
     }
 
     fn last_recovered(&self) -> Option<Recovered> {
-        self.be.recovered()
+        self.session_recovered.get()
     }
 
     fn adopt_bound_pending(&mut self, gate: &mut super::BoundGate<'_>) -> Result<Option<Recovered>> {
         let mut g = self.be.live();
-        self.be.resolve_pending_as(&mut g, PENDING_GIT, Some(&mut || gate.check()))
+        let out = self.be.resolve_pending_as(&mut g, PENDING_GIT, Some(&mut || gate.check()))?;
+        if let Some(r) = out.filter(|r| r.purge_id.is_some()) {
+            self.session_recovered.set(Some(r));
+        }
+        Ok(out)
     }
 
     fn candidate_kept(&self) -> Result<bool> {

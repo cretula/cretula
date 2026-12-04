@@ -713,6 +713,8 @@ struct DriftPlan {
     /// Read-only opens of a pending file left before its bytes change
     /// (the second is the check before the rename).
     change_on_readonly_open: u32,
+    /// `.vidx` removal fails. A Git purge keeps the synced candidate.
+    fail_vidx_remove: bool,
 }
 
 /// The OS file layer with a [`DriftPlan`].
@@ -792,6 +794,12 @@ impl Vfs for Drift {
         Ok(())
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
+        if path.extension().is_some_and(|ext| ext == "vidx") && self.0.lock().expect("plan").fail_vidx_remove {
+            let pending = path.with_file_name(format!("{}.rewrite-pending-git", pf::NAME));
+            if pending.exists() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected: index removal"));
+            }
+        }
         OsVfs.remove(path)?;
         if path.extension().is_some_and(|ext| ext == "vidx") {
             let (observe, moved) = {
@@ -2244,4 +2252,39 @@ fn encoded_nonce_variants_in_git_preview_ref_are_refused_with_fixed_error() {
             "{label}"
         );
     }
+}
+
+/// The candidate is synced, then the check of its bytes fails and the file
+/// stays. The receipt says this call wrote it and did not rename it.
+#[test]
+fn a_git_candidate_kept_after_a_failed_image_check_was_written() {
+    require_git();
+    let c = Case::new("image-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.change_on_readonly_open = 1);
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")), "the candidate is kept");
+}
+
+/// The candidate is synced, then removing the old index fails. A Git purge
+/// keeps the candidate. The receipt says this call wrote it and did not
+/// rename it.
+#[test]
+fn a_git_candidate_kept_when_index_removal_fails_was_written() {
+    require_git();
+    let c = Case::new("vidx-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.fail_vidx_remove = true);
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    let pending = c.pending().expect("the candidate is kept");
+    let vlog = fs::read(c.dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    assert!(vlog != pending, "the store file was not replaced by the candidate");
 }

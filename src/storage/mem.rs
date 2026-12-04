@@ -407,6 +407,14 @@ impl Maintenance for MemMaint<'_> {
     fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut super::BoundGate<'_>) -> Result<RewriteReport> {
         self.rewrite_gated(plan, walker, Some(&mut || gate.check()))
     }
+
+    fn rewrite_kept_candidate(&self) -> bool {
+        false
+    }
+
+    fn last_recovered(&self) -> Option<super::log::Recovered> {
+        None
+    }
 }
 
 impl MemMaint<'_> {
