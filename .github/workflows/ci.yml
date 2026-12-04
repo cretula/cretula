@@ -83,3 +83,15 @@ jobs:
           grep -F 'an agent build does not install packs: enable `agent` without `install`' agent-install.txt
       - name: Clippy (agent library)
         run: cargo clippy --release --no-default-features --features agent --lib -- -D warnings
+
+  # Independent Python reference implementation cross-check (standard library only, Python 3.9+).
+  ref-py:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python reference suite
+        run: |
+          python3 --version
+          python3 tests/ref_py/run_all.py

@@ -9,6 +9,7 @@ NOTICE
 README.md
 README.zh-TW.md
 SECURITY.md
+docs/security/DISK_ENCRYPTION.md
 docs/security/KEY_MANAGEMENT.md
 src/base64.rs
 src/bin/cretula-verify.rs
