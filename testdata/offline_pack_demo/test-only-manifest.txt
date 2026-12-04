@@ -1,0 +1,5 @@
+cretula-manifest 1
+table 1 1 notes
+id b00000
+prefix 3 b
+column w

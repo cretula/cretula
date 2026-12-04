@@ -10,6 +10,7 @@ README.md
 README.zh-TW.md
 SECURITY.md
 VERIFYING.md
+docs/EVALUATION.md
 docs/security/CLAIMS_CHECKLIST.md
 docs/security/CRYPTO.md
 docs/security/DISK_ENCRYPTION.md
