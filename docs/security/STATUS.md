@@ -27,8 +27,8 @@ Update this page before every release. It records the state of this tree. It is 
 | Caller-supplied randomness and store writes on Windows | 0.6 | Not in this tree. Windows has no store writes today, because `/dev/urandom` is absent. |
 | Windows mode 0600 and Windows directory sync | Not provided | Not in this tree, and not a 0.6 promise. `FACTS.md` states the current behavior. |
 | Stored-data encryption of the library files | Not in this version | Not in this tree. Use disk encryption. It is not a commitment of this version. |
-| Storage format and public API freeze (conditions S1 through S11) | 1.0-rc | Not frozen. |
-| Outside security review | Paused | Not underway. This project does not present one. |
+| Storage format and public API freeze (see `docs/ROADMAP.md`, section 3) | 1.0-rc | Not frozen. |
+| Outside security review | Not started | Not underway. This project does not present one. |
 | Outside production use of a release candidate, as a 1.0 condition | Not underway | Not in this tree. |
 | This project's own move to composite signatures on the trust root | 1.0 condition | Not in this tree. It waits on the 0.4 verification work. |
 | Content hash moved to SHA-384 or SHA-512 | Not doing | SHA-256 does not meet CNSA 2.0. The hash stays SHA-256. |

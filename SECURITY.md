@@ -18,9 +18,9 @@ Use GitHub Private vulnerability reporting: open this repository's **Security** 
 
 Reports about cryptography are in scope. That covers how signatures are checked, which algorithms are used, and how keys are handled. See [docs/security/KEY_MANAGEMENT.md](docs/security/KEY_MANAGEMENT.md).
 
-The first response to a report is best effort. No number of days is promised.
+This project has one maintainer. The first response to a report is best effort. No number of days is promised.
 
-Coordinated disclosure is 90 days. Please wait 90 days after the report before you publish the details.
+Please give the maintainer 90 days from your report before you publish the details. This is a request to the reporter. It is not a promise that a fix ships within 90 days.
 
 Questions about licensing are not security reports. Send them to the commercial contact listed in [LICENSING.md](LICENSING.md).
 
@@ -42,7 +42,7 @@ How to check a release is in [VERIFYING.md](VERIFYING.md).
 
 The first check is trust on first use. After that, rely on key continuity. Keep the `allowed_signers` file from a release you already trust, and use that file to check the next release.
 
-Get the fingerprint from a release you already trust, or from a channel outside this repository and its GitHub account. Do not get the fingerprint from the release you are checking.
+Get the fingerprint from a release you already trust, or from a channel outside this repository and its GitHub account. This project does not publish such a channel today. Do not get the fingerprint from the release you are checking.
 
 ## Facts and threat model
 

@@ -68,7 +68,7 @@ Exit 0 accepts the pack. Exit 2 means the bytes do not check. Exit 3 means the b
 
 The default build has no third-party dependencies and contains no `unsafe` code. Reading a Git repository calls the `git` program. The crate has no network code and no telemetry.
 
-Proofs and data structures rely only on hash functions. A quantum computer threatens the signatures. Post-quantum verification is on the schedule.
+Proofs and data structures rely only on hash functions. A quantum computer threatens the signatures. Post-quantum signature verification is not in this release. It is planned for 0.4, and no date is given; see `docs/ROADMAP.md`.
 
 Signature checks in this repository are tested with the Wycheproof signature vectors. The cryptographic inventory and the software bill of materials are under `docs/security/`.
 

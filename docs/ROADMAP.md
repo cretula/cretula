@@ -6,6 +6,8 @@ Advancement toward `cretula` `1.0` is governed strictly by technical, verificati
 
 Until Verification Format 1 is frozen in `0.5` and Storage Format 1 and the public API are frozen in `1.0-rc`, wire/on-disk byte layouts and Rust/CLI interfaces may change between releases. Pre-freeze releases are for evaluation and development only and must not hold the sole copy of irreplaceable data. Statements in this document describe current engineering policy and release gates, not contractual warranties, support-duration commitments, or regulatory compliance claims.
 
+Verification Format 1 will not be frozen before this crate can verify a post-quantum composite signature on a seal (condition `V3`). No date is given. Today the crate verifies Ed25519 and RSA-4096 signatures only.
+
 ## 1. Planned Version Trajectory
 
 - **`0.2` — Security facts, release signing, and whole-pack offline verification:** Planned to publish baseline security documentation (threat model, cryptographic inventory, key management, verification guide, and machine-readable software/cryptography bills of materials), sign release artifacts with hardware-backed keys for offline verification, and add offline verification for complete frozen packs (`cretula-verify pack`) using separately supplied trust material and minimum anchors.
@@ -51,6 +53,6 @@ Advancing to `1.0-rc.1` freezes Storage Format 1 and the stable public API/CLI s
 
 `cretula` advances from `1.0-rc` to `1.0` only after all `1.0-rc` freeze gates remain satisfied and three independent pieces of release evidence are complete:
 
-1. **Public third-party security review report:** An external security assessment report explicitly naming the reviewed scope and commit SHA is published, and all high- and medium-severity findings are resolved.
+1. **Public third-party security review report:** An external security assessment report explicitly naming the reviewed scope and commit SHA is published, and all high- and medium-severity findings are resolved. No third-party review is underway or scheduled today; see `docs/security/STATUS.md`.
 2. **External production deployment of `1.0-rc`:** At least one organization independent of the maintainer (excluding internal maintainer projects) has operated `1.0-rc` in a production environment and verified initial trust setup, version upgrade, and backup/restore procedures.
 3. **Project trust-root transition to post-quantum composite signing:** The project's own trust root has rotated to post-quantum composite keys, with the new minimum anchor published, prior evidence carried forward, and live post-quantum composite seals issued and verified independently for both frozen data packs and software release artifacts.
