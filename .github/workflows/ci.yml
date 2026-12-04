@@ -20,9 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
-        # macOS runners are scarce, so macOS runs one representative build.
+        # macOS runs one representative build. The arm64 macOS runners often
+        # cannot be acquired (capacity), so this uses the standard Intel image.
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             features: "--features raw"
         features:
           - ""
