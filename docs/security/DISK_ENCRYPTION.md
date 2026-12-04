@@ -221,9 +221,9 @@ Modern Android devices use File-Based Encryption (FBE) by default (required on d
 
 Starting in Cretula `0.2`, on Unix platforms, newly created store files (such as `.vlog`, `.vidx`, temporary files, publish outputs, device pack-state files, and scratch copies) are created owner-only with mode `0600`, and newly created directories (such as device pack-state directories) are created owner-only with mode `0700`.
 
-Existing files keep their original permissions when opened. Cretula does not silently rewrite modes or emit warnings when opening a store created by `0.1.0`. While files that the engine later replaces by atomic rename (such as a rebuilt index) are recreated as `0600`, existing log files and directories created under `0.1.0` retain whatever mode the process `umask` produced at creation time.
+Opening a store for writing narrows its existing log, index, and the files an interrupted rewrite left beside them to `0600`. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open changes nothing. Directories created under `0.1.0` keep whatever mode the process `umask` produced at creation time.
 
-If you have a store created with `0.1.0`, tighten permissions manually:
+To tighten a store created with `0.1.0` without opening it for writing, or to tighten its directory:
 
 ```sh
 chmod 700 /path/to/store

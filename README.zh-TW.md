@@ -308,7 +308,7 @@ cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 W
 
 資料檔沒有加密。請搭配磁碟加密（disk encryption），見 [磁碟加密](https://github.com/cretula/cretula/blob/main/docs/security/DISK_ENCRYPTION.md)。
 
-在 Unix 上，新建的檔案是模式 0600，umask 只會再拿掉一些位元。以寫入模式開啟資料庫時，會收緊既有的日誌與索引：拿掉群組與其他人的權限位元，所以模式 0644 會變成 0600。若這個程序不被允許改模式，檔案維持原樣。唯讀開啟不會改模式。
+在 Unix 上，新建的檔案是模式 0600，umask 只會再拿掉一些位元。以寫入模式開啟資料庫時，會收緊既有的日誌、索引，以及中斷的重寫留在旁邊的檔：拿掉群組與其他人的權限位元，所以模式 0644 會變成 0600。其中任何一個是符號連結或不是一般檔，或改不了模式（例如檔案屬於別的帳號），就拒絕以寫入模式開啟。唯讀開啟不會改模式。
 
 回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。`docs/security/` 下的其他文件：[密碼學清單](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md)、[機器可讀清單](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt)、[金鑰管理](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md)、[公開說法檢查表](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md)、[軟體物料清單](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md)、[SBOM 綱要驗證](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md)。
 
