@@ -61,9 +61,9 @@
 //!
 //! [`decompress`] checks every length, offset, and copy against the bytes
 //! still available. A declared `raw_len` above `max_output` returns
-//! [`Error::OutputLimit`] before any output buffer is allocated. Otherwise
-//! the only output allocation is `raw_len` bytes, and every later copy is
-//! rejected if it would grow past that. A bad block returns [`Error`] and
+//! [`Error::OutputLimit`] before any output buffer is allocated. The first
+//! reservation is the smaller of `raw_len` and 255 bytes per body byte, and
+//! the output grows only up to `raw_len`. A bad block returns [`Error`] and
 //! does not panic. [`compress`] returns a block for every input.
 
 use std::fmt;
@@ -133,7 +133,8 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
 ///
 /// `max_output` is the most uncompressed bytes the caller will accept.
 /// The output buffer is allocated only after the declared length is known
-/// to be within that cap, and the returned vector is never longer than
+/// to be within that cap, its first reservation is bounded by what the
+/// block body can produce, and the returned vector is never longer than
 /// `max_output`. Corrupt input returns an error.
 ///
 /// # Errors
@@ -164,7 +165,7 @@ pub fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::with_capacity(raw_len);
+    let mut out = Vec::with_capacity(first_reserve(raw_len, input.len() - HEADER_LEN));
     let mut pos = HEADER_LEN;
     while out.len() < raw_len {
         if pos >= input.len() {
@@ -206,6 +207,15 @@ pub fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
         return Err(Error::BadLength);
     }
     Ok(out)
+}
+
+/// The output reservation made before decoding starts.
+///
+/// One body byte yields at most 255 output bytes: a literal byte yields one,
+/// an extension byte adds at most 255, and a token with its offset is three
+/// bytes for at most 19. A valid block therefore reserves exactly `raw_len`.
+fn first_reserve(raw_len: usize, body_len: usize) -> usize {
+    raw_len.min(body_len.saturating_mul(255))
 }
 
 /// Reads the offset and match length that follow a token, then copies the match.

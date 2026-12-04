@@ -5,8 +5,6 @@
 //! A trial is rejected when it returns an error (or, for a superblock slot,
 //! anything but a valid slot) and does not panic. A still-complete layout
 //! may stay accepted after one bit changes; checksummed files must not.
-//! One case stays ignored: an uncapped declared length that would reserve
-//! the address space. That case is not executed.
 
 #![forbid(unsafe_code)]
 
@@ -872,14 +870,14 @@ fn robust_vlz1() {
     sweep("vlz1", &bytes, false, false, &[declared], move |b| cretula::vlz::decompress(b, cap).is_err());
 }
 
-/// Declared raw length is every address bit. With `max_output` equal to the
-/// address space the reader reserves that length before it sees that the
-/// body is only a header. This test does not make that call.
+/// Declared raw length is every address bit and `max_output` is the whole
+/// address space. The body is empty, so the reader must say so without
+/// reserving the declared length.
 #[test]
-#[ignore = "do not run: decompress of this header with max_output = usize::MAX reserves the declared length before the body is known to be short"]
 fn vlz1_uncapped_declared_length() {
     let bytes = include_bytes!("data/robust/vlz1-raw-len-max.bin");
     assert_eq!(&bytes[..4], b"VLZ1");
     assert_eq!(bytes.len(), 12);
-    panic!("not executed: uncapped decompress would reserve the declared raw length");
+    let got = catch_unwind(|| cretula::vlz::decompress(bytes, usize::MAX));
+    assert!(matches!(got, Ok(Err(cretula::vlz::Error::Truncated))), "uncapped header: {got:?}");
 }

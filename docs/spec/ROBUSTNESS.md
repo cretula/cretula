@@ -1,6 +1,6 @@
 # Parser robustness
 
-Safety checks for every byte format in [FORMAT_INVENTORY.md](FORMAT_INVENTORY.md). This note is not shipped. It records what the readers already rejected before this suite, what the suite now requires, and two length paths that must not be executed.
+Safety checks for every byte format in [FORMAT_INVENTORY.md](FORMAT_INVENTORY.md). This note is not shipped. It records what the readers already rejected before this suite, what the suite now requires, and two length paths that once reserved a declared length and are now fixed.
 
 A reader meets the contract when a bad input returns an error, finishes, and does not panic. `Ok(None)` from a superblock slot counts as rejected. A recomputed container that still parses may return `Ok` with `Verdict::Insufficient`. A damaged `.vidx` beside a valid `.vlog` may open by rebuilding the index; that is the specified recovery, and the byte decoder itself must still return an error.
 
@@ -44,7 +44,7 @@ For every format the case checks:
 - each safe huge length field below is rejected
 - 64 deterministic random buffers of lengths 0 through 63, plus a few magic prefixes, are rejected
 
-A case must finish in under 60 seconds. The ignored case is not part of that run.
+A case must finish in under 60 seconds. No case is ignored.
 
 Checksummed inputs must reject every one-bit flip: `vpk-1.0`, `vpk-1.1`, `vtb1`, `vps1`, a superblock slot, and a `.vidx` base. Other formats accept a flip that leaves a complete layout. That includes proof and slice hash bytes (layout only), member wrapping a still-decodable proof, text inside `vtx` or proof text, a VLZ literal, a recomputed frame that still parses, a record nonce, unused superblock padding, and an empty second log slot. Public `.vidx` open may succeed by rebuilding; `decode_vidx` must reject.
 
@@ -69,12 +69,12 @@ Safe length fields, each one rejected before a large allocation:
 | vlog | `log_len` = `u64::MAX` in both slot copies, both CRCs repaired; public open rejects it. The slot decoder still returns the slot and does not allocate that length |
 | vidx | `base_len` = `u64::MAX`; object count of `u64::MAX` with a repaired base CRC. Public open of a small damaged index must not panic |
 | vtx | header version of 40 nines; a 40-digit integer |
-| vlz1 | `raw_len` = `u64::MAX` with `max_output` = 1 MiB, which is `OutputLimit` |
+| vlz1 | `raw_len` = `u64::MAX` with `max_output` = 1 MiB, which is `OutputLimit`; the same header with `max_output` = `usize::MAX`, which is `Truncated` |
 
 Random pack buffers stay under the 96-byte header, so they never reach a block decoder. VLZ bit flips use `max_output` equal to the sample's plaintext length.
 
-## Do not execute
+## Fixed length paths
 
-`tests/data/robust/vlz1-raw-len-max.bin` is the 12-byte header `VLZ1` followed by `raw_len` = `u64::MAX`. `vlz::decompress` compares that length with `max_output` and, when the declared length is inside the cap, reserves it before it notices that the body is missing. `decompress(header, 1 << 20)` returns `OutputLimit` and is what the suite runs. `decompress(header, usize::MAX)` would reserve the declared length. The ignored test `vlz1_uncapped_declared_length` keeps the header and does not make that call. Do not pass `--ignored`.
+`tests/data/robust/vlz1-raw-len-max.bin` is the 12-byte header `VLZ1` followed by `raw_len` = `u64::MAX`. `vlz::decompress` used to reserve a declared length inside `max_output` before it noticed that the body was missing, so `decompress(header, usize::MAX)` asked for the whole address space. The first reservation is now the smaller of `raw_len` and 255 bytes per body byte, which no valid block exceeds. `vlz1_uncapped_declared_length` makes that call and expects `Truncated`; `tests/decode_reserve.rs` checks that a 4 GiB declared length over a two-byte body makes no allocation of 64 KiB or more.
 
-The same reservation exists on a hot compressed pack block: the block decoder passes the stored `raw_len` through as the VLZ cap. The write path leaves hot blocks uncompressed, and this suite does not build a compressed block with a huge `raw_len`. That path is a review finding, not a fixture.
+A compressed pack string block passed its stored `raw_len` through as the VLZ cap. A block whose `raw_len` is above `BLOCK_RAW_MAX` (1 GiB, the same as `BODY_MAX`) is now refused with `Error::Limit` before it is decoded. `tests/decode_reserve.rs` builds a pack with compressed hot blocks (a profile option; the default write path is unchanged), sets one block's `raw_len` and VLZ header to `u32::MAX`, repairs the section CRC and pack hash, and expects that refusal without a large allocation.

@@ -187,6 +187,9 @@ pub(crate) const V_REF: u8 = 8;
 
 pub(crate) const MAX_DEPTH: usize = 64;
 pub(crate) const MAX_ROWS: usize = 1_000_000;
+/// Largest stored `raw_len` of a compressed string block the reader decodes.
+/// The same cap as [`BODY_MAX`]: no section holds more text than that.
+pub(crate) const BLOCK_RAW_MAX: u64 = 1 << 30;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }

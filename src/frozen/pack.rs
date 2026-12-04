@@ -1999,6 +1999,9 @@ fn block_bytes<'a>(file: &'a [u8], block: &BlockMeta) -> Result<&'a [u8]> {
 fn decode_block(file: &[u8], block: &BlockMeta) -> Result<Box<str>> {
     let stored = block_bytes(file, block)?;
     let raw = if block.flags & BLOCK_COMPRESSED != 0 {
+        if u64::from(block.raw_len) > BLOCK_RAW_MAX {
+            return Err(Error::Limit { what: "string block", max: BLOCK_RAW_MAX });
+        }
         vlz::decompress(stored, block.raw_len as usize).map_err(|_| corrupt("string block compression"))?
     } else {
         if stored.len() != block.raw_len as usize {
