@@ -18,7 +18,7 @@ use cretula::build::{
 };
 use cretula::ce::Value;
 use cretula::crc32c::crc32c;
-use cretula::frozen::pack::{Frozen, OpenCheck};
+use cretula::frozen::pack::{Frozen, OpenCheck, PartKey};
 use cretula::hash::sha256::sha256;
 use cretula::record::Field;
 use cretula::vlz;
@@ -67,7 +67,9 @@ const SEC_POOL: u16 = 9;
 const SEC_TRIE: u16 = 10;
 const SEC_GRP: u16 = 11;
 const HOT_COMPRESSED: u8 = 3;
+const COLD_COMPRESSED: u8 = 2;
 const BLOCK_RAW_MAX: u64 = 1 << 30;
+const HOT_RAW_RATIO: u64 = 64;
 /// A count far past a small section that a lazy allocator still grants.
 const BIG_COUNT: u32 = 1 << 24;
 /// `MAX_ROWS`, the most tables a pack may declare.
@@ -211,9 +213,9 @@ fn count_is_checked(kind: u16, rel: usize, big: u32, what: &str) {
     refused_small(&with_u32(&pack, kind, rel, u32::MAX), what);
 }
 
-/// Sets the first hot compressed block's stored `raw_len` and its VLZ
-/// header to `raw_len`, then reseals.
-fn declare_block_len(pack: &[u8], raw_len: u32) -> Vec<u8> {
+/// Sets the stored `raw_len` and the VLZ header of the first block whose
+/// flags are `want` to `raw_len`, then reseals.
+fn declare_block_len(pack: &[u8], want: u8, raw_len: u32) -> Vec<u8> {
     let mut file = pack.to_vec();
     let (dir, off, _) = section(&file, SEC_STRB);
     let count = read_u32(&file, off);
@@ -223,7 +225,7 @@ fn declare_block_len(pack: &[u8], raw_len: u32) -> Vec<u8> {
         let flags = file[at + 4];
         let stored_len = read_u32(&file, at + 12) as usize;
         let data = at + 16;
-        if flags == HOT_COMPRESSED {
+        if flags == want {
             assert_eq!(&file[data..data + 4], b"VLZ1");
             file[at + 8..at + 12].copy_from_slice(&raw_len.to_le_bytes());
             file[data + 4..data + 12].copy_from_slice(&u64::from(raw_len).to_le_bytes());
@@ -232,9 +234,70 @@ fn declare_block_len(pack: &[u8], raw_len: u32) -> Vec<u8> {
         }
         at = data + stored_len;
     }
-    assert!(patched, "no hot compressed block");
+    assert!(patched, "no block with flags {want}");
     reseal(&mut file, dir);
     file
+}
+
+/// Replaces the section of `kind` with `bytes`, lays every section out again
+/// in file order after the directory, and repairs the CRCs and the pack hash.
+fn replace_section(pack: &[u8], kind: u16, bytes: &[u8]) -> Vec<u8> {
+    let sections = read_u32(pack, 84) as usize;
+    let dir_end = PACK_HEADER + sections * PACK_DIR;
+    let mut order: Vec<usize> = (0..sections).map(|index| PACK_HEADER + index * PACK_DIR).collect();
+    order.sort_by_key(|&dir| read_u64(pack, dir + 8));
+    let mut file = pack[..dir_end].to_vec();
+    for dir in order {
+        let off = read_u64(pack, dir + 8);
+        let len = read_u64(pack, dir + 16);
+        let body = if u16::from_le_bytes([pack[dir], pack[dir + 1]]) == kind { bytes } else { &pack[off..off + len] };
+        let at = file.len() as u64;
+        file.extend_from_slice(body);
+        file[dir + 8..dir + 16].copy_from_slice(&at.to_le_bytes());
+        file[dir + 16..dir + 24].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        file[dir + 24..dir + 28].copy_from_slice(&crc32c(body).to_le_bytes());
+    }
+    let digest = sha256(&file);
+    file.extend_from_slice(&digest);
+    file
+}
+
+/// A VLZ block of `raw` bytes of `a`: one literal, then one match at offset
+/// 1 whose length runs through extension bytes. About `raw / 255` bytes.
+fn run_block(raw: u32) -> Vec<u8> {
+    let mut block = b"VLZ1".to_vec();
+    block.extend_from_slice(&u64::from(raw).to_le_bytes());
+    block.extend_from_slice(&[0x1F, b'a', 1, 0]);
+    let mut rest = raw as usize - 20;
+    while rest >= 255 {
+        block.push(255);
+        rest -= 255;
+    }
+    block.push(rest as u8);
+    block
+}
+
+/// The pack with `extra` hot compressed blocks of `raw` bytes each appended
+/// to its string block section.
+fn with_hot_runs(pack: &[u8], extra: u32, raw: u32) -> Vec<u8> {
+    let (_, off, len) = section(pack, SEC_STRB);
+    let mut strb = (read_u32(pack, off) + extra).to_le_bytes().to_vec();
+    strb.extend_from_slice(&pack[off + 4..off + len]);
+    let data = run_block(raw);
+    for _ in 0..extra {
+        strb.extend_from_slice(&0u32.to_le_bytes());
+        strb.extend_from_slice(&[HOT_COMPRESSED, 0, 0, 0]);
+        strb.extend_from_slice(&raw.to_le_bytes());
+        strb.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        strb.extend_from_slice(&data);
+    }
+    replace_section(pack, SEC_STRB, &strb)
+}
+
+fn cold_pack() -> Vec<u8> {
+    let mut profile = FreezeProfile::default();
+    profile.cold = vec![("cards".to_owned(), "main".to_owned())];
+    build_pack(&source(), &profile).expect("cold pack")
 }
 
 #[test]
@@ -258,17 +321,76 @@ fn vlz_valid_block_still_decodes() {
 }
 
 #[test]
-fn vpk_compressed_block_over_cap_is_refused() {
+fn vpk_hot_block_over_cap_is_refused() {
     let _serial = serial();
     let pack = shaped_pack();
     assert!(Frozen::from_bytes(&pack, OpenCheck::Full).is_ok(), "unpatched pack opens");
-    let bad = declare_block_len(&pack, u32::MAX);
+    let bad = declare_block_len(&pack, HOT_COMPRESSED, u32::MAX);
     let (got, largest) = largest_during(|| Frozen::from_bytes(&bad, OpenCheck::Crc).err());
+    assert!(matches!(got, Some(Error::Limit { what: "hot string blocks", .. })), "huge hot raw_len: {got:?}");
+    assert!(largest < LARGE, "a 4 GiB hot string block asked for {largest} bytes");
+}
+
+#[test]
+fn vpk_cold_block_over_cap_is_refused() {
+    let _serial = serial();
+    let pack = cold_pack();
+    let main = [PartKey { table: "cards", partition: "main" }];
+    let opened = Frozen::from_bytes(&pack, OpenCheck::Full).expect("unpatched pack opens");
+    assert!(opened.call_cx(&main).is_ok(), "unpatched cold blocks load");
+    let bad = declare_block_len(&pack, COLD_COMPRESSED, u32::MAX);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("cold blocks are not decoded at open");
+    let (got, largest) = largest_during(|| opened.call_cx(&main).err());
     assert!(
         matches!(got, Some(Error::Limit { what: "string block", max: BLOCK_RAW_MAX })),
-        "huge raw_len: {got:?}"
+        "huge cold raw_len: {got:?}"
     );
-    assert!(largest < LARGE, "a 4 GiB string block asked for {largest} bytes");
+    assert!(largest < LARGE, "a 4 GiB cold string block asked for {largest} bytes");
+}
+
+/// The audit's pack: four hot blocks of 64 MiB each in about 1 MiB of file.
+#[test]
+fn vpk_hot_blocks_over_total_are_refused() {
+    let _serial = serial();
+    let bomb = with_hot_runs(&shaped_pack(), 4, 64 << 20);
+    assert!(bomb.len() < 2 << 20, "bomb is {} bytes", bomb.len());
+    let max = HOT_RAW_RATIO * bomb.len() as u64;
+    let (got, largest) = largest_during(|| catch_unwind(|| Frozen::from_bytes(&bomb, OpenCheck::Crc).err()));
+    let got = got.unwrap_or_else(|_| panic!("open panicked"));
+    assert!(matches!(got, Some(Error::Limit { what: "hot string blocks", max: m }) if m == max), "bomb: {got:?}");
+    assert!(largest <= bomb.len() + LARGE, "bomb asked for {largest} bytes");
+    let leaked: &'static [u8] = Box::leak(bomb.clone().into_boxed_slice());
+    let (got, largest) = largest_during(|| Frozen::from_static(leaked, OpenCheck::Crc).err());
+    assert!(matches!(got, Some(Error::Limit { what: "hot string blocks", .. })), "static bomb: {got:?}");
+    assert!(largest < LARGE, "static bomb asked for {largest} bytes");
+}
+
+#[test]
+fn vpk_hot_blocks_within_total_still_open() {
+    let _serial = serial();
+    let base = shaped_pack();
+    let raw = u32::try_from(base.len() * 32).expect("small pack");
+    let pack = with_hot_runs(&base, 1, raw);
+    let opened = Frozen::from_bytes(&pack, OpenCheck::Crc);
+    assert!(opened.is_ok(), "{raw} bytes of hot text in a {}-byte pack: {:?}", pack.len(), opened.err());
+}
+
+#[test]
+fn normal_hot_compressed_pack_opens() {
+    let _serial = serial();
+    let records = (0..400u16)
+        .map(|i| {
+            let byte = (i % 200) as u8;
+            card(&format!("r{i:03}"), byte, ["tw", "us", "jp"][usize::from(i % 3)], &format!("{}", 100 + i), ["east", "west"][usize::from(i % 2)], i64::from(i % 9) + 1)
+        })
+        .collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let mut profile = FreezeProfile::default();
+    profile.compress_hot = true;
+    let pack = build_pack(&src, &profile).expect("pack");
+    let opened = Frozen::from_bytes(&pack, OpenCheck::Full).expect("normal pack opens");
+    assert_eq!(opened.len(), pack.len());
 }
 
 #[test]

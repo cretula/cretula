@@ -1990,7 +1990,24 @@ fn parse_proof_index(file: &[u8], dir: &DirEntry, rows: usize) -> Result<Vec<u32
     Ok(offs)
 }
 
+/// Refuses a pack whose compressed hot blocks together would decode past
+/// [`HOT_RAW_MAX`] or [`HOT_RAW_RATIO`] times the file, before any is decoded.
+fn check_hot_raw(file_len: usize, blocks: &[BlockMeta]) -> Result<()> {
+    let max = HOT_RAW_MAX.min((file_len as u64).saturating_mul(HOT_RAW_RATIO));
+    let mut total = 0u64;
+    for block in blocks {
+        if block.flags & BLOCK_HOT != 0 && block.flags & BLOCK_COMPRESSED != 0 {
+            total = total.saturating_add(u64::from(block.raw_len));
+            if total > max {
+                return Err(Error::Limit { what: "hot string blocks", max });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn materialize_static(file: &'static [u8], blocks: &[BlockMeta]) -> Result<Vec<HotStr>> {
+    check_hot_raw(file.len(), blocks)?;
     let mut hot = Vec::with_capacity(blocks.len());
     for block in blocks {
         if block.flags & BLOCK_HOT == 0 {
@@ -2009,6 +2026,7 @@ fn materialize_static(file: &'static [u8], blocks: &[BlockMeta]) -> Result<Vec<H
 }
 
 fn materialize_owned(file: &[u8], blocks: &[BlockMeta]) -> Result<Vec<HotStr>> {
+    check_hot_raw(file.len(), blocks)?;
     let mut hot = Vec::with_capacity(blocks.len());
     for block in blocks {
         if block.flags & BLOCK_HOT == 0 {

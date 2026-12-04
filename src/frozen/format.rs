@@ -190,6 +190,14 @@ pub(crate) const MAX_ROWS: usize = 1_000_000;
 /// Largest stored `raw_len` of a compressed string block the reader decodes.
 /// The same cap as [`BODY_MAX`]: no section holds more text than that.
 pub(crate) const BLOCK_RAW_MAX: u64 = 1 << 30;
+/// Largest total `raw_len` of the compressed hot blocks one open decodes.
+/// An uncompressed hot pack holds at most [`BODY_MAX`] of text, so a
+/// compressed one may not hold more once open.
+pub(crate) const HOT_RAW_MAX: u64 = 1 << 30;
+/// The compressed hot blocks may also decode to at most this many times the
+/// file length. Built packs measure under 1; a run of one repeated byte
+/// reaches about 150.
+pub(crate) const HOT_RAW_RATIO: u64 = 64;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }
