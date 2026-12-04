@@ -1177,6 +1177,40 @@ fn a_self_test_walking_a_crowded_run_stops_at_its_work_bound() {
     Frozen::from_bytes(&pack, OpenCheck::Full).expect("full open").selftest().expect("selftest");
 }
 
+/// Mythos F-1: a pack built honestly from 4096 ids chosen so their hash
+/// slots all start in the first eight. The writer lays them out as one run
+/// of 4096 slots, a valid table: a full open's walk finds every row, but
+/// each search walks the run from its start, about 8 million probes for a
+/// file of about 600 KB. The walk stops at its work bound instead of taking
+/// time that grows with the square of the rows.
+#[test]
+fn a_full_open_over_one_crowded_run_stops_at_its_work_bound() {
+    const ROWS: usize = 4096;
+    let _serial = serial();
+    let plain = rows_pack(ROWS);
+    let (_, off, _) = section(&plain, SEC_HIDX);
+    let mask = read_u32(&plain, off + 4) as u64 - 1;
+    let mut ids = Vec::with_capacity(ROWS);
+    let mut n = 0u64;
+    while ids.len() < ROWS {
+        let id = format!("k{n:07}");
+        if id_slot_hash(id.as_bytes()) & mask < 8 {
+            ids.push(id);
+        }
+        n += 1;
+    }
+    let records = ids.iter().map(|id| Record::Live { id: id.clone(), fields: vec![field("w", 1, Value::Int(1))] }).collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let crowded = build_pack(&src, &FreezeProfile::default()).expect("pack");
+    let (_, off, _) = section(&crowded, SEC_HIDX);
+    assert_eq!(read_u32(&crowded, off + 4) as u64 - 1, mask, "same capacity");
+    let got = Frozen::from_bytes(&crowded, OpenCheck::Full).err();
+    assert!(matches!(got, Some(Error::Limit { what: "pack work", .. })), "crowded full open: {got:?}");
+    // The same rows under ordinary ids walk well inside the bound.
+    Frozen::from_bytes(&plain, OpenCheck::Full).expect("plain full open");
+}
+
 /// Mythos F-7: a candidate and a file it was not opened from (here, half
 /// of it) are an error, not an out-of-range slice.
 #[test]

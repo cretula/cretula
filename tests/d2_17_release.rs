@@ -260,6 +260,31 @@ fn a_commit_stopped_between_its_floor_and_its_line_is_finished() {
     assert_eq!(tampered(err), "publish line binding");
 }
 
+/// The floor names a line that is neither in place nor staged: the staged
+/// file holds other bytes. It is not moved into place, the older line stays
+/// as it was, and the build is refused as before.
+#[test]
+fn a_staged_line_the_floor_does_not_name_is_not_moved() {
+    let p = profile();
+    let repo = repo_for(&p);
+    let dir = tmp("floor-stray");
+    let mut fl = fleet(&p);
+    let (rec_a, _, _) = released(&repo, "A", None, &dir.0, &spec(&p), &mut fl);
+    let line = line_file(&fl.floor).expect("line name");
+    let before = fs::read(&line).expect("the line before the delivery");
+    record_delivery(&fl.floor, &rec_a).expect("the delivery is recorded");
+    let after = fs::read(&line).expect("the line after the delivery");
+    let mut stray = after.clone();
+    stray[10] ^= 1;
+    fs::write(&line, &before).expect("the older line in place");
+    fs::write(staged_line(&fl.floor), &stray).expect("a staged line the floor does not name");
+    let err = build_with(&repo, "B", "B", Some(&rec_a), &fl.floor, &dir.0.join("b.out"), &spec(&p)).expect_err("a line the floor does not name");
+    assert_eq!(tampered(err), "publish line binding");
+    assert_eq!(fs::read(&line).expect("line"), before, "the line in place was replaced");
+    assert_eq!(fs::read(staged_line(&fl.floor)).expect("staged"), stray, "the staged line was moved or changed");
+    assert!(!dir.0.join("b.out").exists(), "nothing is built");
+}
+
 /// A first publish replayed any number of times leaves the line file as
 /// it was: the first target is written once and never again. A line file
 /// that is lost is not made again (see the deleted-line test).
