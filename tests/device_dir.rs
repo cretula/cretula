@@ -347,3 +347,43 @@ fn a_symbolic_link_as_pack_state_is_not_followed() {
     assert!(holds_builtin(linked.device()));
     assert!(linked.device().resume_blocked());
 }
+
+/// Attack round 0.2 (pack), the write side of ATK-3: a named pipe at
+/// `pack-state.tmp` does not hold an install, and a symbolic link there is
+/// not written through: the install replaces the entry and succeeds.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_or_link_at_the_state_temp_does_not_hold_or_redirect_an_install() {
+    use cretula::frozen_state::STATE_TEMP;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp("temp-fifo-dir");
+    let temp = root.0.join(STATE_TEMP);
+    assert!(std::process::Command::new("mkfifo").arg(&temp).status().expect("mkfifo").success());
+    let (tx, rx) = mpsc::channel();
+    let dir_path = root.0.clone();
+    std::thread::spawn(move || {
+        let fx = fixture("temp-fifo");
+        let mut dir = open(&dir_path, &fx);
+        let got = dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).map(|_| holds(dir.device(), &fx.rel)).map_err(|e| e.code().to_owned());
+        let _ = tx.send(got);
+    });
+    let first = rx.recv_timeout(Duration::from_secs(60));
+    if first.is_err() {
+        // Let the writer go so the test process can end.
+        let _ = fs::OpenOptions::new().read(true).open(&temp);
+    }
+    assert_eq!(first, Ok(Ok(true)), "the install waited on a named pipe at the state temp");
+
+    let fx = fixture("temp-link");
+    let away = tmp("temp-link-away");
+    let target = away.0.join("elsewhere");
+    fs::write(&target, b"someone's file").expect("plant");
+    let other = tmp("temp-link-dir");
+    std::os::unix::fs::symlink(&target, other.0.join(STATE_TEMP)).expect("link");
+    let mut dir = open(&other.0, &fx);
+    dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).expect("installs");
+    assert!(holds(dir.device(), &fx.rel));
+    assert_eq!(fs::read(&target).expect("target"), b"someone's file", "the install wrote through the link");
+}

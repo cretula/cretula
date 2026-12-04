@@ -10,6 +10,8 @@
 //! only.
 
 #![cfg(feature = "store")]
+// The helpers below serve the Unix-only cases too; elsewhere some go unused.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 mod ci_common;
 mod e4_common;

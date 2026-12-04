@@ -225,11 +225,18 @@ fn sweepable(name: &str) -> bool {
     pack != STATE_NAME && pack != STATE_TEMP && device_name(pack)
 }
 
+/// Writes `bytes` as a new file at `path`. Whatever was at the name before is
+/// removed first, and the create refuses any entry that is still there, so a
+/// symbolic link is not followed and a named pipe does not hold the write.
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StateFault> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(StateFault::Io("io-write")),
+    }
     let mut file = crate::fsperm::private_options()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
         .map_err(|_| StateFault::Io("io-write"))?;
     file.write_all(bytes).map_err(|_| StateFault::Io("io-write"))?;

@@ -38,6 +38,7 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 /// 0600), for files opened or created in place: locks and a store's data
 /// files. An existing file keeps its mode.
 pub(crate) fn private_options() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut o = OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
