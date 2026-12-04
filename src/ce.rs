@@ -23,16 +23,16 @@ use std::fmt;
 
 use crate::varint;
 
-const TAG_NULL: u8 = 0x00;
-const TAG_FALSE: u8 = 0x01;
-const TAG_TRUE: u8 = 0x02;
-const TAG_INT: u8 = 0x03;
-const TAG_NUM: u8 = 0x04;
-const TAG_STR: u8 = 0x05;
-const TAG_BYTES: u8 = 0x06;
-const TAG_LIST: u8 = 0x07;
-const TAG_MAP: u8 = 0x08;
-const TAG_REF: u8 = 0x09;
+pub(crate) const TAG_NULL: u8 = 0x00;
+pub(crate) const TAG_FALSE: u8 = 0x01;
+pub(crate) const TAG_TRUE: u8 = 0x02;
+pub(crate) const TAG_INT: u8 = 0x03;
+pub(crate) const TAG_NUM: u8 = 0x04;
+pub(crate) const TAG_STR: u8 = 0x05;
+pub(crate) const TAG_BYTES: u8 = 0x06;
+pub(crate) const TAG_LIST: u8 = 0x07;
+pub(crate) const TAG_MAP: u8 = 0x08;
+pub(crate) const TAG_REF: u8 = 0x09;
 
 /// Most nested lists and maps accepted in one value.
 ///
@@ -336,46 +336,66 @@ fn read_i64(input: &[u8]) -> Result<(i64, usize), Error> {
 
 /// Reports whether `text` is a JSON number (RFC 8259).
 fn is_json_number(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    if bytes.first() == Some(&b'-') {
-        i = 1;
+    is_json_number_bytes(text.as_bytes())
+}
+
+/// Reports whether `bytes` is a JSON number (RFC 8259). Every valid JSON
+/// number is pure ASCII and therefore valid UTF-8.
+pub(crate) fn is_json_number_bytes(bytes: &[u8]) -> bool {
+    check_json_number_bytes_bounded(bytes, bytes.len()).0
+}
+
+/// Reports whether `bytes` is a JSON number (RFC 8259), inspecting at most
+/// `max_scan` bytes, and returns `(is_valid, bytes_inspected)`.
+pub(crate) fn check_json_number_bytes_bounded(bytes: &[u8], max_scan: usize) -> (bool, usize) {
+    if bytes.is_empty() {
+        return (false, 0);
     }
-    if i >= bytes.len() {
-        return false;
+    let limit = bytes.len().min(max_scan);
+    let mut i = 0;
+    if i >= limit {
+        return (false, i);
+    }
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= limit {
+            return (false, i);
+        }
     }
     if bytes[i] == b'0' {
         i += 1;
     } else if bytes[i].is_ascii_digit() {
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
     } else {
-        return false;
+        return (false, i + 1);
     }
-    if i < bytes.len() && bytes[i] == b'.' {
+    if i < limit && bytes[i] == b'.' {
         i += 1;
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i == start {
-            return false;
+            return (false, (i + 1).min(limit));
         }
     }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+    if i < limit && (bytes[i] == b'e' || bytes[i] == b'E') {
         i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if i < limit && (bytes[i] == b'+' || bytes[i] == b'-') {
             i += 1;
         }
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i == start {
-            return false;
+            return (false, (i + 1).min(limit));
         }
     }
-    i == bytes.len()
+    let ok = i == bytes.len();
+    let inspected = if ok { i } else { (i + 1).min(limit) };
+    (ok, inspected)
 }
