@@ -265,6 +265,30 @@ fn a_database_pack_relabelled_as_a_level_is_refused_on_both_paths() {
     assert_eq!(err.exit_code(), 2);
 }
 
+/// The slice root alone is off: `SRCS` names the database tree as the
+/// profile does and the witness climbs to a state of that tree, but to a
+/// state the Snapshot did not sign (another level root, the root climbed to
+/// match). Refused on both paths, as the slice root.
+#[test]
+fn a_slice_root_alone_off_the_snapshot_state_is_refused_on_both_paths() {
+    let fx = db_pack();
+    let body = body_of(&fx.file);
+    let header = Candidate::open(&fx.file).expect("opens").root();
+    let mut skeleton = Skeleton::decode(&section_bytes(&body, SEC_SLCW)).expect("slcw");
+    let Anchor::State { tree: Tree::Db, levels, .. } = &mut skeleton.anchor else { panic!("a database witness climbs to a state") };
+    levels.clear();
+    levels.push((7, Hash([0x66; 32])));
+    let level_roots = levels.clone();
+    skeleton.root = State { db_root: header, level_roots }.hash().expect("another state");
+    let body = with_section(&body, SEC_SLCW, &skeleton.encode().expect("slcw again"));
+    let (file, trust) = resealed(&body, &fx.file);
+
+    let err = verify_offline(&file, &trust, &fx.profile).expect_err("offline took another state's slice");
+    assert!(matches!(&err, PackFault::Tampered(why) if why.contains("slice root")), "{err:?}");
+    let device = on_device(&file, &trust, &fx.profile);
+    assert!(device.as_ref().is_err_and(|why| why.contains("slice root")), "{device:?}");
+}
+
 /// Mythos A-1, direction two. The level-1 pack carries the database
 /// profile and a witness anchored at its own root (`Anchor::Db`). A
 /// verifier that trusts the database profile must not take two graded rows

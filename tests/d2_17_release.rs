@@ -217,6 +217,49 @@ fn an_older_floor_file_is_caught_by_the_line() {
     assert!(!dir.0.join("c-old.out").exists());
 }
 
+fn staged_line(floor: &std::path::Path) -> PathBuf {
+    let mut name = floor.file_name().expect("name").to_os_string();
+    name.push(".line.next");
+    floor.with_file_name(name)
+}
+
+/// Mythos F-5: a commit that stopped after its floor and before its line
+/// (power lost between the two) left the floor naming the line it staged
+/// and the older line in place. The next build finishes the commit instead
+/// of finding the line forever unbound; a staged line the floor does not
+/// name is left alone and binds nothing.
+#[test]
+fn a_commit_stopped_between_its_floor_and_its_line_is_finished() {
+    let p = profile();
+    let repo = repo_for(&p);
+    let dir = tmp("floor-torn");
+    let mut fl = fleet(&p);
+    let (rec_a, _, _) = released(&repo, "A", None, &dir.0, &spec(&p), &mut fl);
+    let line = line_file(&fl.floor).expect("line name");
+    let before = fs::read(&line).expect("the line before the delivery");
+    record_delivery(&fl.floor, &rec_a).expect("the delivery is recorded");
+    let after = fs::read(&line).expect("the line after the delivery");
+    assert_ne!(before, after, "the delivery moved the line");
+    assert!(!staged_line(&fl.floor).exists(), "a finished commit leaves no staged line");
+
+    // The state a stop between the floor and the line leaves.
+    fs::write(staged_line(&fl.floor), &after).expect("the staged line");
+    fs::write(&line, &before).expect("the older line still in place");
+    build_with(&repo, "B", "B", Some(&rec_a), &fl.floor, &dir.0.join("b.out"), &spec(&p)).expect("the build finishes the commit");
+    assert_eq!(fs::read(&line).expect("line"), after, "the staged line is in place");
+    assert!(!staged_line(&fl.floor).exists());
+
+    // A staged line the floor does not name: ignored, and the pair stands.
+    fs::write(staged_line(&fl.floor), b"not a line").expect("a stray staged line");
+    build_with(&repo, "B", "B", Some(&rec_a), &fl.floor, &dir.0.join("b2.out"), &spec(&p)).expect("a build beside a stray staged line");
+    assert_eq!(fs::read(&line).expect("line"), after);
+    // The same older line with no staged one is still refused.
+    fs::remove_file(staged_line(&fl.floor)).expect("remove the stray");
+    fs::write(&line, &before).expect("the older line alone");
+    let err = build_with(&repo, "B", "B", Some(&rec_a), &fl.floor, &dir.0.join("b3.out"), &spec(&p)).expect_err("an older line alone");
+    assert_eq!(tampered(err), "publish line binding");
+}
+
 /// A first publish replayed any number of times leaves the line file as
 /// it was: the first target is written once and never again. A line file
 /// that is lost is not made again (see the deleted-line test).

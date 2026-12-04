@@ -1084,8 +1084,10 @@ fn long_table_name_formal(name_len: usize, rows: usize, trusted: &ReleaseProfile
     file
 }
 
-/// 1500 rows of one table with a 256 KiB name: each packed row keeps its own
-/// copy of the name, 384 MiB from a file of about 380 KiB.
+/// 1500 rows of one table with a 256 KiB name: each packed row would keep
+/// its own copy of the name, 384 MiB from a file of about 380 KiB. A table
+/// name is at most 255 bytes, as writers make it (Mythos F-1), so the file
+/// is refused before any row is copied.
 #[test]
 fn packed_rows_count_the_table_name_of_every_row() {
     let _serial = serial();
@@ -1096,8 +1098,144 @@ fn packed_rows_count_the_table_name_of_every_row() {
     let candidate = Candidate::open(&file).expect("formal frame");
     let (got, peak) = peak_during(|| catch_unwind(AssertUnwindSafe(|| bind_release(&file, &candidate, &trusted).err())));
     let got = got.unwrap_or_else(|_| panic!("bind_release panicked"));
-    assert!(copy_limit(got.as_ref(), file.len()), "long table name: {got:?}");
-    assert!(peak < file.len() + budget + (8 << 20), "bind_release held {peak} bytes at once");
+    assert!(matches!(got, Some(Error::Limit { what: "table name", max: 255 })), "long table name: {got:?}");
+    assert!(peak < file.len() + (8 << 20), "bind_release held {peak} bytes at once");
+}
+
+const SEC_HIDX: u16 = 5;
+
+/// Offset, inside `RECS`, of the first row entry of table 0.
+fn first_row(pack: &[u8]) -> usize {
+    let (_, off, _) = section(pack, SEC_RECS);
+    read_u32(pack, off + 12 + 8) as usize
+}
+
+/// Mythos F-1: rows that all name the same id bytes. Each row's id fits
+/// the id region; together they do not, and every later pass would read
+/// the shared bytes once per row.
+#[test]
+fn overlapping_record_ids_are_refused_at_open() {
+    let _serial = serial();
+    let pack = default_pack();
+    assert!(Frozen::from_bytes(&pack, OpenCheck::Crc).is_ok());
+    let row = first_row(&pack);
+    let (_, off, _) = section(&pack, SEC_RECS);
+    let first_id = read_u32(&pack, off + row);
+    // Row 0 and row 1 both name the four id bytes "a1a2".
+    let bad = with_u32(&pack, SEC_RECS, row + 4, 4);
+    let bad = with_u32(&bad, SEC_RECS, row + 24, first_id);
+    let bad = with_u32(&bad, SEC_RECS, row + 28, 4);
+    let got = Frozen::from_bytes(&bad, OpenCheck::Crc).err();
+    assert!(matches!(got, Some(Error::Corrupt { what: "record ids overlap", .. })), "{got:?}");
+}
+
+/// `count` records `r00000`.. of table `cards`, hot and uncompressed.
+fn rows_pack(count: usize) -> Vec<u8> {
+    let records = (0..count)
+        .map(|i| Record::Live { id: format!("r{i:05}"), fields: vec![field("w", (i % 200) as u8, Value::Int(1))] })
+        .collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    build_pack(&src, &FreezeProfile::default()).expect("pack")
+}
+
+/// Mythos F-1: every row put in one run of hash slots from slot 0 (a
+/// layout `Crc` does not walk) and a self-test of many misses. Each miss
+/// that starts in the run walks it to its end; the self-test used to take
+/// time that grows with rows times queries. It now stops at its work bound.
+#[test]
+fn a_self_test_walking_a_crowded_run_stops_at_its_work_bound() {
+    const ROWS: usize = 2048;
+    const MISSES: usize = 40_000;
+    let _serial = serial();
+    let pack = rows_pack(ROWS);
+    let (_, off, _) = section(&pack, SEC_HIDX);
+    let capacity = read_u32(&pack, off + 4) as usize;
+    let mut slots = 1u32.to_le_bytes().to_vec();
+    slots.extend_from_slice(&(capacity as u32).to_le_bytes());
+    for slot in 0..capacity {
+        let row = if slot < ROWS { slot as u32 } else { u32::MAX };
+        slots.extend_from_slice(&row.to_le_bytes());
+    }
+    let crowded = replace_section(&pack, SEC_HIDX, &slots);
+    let mut tests = 1u32.to_le_bytes().to_vec();
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&(MISSES as u32).to_le_bytes());
+    for i in 0..MISSES {
+        for text in ["cards".to_owned(), format!("zz{i:06}")] {
+            tests.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            tests.extend_from_slice(text.as_bytes());
+        }
+    }
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&[0; 32]);
+    let bad = replace_section(&crowded, SEC_SELFTEST, &tests);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("crc open does not walk the slots");
+    let got = opened.selftest().err();
+    assert!(matches!(got, Some(Error::Limit { what: "pack work", .. })), "crowded self-test: {got:?}");
+    // The pack as built passes its own self-test well inside the bound.
+    Frozen::from_bytes(&pack, OpenCheck::Full).expect("full open").selftest().expect("selftest");
+}
+
+/// Mythos F-7: a candidate and a file it was not opened from (here, half
+/// of it) are an error, not an out-of-range slice.
+#[test]
+fn a_candidate_with_another_file_is_an_error_not_a_panic() {
+    let _serial = serial();
+    let file = formal_from(&default_pack(), vec![0xff]);
+    let candidate = Candidate::open(&file).expect("formal frame");
+    let half = &file[..file.len() / 2];
+    let got = catch_unwind(|| cretula::frozen::pack::selftest_digests(half, &candidate).err());
+    let got = got.unwrap_or_else(|_| panic!("selftest_digests panicked on a short file"));
+    assert!(got.is_some(), "a short file passed");
+}
+
+/// Mythos F-7: a record body too short for its field count yields an
+/// error from `fields()`, as `field()` does, not an empty iterator.
+#[test]
+fn a_short_record_body_is_an_error_in_fields() {
+    let _serial = serial();
+    let pack = default_pack();
+    let row = first_row(&pack);
+    let bad = with_u32(&pack, SEC_RECS, row + 12, 2);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("crc open does not walk bodies");
+    let rec = opened.get("cards", "a1").expect("lookup").expect("row");
+    let first = rec.fields().next();
+    assert!(matches!(first, Some(Err(_))), "a two-byte body read as no fields");
+}
+
+/// Mythos F-3: a list of a million one-byte nulls becomes a million 32-byte
+/// values while the full open checks the record hash. Those values now
+/// count toward the same copy bound as the text a proof pass copies. Here
+/// 53 records each copy one shared 8 KiB string through 1000 references
+/// (about 434 MB in all, under the bound of 256 times the file) and one
+/// record holds the nulls (about 35 MB more as values): under the bound when
+/// only the text counted, over it with the values.
+#[test]
+fn values_built_from_a_record_count_toward_the_copy_bound() {
+    const NULLS: usize = 1 << 20;
+    const RECORDS: usize = 53;
+    const REFS: usize = 1000;
+    let _serial = serial();
+    let text = varied_text(8 << 10);
+    let mut records = vec![Record::Live { id: "n".to_owned(), fields: vec![field("nulls", 1, Value::List(vec![Value::Null; NULLS]))] }];
+    for i in 0..RECORDS {
+        records.push(Record::Live {
+            id: format!("t{i:03}"),
+            fields: vec![field("tags", (i % 200) as u8, Value::List(vec![Value::Str(text.clone()); REFS]))],
+        });
+    }
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let pack = build_pack(&src, &FreezeProfile::default()).expect("pack");
+    let budget = PROOF_COPY_RATIO as usize * pack.len();
+    let text_copies = RECORDS * REFS * text.len();
+    let values = 32 * (NULLS + RECORDS * REFS);
+    assert!(text_copies + 4 * pack.len() < budget, "the text alone must fit: file {} bytes", pack.len());
+    assert!(text_copies + values > budget + 4 * pack.len(), "the values must not fit: file {} bytes", pack.len());
+    let (got, peak) = peak_during(|| Frozen::from_bytes(&pack, OpenCheck::Full).err());
+    assert!(copy_limit(got.as_ref(), pack.len()), "values were not counted: {got:?}");
+    assert!(peak < pack.len() + budget + (8 << 20), "the full open held {peak} bytes at once");
 }
 
 /// A CE value of `depth` nested lists, each declaring `count` items, then

@@ -18,3 +18,5 @@ src/j1_ci.rs	fs::create_dir(&a_dir).expect("a dir");	2	Test only (land_tests, pr
 src/j1_ci.rs	fs::create_dir(&dir).expect("dir");	1	Test only (prepared_tests): the test's own directory.
 src/frozen/build.rs	use std::os::unix::fs::{PermissionsExt, symlink};	1	Test only (scratch_tests): plants a symbolic link the floor files must refuse.
 src/frozen/build.rs	std::fs::write(&victim, b"someone's file").expect("victim");	1	Test only (scratch_tests): the file the planted links point to.
+src/bin/cretula-verify.rs	use std::os::unix::fs::OpenOptionsExt;	1	The offline checker opens an input file read-only and non-blocking; never creates a file.
+src/bin/cretula-verify.rs	std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)	1	The same read-only, non-blocking open of an input file; never creates a file.

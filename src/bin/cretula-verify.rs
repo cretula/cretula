@@ -704,14 +704,19 @@ enum ReadError {
     Message(String),
 }
 
-/// Reads at most `max` bytes of one regular file. The file is opened once
-/// (non-blocking on Unix, so a FIFO swapped in does not hang the open), its
-/// type and size are taken from that handle, and the read itself stops one
-/// byte past `max`: a file that grows or is replaced after the check is
-/// still cut off.
+/// Reads at most `max` bytes of one regular file. A path that is not a
+/// regular file is refused before it is opened. The file is then opened
+/// once (non-blocking where the flag's value is confirmed, so a FIFO swapped
+/// in after that check does not hang the open), its type and size are taken
+/// from that handle, and the read itself stops one byte past `max`: a file
+/// that grows or is replaced after the check is still cut off.
 fn read_bounded(path: &str, max: usize) -> Result<Vec<u8>, ReadError> {
     use std::io::Read;
 
+    let named = std::fs::metadata(path).map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
+    if !named.is_file() {
+        return Err(ReadError::Message("path is not a file".to_owned()));
+    }
     let file = open_nonblocking(Path::new(path)).map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
     let meta = file.metadata().map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
     if !meta.is_file() {
@@ -730,37 +735,23 @@ fn read_bounded(path: &str, max: usize) -> Result<Vec<u8>, ReadError> {
 }
 
 /// `O_NONBLOCK`: opening a FIFO with no writer returns at once instead of
-/// waiting. A regular file reads the same either way.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+/// waiting. A regular file reads the same either way. The value differs
+/// between systems and between Linux architectures, so it is set only where
+/// it is confirmed: macOS (`0x0004`) and Linux on x86-64 and AArch64, which
+/// use the generic `0o4000`. Elsewhere the open is the plain one, after the
+/// path check of [`read_bounded`].
+#[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const O_NONBLOCK: i32 = 0o4000;
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }

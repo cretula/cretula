@@ -65,7 +65,9 @@ Every module-level `MAX_*`, `*_MAX`, `*_VERSION`, `*_MINOR`, `FORMAT`, and `IX_F
 | `src/frozen/format.rs:189` | `MAX_ROWS` | `vpk-1.0`, `vpk-1.1` | `1_000_000` |
 | `src/frozen/format.rs:192` | `BLOCK_RAW_MAX` | `vpk-1.0`, `vpk-1.1` | `1 << 30` |
 | `src/frozen/format.rs:196` | `HOT_RAW_MAX` | `vpk-1.0`, `vpk-1.1` | `1 << 30` |
-| `src/frozen/format.rs:212` | `REQM_MAX` | `vpk-1.1` | `1 << 20` |
+| `src/frozen/format.rs:211` | `READ_ID_MAX` | `vpk-1.0`, `vpk-1.1` | `1024` |
+| `src/frozen/format.rs:213` | `READ_TABLE_NAME_MAX` | `vpk-1.0`, `vpk-1.1` | `255` |
+| `src/frozen/format.rs:221` | `REQM_MAX` | `vpk-1.1` | `1 << 20` |
 | `src/frozen/recomputed.rs:44` | `MAX_CONTAINER_LEN` | `recomputed` | `proof::MAX_SLICE_LEN` |
 | `src/frozen/recomputed.rs:47` | `CONTAINER_VERSION` | `recomputed` | `1` |
 | `src/frozen/recomputed.rs:65` | `MAX_NODE_ENTRIES` | `recomputed` | `512` |

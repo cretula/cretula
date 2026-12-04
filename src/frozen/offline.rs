@@ -373,7 +373,9 @@ fn is_local(file: &[u8]) -> bool {
 /// `REQM`/`SLCW` wait for [`signed_sections`].
 fn frame(file: &[u8]) -> Result<Opened, PackFault> {
     if is_local(file) {
-        return match Frozen::from_bytes(file, OpenCheck::Full) {
+        // The frame and the checksums only: a 1.0 pack is refused either
+        // way, and a full open of bytes nobody signed is work for nothing.
+        return match Frozen::from_bytes(file, OpenCheck::Crc) {
             Ok(_) => Err(PackFault::LocalPack),
             Err(err) => Err(frame_fault(err)),
         };

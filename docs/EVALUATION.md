@@ -6,7 +6,7 @@ The byte format is not yet frozen. This page is evaluation only. Do not store pr
 
 `cretula-verify` can check one formal data pack offline. The check does not open a database, call Git, or use the network. You obtain the trust bundle, the genesis id, the lowest anchor, the release profile, and the required list from the publisher, apart from the pack. When those come from the same place as the pack, a pass only says the pack agrees with that place.
 
-The lowest anchor is required. Offline verification knows only the revocations in the trust bundle it was given. Compare the printed anchor head and release sequence with what the publisher currently announces.
+The lowest anchor is required. Offline verification knows only the revocations in the trust bundle it was given. Compare the printed anchor head, release seal id, and pack hash with what the publisher currently announces; the release sequence alone does not tell two seals of one sequence apart. `release-head` is the newest release in the trust bundle, and `superseded: yes` says the pack is older than it.
 
 The first time you accept a publisher's keys, that step is trust on first use. After that, rely on key continuity.
 
@@ -60,6 +60,7 @@ anchor-head: 1:cc0eff76b15539e797551187b70b955deec833ce8fa02f9750142631ba8451f9
 release-seal: 2
 release-seal-id: abdf493d9075d6d2d33e04f77e71abb6c298d353e1666c17519a120044675a40
 pack-hash: 6b4099313d869fe179abf9f26933420c0361d6979597515b1661382fe39e0ea7
+release-head: 2:abdf493d9075d6d2d33e04f77e71abb6c298d353e1666c17519a120044675a40
 ```
 
 Exit 0 accepts the pack. Exit 2 means the bytes do not check. Exit 3 means the bytes check and the trust does not. Exit 4 is usage, including a missing `--min-anchor`. A device uses the files the publisher handed it, not this fixture.

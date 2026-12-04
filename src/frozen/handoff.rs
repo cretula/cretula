@@ -876,8 +876,8 @@ impl Signable {
     /// must be the trusted record's fully verified last release
     /// ([`Signable::unsigned_release`]); and both keys are checked for their
     /// roles under the effective anchor. Then `signer` is called once for
-    /// the Release seal's [`Seal::signing_message`] and once for the
-    /// Snapshot seal's, each with the key it must sign with, and each
+    /// the Snapshot seal's [`Seal::signing_message`] and then once for the
+    /// Release seal's, each with the key it must sign with, and each
     /// signature must verify under that key.
     ///
     /// # Errors
@@ -917,7 +917,11 @@ impl Signable {
             seal.check().map_err(|fault| Error::invalid(&format!("an unsigned seal does not pass its rules before signing ({})", fault.code())))?;
         }
         before(&release, &snapshot)?;
-        for (seal, key) in [(&mut release, release_key), (&mut snapshot, snapshot_key)] {
+        // The Snapshot first: when its signer fails (a hardware key not
+        // there), no Release signature for this seq exists. A Release signed
+        // and then dropped would leave a second seal of the same seq the
+        // next attempt does not match.
+        for (seal, key) in [(&mut snapshot, snapshot_key), (&mut release, release_key)] {
             let message = seal.signing_message()?;
             seal.sig = signer(key, &message)?;
             if seal.sig.key() != key || seal.verify_sig().is_err() {

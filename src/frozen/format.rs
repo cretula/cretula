@@ -207,6 +207,15 @@ pub(crate) const COLD_RAW_RATIO: u64 = 64;
 /// bodies, proofs, and every string a value names, each time it is named.
 /// Many 13-byte references to one string would otherwise each copy it.
 pub(crate) const PROOF_COPY_RATIO: u64 = 256;
+/// Longest record id a reader takes. Writers keep ids to 512 bytes.
+pub(crate) const READ_ID_MAX: usize = 1024;
+/// Longest table name a reader takes, as writers do.
+pub(crate) const READ_TABLE_NAME_MAX: usize = 255;
+/// One pass over a pack (a full open, a self-test, a release binding) may
+/// take at most this many steps per byte of the file: a hash probe is one
+/// step plus the id bytes it compares. A self-test query that walks a
+/// long probe run, repeated, cannot then outgrow the file.
+pub(crate) const WORK_RATIO: u64 = 64;
 /// Largest `REQM` payload decoded, in bytes. It is checked before the
 /// profile is decoded; a real profile is a few KiB.
 pub(crate) const REQM_MAX: u64 = 1 << 20;

@@ -56,7 +56,7 @@ The verifier handles public data only. The signature checks are not constant-tim
 
 `cretula-verify pack` does not open a store, call Git, or use the network (`src/frozen/offline.rs`). The trust bundle, the genesis id, the minimum anchor, the profile, and the required list come from the caller, not from the pack. When they come from the same place as the pack, a pass only says the pack matches what that place claims.
 
-Offline verification knows only the revocations in the trust bundle it was given. The minimum anchor is the only freshness floor. Compare the anchor head and the release seal sequence that the check prints with what the publisher currently announces.
+Offline verification knows only the revocations in the trust bundle it was given. The minimum anchor is the only freshness floor. Compare the anchor head, the release seal id, and the pack hash that the check prints with what the publisher currently announces; the release seal sequence alone is not enough, because two seals can share one sequence number. An accepted pack is acceptable under the trust bundle given, not necessarily the newest release: the check prints the bundle's release head and `superseded: yes` when the pack is older, and `--release <seq>:<id>` accepts only that one seal.
 
 ## Known residual risks
 
