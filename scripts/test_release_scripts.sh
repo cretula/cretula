@@ -14,13 +14,20 @@
 #   candidate       the list to sign for this repository's HEAD, built with
 #                   the real scripts as release-candidate.yml builds it, then
 #                   recomputed
+#   manifest-check  release_manifest.sh check on lists that are off by one
+#                   space or a TAB
 #   release.yml     its parsed shape (scripts/check_release_workflow.rb):
 #                   trigger, inputs, jobs, permissions of every workflow,
 #                   action pins, script pins, cargo only with --no-verify
-#                   after the guard; gate's first step and the guard run
-#                   with chosen inputs
-# Needs git, cargo, tar, bash, ruby and ssh-keygen with -Y, and must run in
-# a git checkout. Exits non-zero if any case does not behave as expected.
+#                   after the guard, no step or job that carries on after a
+#                   failure or is skipped, no unpinned script; gate's first
+#                   step, the guard, and the steps that stop the release
+#                   (candidate on main, the signed list's ci run, the list
+#                   hash, the script pins) run with chosen inputs in
+#                   throwaway trees and repositories
+# Needs git, cargo, tar, bash, ruby, sha256sum and ssh-keygen with -Y, and
+# must run in a git checkout. Exits non-zero if any case does not behave as
+# expected.
 
 set -eu
 
@@ -209,6 +216,19 @@ t "allowed_signers changed and signed with the old key" \
     vs "$k/signers_a" "$k/signers_ab" "$k/signers_ab.sig_a" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
 summary verify_signed
 
+# ---- release_manifest.sh check: fields separated by exactly one space
+
+ml=$v/release-v$version.txt
+sed '5s/^artifact: \([0-9a-f]*\) /artifact: \1  /' "$ml" > "$tmp/ml_two_spaces"
+sed '6s/$/ /' "$ml" > "$tmp/ml_trailing"
+sed "7s/^\(file: [0-9a-f]*\) /\1$(printf '\t')/" "$ml" > "$tmp/ml_tab"
+mc() { sh "$here/release_manifest.sh" check "$1" && echo "format ok"; }
+t "the fixture list" expect_ok "format ok" mc "$ml"
+t "two spaces before the .crate name" expect_fail "line 5: fields not separated by exactly one space" mc "$tmp/ml_two_spaces"
+t "a trailing space on an artifact line" expect_fail "line 6: fields not separated by exactly one space" mc "$tmp/ml_trailing"
+t "a TAB between the hash and the path" expect_fail "line 7: fields not separated by exactly one space" mc "$tmp/ml_tab"
+summary manifest-check
+
 # ---- previous release from the crates.io index
 
 prev() { sh "$here/verify_signed.sh" previous "$2" "$1"; }
@@ -354,7 +374,7 @@ summary candidate
 
 # ---- release.yml
 
-wf() { ruby "$here/check_release_workflow.rb" "$top" "$1"; }
+wf() { ruby "$here/check_release_workflow.rb" "$top" "$@"; }
 t "no tag or push trigger" expect_ok "ok: the only trigger" wf trigger
 t "inputs; mode defaults to rehearsal" expect_ok "ok: inputs" wf inputs
 t "jobs, needs, conditions, environments, permissions" expect_ok "ok: jobs" wf jobs
@@ -367,6 +387,8 @@ t "tag and GitHub release steps" expect_ok "ok: gate checks the tag" wf tag-and-
 t "ci runs query limited to push runs on main" expect_ok "ok: the ci runs query" wf ci-query
 t "a run can be repeated" expect_ok "ok: a run can be repeated" wf resume
 t "the later jobs check the list against verify-signed's hash" expect_ok "ok: github-release and publish check" wf list-hash
+t "no job or step continues after a failure or is skipped" expect_ok "ok: no job or step" wf no-soft-fail
+t "every trusted script that runs is pinned" expect_ok "ok: every trusted script" wf pinned-only
 t "no program from the candidate: cargo --no-verify after the guard, toolchain fixed" \
     expect_ok "ok: cargo only packages and publishes" wf no-candidate-code
 c_first_use() {
@@ -432,6 +454,96 @@ t "guard: the candidate has .cargo/config.toml" expect_fail "refusing: ./.cargo 
 t "guard: a .cargo folder in the parent" expect_fail "refusing: ../.cargo exists" guard cargo-parent
 t "guard: the candidate has build.rs" expect_fail "refusing: the candidate has build.rs" guard build-rs
 t "guard: Cargo.toml names a build script" expect_fail "names a build script" guard build-key
+
+# The other stop steps, run as GitHub runs a bash step, against a throwaway
+# origin: main has A, then C, which adds the signed list for 0.2.0 naming
+# ci run 47150000002; branch side has B, which is not on main.
+# <ws>/candidate is a clone of it, as in the workflow.
+gs() { bash --noprofile --norc -eo pipefail "$@"; }
+wx=$tmp/wfrun
+gc() { git -c user.name=release-test -c user.email=release-test@example.invalid -c commit.gpgsign=false "$@"; }
+git -c init.defaultBranch=main init -q --bare "$wx/origin.git"
+git -c init.defaultBranch=main init -q "$wx/seed"
+echo a > "$wx/seed/a"
+git -C "$wx/seed" add a
+gc -C "$wx/seed" commit -q -m A
+wa=$(git -C "$wx/seed" rev-parse HEAD)
+git -C "$wx/seed" checkout -q -b side
+echo b > "$wx/seed/b"
+git -C "$wx/seed" add b
+gc -C "$wx/seed" commit -q -m B
+wb=$(git -C "$wx/seed" rev-parse HEAD)
+git -C "$wx/seed" checkout -q main
+mkdir -p "$wx/seed/release-signatures/v0.2.0"
+printf 'cretula release manifest v1\nversion: 0.2.0\ncommit: %s\nci-run: 47150000002\n' "$wa" \
+    > "$wx/seed/release-signatures/v0.2.0/release-v0.2.0.txt"
+echo sig > "$wx/seed/release-signatures/v0.2.0/release-v0.2.0.txt.sig"
+git -C "$wx/seed" add -A
+gc -C "$wx/seed" commit -q -m C
+git -C "$wx/seed" push -q "$wx/origin.git" main side
+git clone -q "$wx/origin.git" "$wx/ws/candidate"
+mkdir -p "$wx/rt"
+
+# gate: the candidate commit is on main.
+wf step-run gate 'The candidate commit is on main' > "$wx/onmain.sh"
+onmain() {
+    git -C "$wx/ws/candidate" checkout -q --detach "$1"
+    : > "$tmp/gh_output"
+    (cd "$wx/ws/candidate" && IN_COMMIT=$2 GITHUB_OUTPUT="$tmp/gh_output" gs "$wx/onmain.sh") &&
+        cat "$tmp/gh_output"
+}
+t "on main: a commit on main" expect_ok "commit=$wa" onmain "$wa" "$wa"
+t "on main: a commit only on another branch" expect_fail "is not on main" onmain "$wb" "$wb"
+t "on main: the checked out commit is not the input" expect_fail "checked out $wa, not $wb" onmain "$wa" "$wb"
+
+# verify-signed: the signed list on main names the ci run gate checked.
+wf step-run verify-signed 'Signature files from main' > "$wx/sigfiles.sh"
+sigfiles() {
+    git -C "$wx/ws/candidate" checkout -q --detach "$wa"
+    (cd "$wx/ws/candidate" && RUNNER_TEMP="$wx/rt" VERSION=0.2.0 CI_RUN=$1 gs "$wx/sigfiles.sh") &&
+        echo "the list names the same run"
+}
+t "ci-run: the run gate checked" expect_ok "the same run" sigfiles 47150000002
+t "ci-run: another run" expect_fail "does not name ci run 47150000003" sigfiles 47150000003
+t "ci-run: a prefix of the run id" expect_fail "does not name ci run 4715000000," sigfiles 4715000000
+
+# github-release and publish: the downloaded list is the one verify-signed
+# hashed. The step's exit status is what counts, not its output.
+mkdir -p "$wx/rt/release"
+printf 'the list\n' > "$wx/rt/release/release-v0.2.0.txt"
+lgood=$(sha256sum "$wx/rt/release/release-v0.2.0.txt" | cut -d ' ' -f 1)
+lother=$(printf 'another list\n' | sha256sum | cut -d ' ' -f 1)
+lupper=$(printf '%s' "$lgood" | tr a-f A-F)
+listcheck() {
+    wf step-run "$1" "The downloaded list is the one verify-signed checked" > "$wx/list.sh" || return 1
+    RUNNER_TEMP="$wx/rt" VERSION=0.2.0 LIST_SHA256=$2 gs "$wx/list.sh"
+}
+for j in github-release publish; do
+    t "$j: the list verify-signed hashed" expect_ok "release-v0.2.0.txt: OK" listcheck "$j" "$lgood"
+    t "$j: another list" expect_fail "release-v0.2.0.txt: FAILED" listcheck "$j" "$lother"
+    t "$j: no hash from verify-signed" expect_fail "verify-signed gave no list hash" listcheck "$j" ""
+    t "$j: the hash in upper case" expect_fail "verify-signed gave no list hash" listcheck "$j" "$lupper"
+done
+
+# Every job: the release scripts are the pinned ones (one byte more; one
+# script gone).
+pinned=$(ruby -ryaml -e 'print YAML.safe_load(File.read(ARGV[0]))["env"]["RELEASE_SCRIPTS_SHA256"]' "$top/.github/workflows/release.yml")
+pincheck() {
+    wf step-run "$1" 'Release scripts are the pinned ones' > "$wx/pin.sh" || return 1
+    rm -rf "$wx/trusted"
+    mkdir -p "$wx/trusted/scripts"
+    cp "$top"/scripts/*.sh "$wx/trusted/scripts/"
+    case $2 in
+    byte) printf '\n' >> "$wx/trusted/scripts/ci_gate.sh" ;;
+    gone) rm "$wx/trusted/scripts/verify_signed.sh" ;;
+    esac
+    (cd "$wx/trusted" && RELEASE_SCRIPTS_SHA256=$pinned gs "$wx/pin.sh")
+}
+for j in gate verify-signed github-release publish; do
+    t "$j: scripts as pinned" expect_ok "verify_signed.sh: OK" pincheck "$j" none
+    t "$j: ci_gate.sh one byte longer" expect_fail "ci_gate.sh: FAILED" pincheck "$j" byte
+    t "$j: verify_signed.sh missing" expect_fail "verify_signed.sh" pincheck "$j" gone
+done
 summary release.yml
 
 exit "$failed"
