@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use cretula::Error;
+use cretula::{Error, Hash};
 use cretula::build::{
     BundleKey, BundlePick, BundleSpec, DumpSource, FreezeProfile, GroupSpec, LetterSpec, PoolSpec, TrieSpec,
     build_pack,
@@ -20,8 +20,9 @@ use cretula::build::{
 use cretula::ce::{self, Value};
 use cretula::crc32c::crc32c;
 use cretula::frozen::pack::{Candidate, Frozen, OpenCheck, PartKey, bind_release, selftest_formal};
-use cretula::frozen_profile::{ProfileTree, ReleaseProfile};
+use cretula::frozen_profile::{ProfileTree, ReleaseProfile, Skeleton};
 use cretula::hash::sha256::sha256;
+use cretula::proof::Anchor;
 use cretula::record::Field;
 use cretula::vlz;
 use cretula::vtx::{Dump, Record};
@@ -928,4 +929,164 @@ fn reqm_over_cap_is_refused() {
     let (got, largest) = largest_during(|| bind_release(&file, &candidate, &trusted).err());
     assert!(matches!(got, Some(Error::Limit { what: "reqm", max: REQM_MAX })), "large REQM: {got:?}");
     assert!(largest < LARGE, "REQM check asked for {largest} bytes");
+}
+
+/// The hash `HIDX` slots use for a record id.
+fn id_slot_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+/// A formal 1.1 file with one table named by `name_len` bytes and `rows`
+/// empty records, a release profile that matches `trusted`, and an empty
+/// skeleton, so `bind_release` reaches the packed rows.
+fn long_table_name_formal(name_len: usize, rows: usize, trusted: &ReleaseProfile) -> Vec<u8> {
+    let table_name = format!("t{}", "a".repeat(name_len - 1));
+    let mut names = 1u32.to_le_bytes().to_vec();
+    names.extend_from_slice(&(table_name.len() as u32).to_le_bytes());
+    names.extend_from_slice(table_name.as_bytes());
+
+    let mut parts = 1u32.to_le_bytes().to_vec();
+    parts.extend_from_slice(&[0; 8]);
+
+    let rows_off = 24usize;
+    let id_blob = rows_off + rows * 24;
+    let id_of = |i: usize| format!("r{i:04}");
+    let id_len = id_of(0).len();
+    let body_off = id_blob + rows * id_len;
+    let mut ids = Vec::new();
+    let mut entries = Vec::new();
+    for i in 0..rows {
+        let id = id_of(i);
+        entries.extend_from_slice(&((id_blob + ids.len()) as u32).to_le_bytes());
+        entries.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        entries.extend_from_slice(&(body_off as u32).to_le_bytes());
+        entries.extend_from_slice(&4u32.to_le_bytes());
+        entries.extend_from_slice(&[0; 8]);
+        ids.extend_from_slice(id.as_bytes());
+    }
+    let mut recs = 1u32.to_le_bytes().to_vec();
+    recs.extend_from_slice(&(id_blob as u32).to_le_bytes());
+    recs.extend_from_slice(&(body_off as u32).to_le_bytes());
+    recs.extend_from_slice(&0u32.to_le_bytes());
+    recs.extend_from_slice(&(rows as u32).to_le_bytes());
+    recs.extend_from_slice(&(rows_off as u32).to_le_bytes());
+    recs.extend_from_slice(&entries);
+    recs.extend_from_slice(&ids);
+    // every row shares one empty body
+    recs.extend_from_slice(&0u32.to_le_bytes());
+
+    let cap = (rows * 2).next_power_of_two();
+    let mut slots = vec![u32::MAX; cap];
+    for i in 0..rows {
+        let mut at = id_slot_hash(id_of(i).as_bytes()) as usize & (cap - 1);
+        while slots[at] != u32::MAX {
+            at = (at + 1) & (cap - 1);
+        }
+        slots[at] = i as u32;
+    }
+    let mut hidx = 1u32.to_le_bytes().to_vec();
+    hidx.extend_from_slice(&(cap as u32).to_le_bytes());
+    for slot in slots {
+        hidx.extend_from_slice(&slot.to_le_bytes());
+    }
+
+    let mut proof = ((rows + 1) as u32).to_le_bytes().to_vec();
+    let first = 4 + (rows + 1) * 4;
+    for i in 0..=rows {
+        proof.extend_from_slice(&((first + i * 36) as u32).to_le_bytes());
+    }
+    proof.resize(first + rows * 36, 0);
+
+    let mut selftest = 1u32.to_le_bytes().to_vec();
+    selftest.extend_from_slice(&[0; 12 + 32]);
+
+    let srcs = ce::encode(&Value::Map(vec![
+        ("version".to_owned(), Value::Int(1)),
+        ("tree".to_owned(), Value::List(vec![Value::Str("db".to_owned())])),
+        (
+            "state".to_owned(),
+            Value::Map(vec![
+                ("db_root".to_owned(), Value::Bytes(vec![0; 32])),
+                ("level_roots".to_owned(), Value::List(vec![])),
+            ]),
+        ),
+        ("git".to_owned(), Value::Bytes(vec![0x33; 20])),
+        ("policy".to_owned(), Value::Bytes(vec![0x44; 32])),
+    ]))
+    .expect("source section");
+    let slcw = Skeleton { root: Hash::ZERO, anchor: Anchor::Db, tables: Vec::new() }.encode().expect("skeleton");
+    let sections: Vec<(u16, Vec<u8>)> = vec![
+        (1, names),
+        (2, parts),
+        (3, 0u32.to_le_bytes().to_vec()),
+        (SEC_RECS, recs),
+        (5, hidx),
+        (7, proof),
+        (12, selftest),
+        (13, srcs),
+        (14, slcw),
+        (15, trusted.to_ce().expect("reqm")),
+    ];
+    let mut body = vec![0u8; PACK_HEADER + sections.len() * PACK_DIR];
+    let mut cursor = body.len();
+    for (index, (kind, bytes)) in sections.iter().enumerate() {
+        let at = PACK_HEADER + index * PACK_DIR;
+        put_u16(&mut body, at, *kind);
+        put_u16(&mut body, at + 2, 1);
+        put_u64(&mut body, at + 8, cursor as u64);
+        put_u64(&mut body, at + 16, bytes.len() as u64);
+        put_u32(&mut body, at + 24, crc32c(bytes));
+        cursor += bytes.len();
+    }
+    for (_, bytes) in &sections {
+        body.extend_from_slice(bytes);
+    }
+    body[..4].copy_from_slice(b"VPK1");
+    put_u16(&mut body, 4, 1);
+    put_u16(&mut body, 6, 1);
+    put_u32(&mut body, 8, 3);
+    put_u64(&mut body, 12, 7);
+    body[52..84].copy_from_slice(&trusted.profile_hash().expect("profile hash").0);
+    put_u32(&mut body, 84, sections.len() as u32);
+    let header = crc32c(&body[..88]);
+    put_u32(&mut body, 88, header);
+    let body_len = body.len() as u32;
+    put_u32(&mut body, 92, body_len);
+    let digest = sha256(&body);
+    let mut file = body;
+    file.extend_from_slice(&digest);
+    let release = loose_seal("release", 0x09);
+    let snapshot = loose_seal("snapshot", 0x0a);
+    let total = 12 + 6 + release.len() + 6 + snapshot.len() + 4;
+    let mut trailer = b"VTRL".to_vec();
+    trailer.extend_from_slice(&1u16.to_le_bytes());
+    trailer.extend_from_slice(&2u16.to_le_bytes());
+    trailer.extend_from_slice(&(total as u32).to_le_bytes());
+    push_item(&mut trailer, 1, &release);
+    push_item(&mut trailer, 2, &snapshot);
+    let crc = crc32c(&trailer);
+    trailer.extend_from_slice(&crc.to_le_bytes());
+    file.extend_from_slice(&trailer);
+    file
+}
+
+/// 1500 rows of one table with a 256 KiB name: each packed row keeps its own
+/// copy of the name, 384 MiB from a file of about 380 KiB.
+#[test]
+fn packed_rows_count_the_table_name_of_every_row() {
+    let _serial = serial();
+    let trusted = ReleaseProfile { tree: ProfileTree::Db, tables: Vec::new() };
+    let file = long_table_name_formal(256 << 10, 1500, &trusted);
+    let budget = PROOF_COPY_RATIO as usize * file.len();
+    assert!(budget < 1500 * (256 << 10), "file is {} bytes", file.len());
+    let candidate = Candidate::open(&file).expect("formal frame");
+    let (got, peak) = peak_during(|| catch_unwind(AssertUnwindSafe(|| bind_release(&file, &candidate, &trusted).err())));
+    let got = got.unwrap_or_else(|_| panic!("bind_release panicked"));
+    assert!(copy_limit(got.as_ref(), file.len()), "long table name: {got:?}");
+    assert!(peak < file.len() + budget + (8 << 20), "bind_release held {peak} bytes at once");
 }

@@ -3347,6 +3347,8 @@ struct BodyField {
 
 #[cfg(feature = "frozen")]
 fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_name: &str) -> Result<crate::frozen_profile::PackedRow> {
+    // Every row keeps its own copy of the table name.
+    cx.cache.charge(cx.file.len(), table_name.len())?;
     let (id, masked, body) = {
         let row = &cx.frame.tables[table_index].rows[row_index];
         let id = id_text(cx.file, row)?;
@@ -3356,7 +3358,7 @@ fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_
         cx.cache.charge(cx.file.len(), id.len() + body.len())?;
         (id.to_owned(), row.masked, body.to_vec())
     };
-    let body_fields = body_fields(cx, &body, masked)?;
+    let mut body_fields = body_fields(cx, &body, masked)?;
     let index = global_row(cx.frame, table_index, row_index);
     let proof = proof_slice(cx.file, &cx.frame.proof, index)?;
     cx.cache.charge(cx.file.len(), proof.len())?;
@@ -3383,15 +3385,15 @@ fn packed_row(cx: &mut ProofCx<'_>, table_index: usize, row_index: usize, table_
             let nonce_bytes = reader.take(16)?;
             let mut proof_nonce = [0u8; 16];
             proof_nonce.copy_from_slice(nonce_bytes);
-            let body = body_fields.get(body_at).ok_or(corrupt("proof kept field"))?;
+            let body = body_fields.get_mut(body_at).ok_or(corrupt("proof kept field"))?;
             if body.name_id != name_id {
                 return Err(corrupt("proof kept field"));
             }
             if body.nonce != proof_nonce {
                 return Err(tampered("nonce"));
             }
-            cx.cache.charge(cx.file.len(), body.ce.len())?;
-            let ce = body.ce.clone();
+            // The value was charged when it was read; move it, do not copy it.
+            let ce = std::mem::take(&mut body.ce);
             let commitment = vcommit_of(&proof_nonce, &ce);
             fields.push(crate::frozen_profile::PackedField {
                 name,
