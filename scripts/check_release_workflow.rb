@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 h4lo-void
+#
+# Checks the shape of .github/workflows/release.yml (and the permissions
+# and action pins of every workflow) from the parsed YAML, not from its
+# layout. scripts/test_release_scripts.sh runs it once per check:
+#
+#   ruby scripts/check_release_workflow.rb <repo> <check>
+#
+# Prints "ok: <what>" and exits 0, or prints why and exits 1. The checks
+# first-step-run and first-use-pins print data for the caller instead.
+# Ruby standard library only (yaml, digest); Ruby 2.6 or later.
+
+require 'yaml'
+require 'digest'
+
+$root, $check = ARGV
+$wfdir = File.join($root.to_s, '.github', 'workflows')
+
+def die(msg)
+  puts msg
+  exit 1
+end
+
+def ok(msg)
+  puts "ok: #{msg}"
+  exit 0
+end
+
+def load_wf(path)
+  YAML.safe_load(File.read(path))
+end
+
+# YAML 1.1 reads the key `on` as true.
+def triggers(wf)
+  wf.key?('on') ? wf['on'] : wf[true]
+end
+
+def workflows
+  Dir.glob(File.join($wfdir, '*.{yml,yaml}')).sort.map { |f| [File.basename(f), load_wf(f)] }
+end
+
+R = load_wf(File.join($wfdir, 'release.yml'))
+JOBS = R['jobs'] || {}
+IF_RELEASE = "needs.gate.outputs.mode == 'release'".freeze
+SCRIPTS = %w[ci_gate.sh check_sbom.sh release_manifest.sh sbom.sh verify_signed.sh].freeze
+PIN_RUN = %q(printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -).freeze
+TRUSTED = '$GITHUB_WORKSPACE/trusted/scripts'.freeze
+
+def job(name)
+  JOBS[name] || die("release.yml has no job #{name}")
+end
+
+def step(jobname, stepname)
+  job(jobname)['steps'].find { |s| s['name'] == stepname } || die("#{jobname}: no step \"#{stepname}\"")
+end
+
+case $check
+when 'trigger'
+  on = triggers(R)
+  die("on: #{on.inspect}") unless on.is_a?(Hash) && on.keys == ['workflow_dispatch']
+  ok('the only trigger is workflow_dispatch')
+
+when 'inputs'
+  i = triggers(R)['workflow_dispatch']['inputs'] || {}
+  die("inputs: #{i.keys.inspect}") unless i.keys == %w[version commit mode]
+  %w[version commit].each do |k|
+    die("#{k}: #{i[k].inspect}") unless i[k]['type'] == 'string' && i[k]['required'] == true
+  end
+  m = i['mode']
+  unless m['type'] == 'choice' && m['options'] == %w[rehearsal release] &&
+         m['default'] == 'rehearsal' && m['required'] == true
+    die("mode: #{m.inspect}")
+  end
+  ok('inputs version, commit, and mode: rehearsal (default) or release')
+
+when 'jobs'
+  die("top-level permissions: #{R['permissions'].inspect}") unless R['permissions'] == {}
+  want = {
+    'gate' => [{ 'contents' => 'read', 'actions' => 'read' }, nil, nil, nil],
+    'verify-signed' => [{ 'contents' => 'read' }, nil, nil, 'gate'],
+    'publish' => [{ 'contents' => 'read', 'id-token' => 'write' }, 'release', IF_RELEASE, %w[gate verify-signed]],
+    'github-release' => [{ 'contents' => 'write' }, 'release', IF_RELEASE, %w[gate publish]]
+  }
+  die("jobs: #{JOBS.keys.inspect}") unless JOBS.keys == want.keys
+  want.each do |n, (perm, env, cond, needs)|
+    j = JOBS[n]
+    die("#{n}: permissions #{j['permissions'].inspect}") unless j['permissions'] == perm
+    die("#{n}: environment #{j['environment'].inspect}") unless j['environment'] == env
+    die("#{n}: if #{j['if'].inspect}") unless j['if'] == cond
+    die("#{n}: needs #{j['needs'].inspect}") unless j['needs'] == needs
+  end
+  outs = job('gate')['outputs']
+  die("gate outputs: #{outs.inspect}") unless outs['mode'] == '${{ steps.target.outputs.mode }}'
+  ok('jobs, needs, conditions, environments and permissions')
+
+when 'first-step'
+  s = job('gate')['steps'][0]
+  die("gate's first step is #{s['name'].inspect}") unless s['name'] == 'Started by hand from main'
+  want = {
+    'EVENT' => '${{ github.event_name }}', 'REF' => '${{ github.ref }}',
+    'IN_VERSION' => '${{ inputs.version }}', 'IN_COMMIT' => '${{ inputs.commit }}',
+    'IN_MODE' => '${{ inputs.mode }}'
+  }
+  die("its env is #{s['env'].inspect}") unless s['env'] == want
+  die("its id is #{s['id'].inspect}") unless s['id'] == 'target' && s['shell'] == 'bash'
+  die('it reads ${{ }} inside run') if s['run'].include?('${{')
+  ok("gate's first step, its inputs bound to github.event_name, github.ref and inputs")
+
+when 'first-step-run'
+  print job('gate')['steps'][0]['run']
+  exit 0
+
+when 'writers'
+  writers = []
+  workflows.each do |b, w|
+    scan = lambda do |where, p|
+      if p == 'write-all' || (p.is_a?(Hash) && p['contents'] == 'write')
+        writers << where
+      end
+    end
+    scan.call(b, w['permissions'])
+    (w['jobs'] || {}).each { |n, j| scan.call("#{b}/#{n}", j['permissions']) }
+  end
+  die("contents: write in #{writers.inspect}") unless writers == ['release.yml/github-release']
+  ok('only release.yml/github-release can write to the repository')
+
+when 'pinned-actions'
+  bad = []
+  workflows.each do |b, w|
+    (w['jobs'] || {}).each do |n, j|
+      uses = (j['steps'] || []).map { |s| s['uses'] }.compact
+      uses << j['uses'] if j['uses']
+      uses.each { |u| bad << "#{b}/#{n}: #{u}" unless u =~ /\A[^@\s]+@[0-9a-f]{40}\z/ }
+    end
+  end
+  die("not pinned to a commit: #{bad.inspect}") unless bad.empty?
+  ok('every action is pinned to a full commit SHA')
+
+when 'trusted-scripts'
+  JOBS.each do |n, j|
+    steps = j['steps']
+    steps.each do |s|
+      next unless s['uses'].to_s.start_with?('actions/checkout@')
+      path = (s['with'] || {})['path']
+      die("#{n}: a checkout without path trusted or candidate") unless %w[trusted candidate].include?(path)
+      if path == 'trusted' && s['with']['ref'] != '${{ github.sha }}'
+        die("#{n}: the trusted checkout is not github.sha")
+      end
+    end
+    users = []
+    steps.each_with_index do |s, k|
+      r = s['run'].to_s
+      die("#{n}/#{s['name']}: runs a script that is not from #{TRUSTED}") if r.gsub(TRUSTED, '') =~ %r{scripts/}
+      if r.include?('"$S/') && !r.include?(%(S="#{TRUSTED}"))
+        die("#{n}/#{s['name']}: uses $S without setting it to #{TRUSTED}")
+      end
+      users << k if r.include?(TRUSTED)
+    end
+    next if users.empty?
+    tc = steps.index { |s| s['uses'].to_s.start_with?('actions/checkout@') && (s['with'] || {})['path'] == 'trusted' }
+    pin = steps.index { |s| s['run'].to_s.strip == PIN_RUN && s['working-directory'] == 'trusted' }
+    die("#{n}: no trusted checkout before the pinned-hash check") unless tc && pin && tc < pin
+    die("#{n}: a release script runs before the pinned-hash check") unless pin < users.min
+  end
+  ok('release scripts come only from the trusted checkout of github.sha, after the pinned-hash check')
+
+when 'pins'
+  lines = R['env']['RELEASE_SCRIPTS_SHA256'].to_s.lines.map(&:chomp).reject(&:empty?)
+  names = []
+  lines.each do |l|
+    m = %r{\A([0-9a-f]{64})  scripts/([a-z_]+\.sh)\z}.match(l) or die("not a pin line: #{l}")
+    names << m[2]
+    actual = Digest::SHA256.file(File.join($root, 'scripts', m[2])).hexdigest
+    unless actual == m[1]
+      die("scripts/#{m[2]} is #{actual}, release.yml pins #{m[1]}: update RELEASE_SCRIPTS_SHA256")
+    end
+  end
+  die("pinned scripts: #{names.inspect}") unless names == SCRIPTS
+  ok('the pinned hashes match scripts/')
+
+when 'first-use-pins'
+  puts R['env']['FIRST_USE_FINGERPRINTS'].to_s.lines.map(&:strip).reject(&:empty?).sort
+  exit 0
+
+when 'tag-and-release'
+  names = job('github-release')['steps'].map { |s| s['name'] }
+  a = names.index('Create the tag on the candidate commit')
+  b = names.index('Create, check and publish the GitHub release')
+  die("github-release steps: #{names.inspect}") unless a && b && a < b
+  t = step('github-release', 'Create the tag on the candidate commit')['run']
+  ['-X POST', '/git/refs")', '"$S/ci_gate.sh" tag', '/git/ref/tags/v$VERSION"'].each do |x|
+    die("the tag step lacks #{x}") unless t.include?(x)
+  end
+  r = step('github-release', 'Create, check and publish the GitHub release')['run']
+  ['--verify-tag --draft', '-F draft=false', 'check_release "$id"', 'tag_on_commit'].each do |x|
+    die("the release step lacks #{x}") unless r.include?(x)
+  end
+  g = step('gate', 'No tag v<version>, or only one on the candidate commit')['run']
+  die('gate does not read the tag with ci_gate.sh tag') unless g.include?(%("#{TRUSTED}/ci_gate.sh" tag))
+  ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes')
+
+when 'ci-query'
+  r = step('gate', 'ci passed on this commit for a push to main, in the run the signed list names')['run']
+  die('the ci runs query is not limited to push runs on main') unless r.include?('runs?head_sha=$COMMIT&event=push&branch=main&per_page=100')
+  ok('the ci runs query asks for push runs on main only')
+
+when 'resume'
+  ps = job('publish')['steps']
+  skip = "steps.state.outputs.published == 'no'"
+  auth = ps.find { |s| s['uses'].to_s.start_with?('rust-lang/crates-io-auth-action@') }
+  pub = ps.find { |s| s['name'] == 'Publish' }
+  die('the token exchange or cargo publish runs for a version crates.io has') unless auth && pub && auth['if'] == skip && pub['if'] == skip
+  cmp = step('publish', 'The crate on crates.io matches the signed list')
+  die('the crates.io comparison is conditional') if cmp['if']
+  up = job('verify-signed')['steps'].find { |s| s['uses'].to_s.start_with?('actions/upload-artifact@') }
+  die('the artifact upload cannot run twice') unless up && up['with']['overwrite'] == true
+  ok('a run can be repeated: publish skips a version crates.io has and still checks it')
+
+else
+  die("unknown check: #{$check}")
+end

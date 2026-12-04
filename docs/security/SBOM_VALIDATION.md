@@ -21,11 +21,12 @@ The validator resolved the two schema references
 (`spdx.schema.json` and `jsf-0.82.schema.json`) from the same tag and
 printed `valid` for the software bill and the cryptographic bill.
 
-A release attaches `sbom.md`. After the result above is a pass, a release
-may also attach `sbom.cdx.json` and `cbom.cdx.json` produced by the
-scripts. Those JSON files are built from the packaged `.crate` and are
-not stored in this tree, because the package hash changes when the
-packaged bytes change.
+While the result above is not a pass, a release attaches `sbom.md`. With
+the result a pass, as it is now, a release attaches `sbom.cdx.json`
+instead, produced by `scripts/sbom.sh` from the packaged `.crate`
+(RELEASING.md, "SBOM"). `scripts/cbom.sh` output is not attached. The
+JSON is not stored in this tree, because the package hash changes when
+the packaged bytes change.
 
 `scripts/check_sbom.sh` checks required fields for a regression test. It
 does not replace the schema check in this file.

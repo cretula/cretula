@@ -12,10 +12,19 @@
 #       Prints the id of the run that counts: the newest qualifying run, or
 #       <run-id> (the ci-run of the signed manifest) if it qualifies.
 #       <runs.json> is the answer to
-#       GET /repos/{repo}/actions/workflows/ci.yml/runs?head_sha=<sha>
+#       GET /repos/{repo}/actions/workflows/ci.yml/runs?head_sha=<sha>&event=push&branch=main
+#       (filtered, so pull requests from anyone cannot grow the list past
+#       one page; a partial list is refused)
 #   ci_gate.sh check <sha> <runs.json> <jobs.json> [<run-id>]
 #       Selects the run as above and checks its jobs. <jobs.json> is the
 #       answer to GET /repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100
+#   ci_gate.sh tag <version> <sha> <http-status> <answer.json>
+#       Reads the answer to GET /repos/{repo}/git/ref/tags/v<version>
+#       (or to the POST /repos/{repo}/git/refs that created it). Prints
+#       "absent" for 404; "present" for 200, or "created" for 201, when the
+#       answer is exactly refs/tags/v<version> as a plain tag on <sha>.
+#       Anything else fails: a tag elsewhere, an annotated tag, another
+#       status. The release workflow never moves or replaces a tag.
 #
 # POSIX sh and awk only; no jq.
 
@@ -194,7 +203,28 @@ check_run_id() {
     printf '%s\n' "$1" | grep -Eq '^[1-9][0-9]*$' || die "not a run id: $1"
 }
 
-[ $# -ge 1 ] || die "usage: ci_gate.sh select <sha> <runs.json> [<run-id>] | check <sha> <runs.json> <jobs.json> [<run-id>]"
+tag_state() {
+    version=$1 sha=$2 status=$3 answer=$4
+    printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "not a version: $version"
+    case $status in
+    404) echo absent; return 0 ;;
+    200) state=present ;;
+    201) state=created ;;
+    *) die "tag v$version: unexpected HTTP status $status" ;;
+    esac
+    [ -f "$answer" ] || die "no such file: $answer"
+    flat "$answer" "$tmp/ref.flat"
+    LC_ALL=C awk -F '\t' -v ref="\"refs/tags/v$version\"" -v sha="$sha" '
+$1 == "/ref" { r = $2 } $1 == "/object/type" { t = $2 } $1 == "/object/sha" { s = $2 }
+END {
+    if (r != ref) { printf "ci_gate: the answer is for %s, not %s\n", r, ref > "/dev/stderr"; exit 1 }
+    if (t != "\"commit\"") { printf "ci_gate: %s is a %s object, not a plain tag on a commit\n", ref, t > "/dev/stderr"; exit 1 }
+    if (s != "\"" sha "\"") { printf "ci_gate: %s points at %s, not %s\n", ref, s, "\"" sha "\"" > "/dev/stderr"; exit 1 }
+}' "$tmp/ref.flat" || die "tag v$version exists and is not on $sha; the release workflow does not move it"
+    echo "$state"
+}
+
+[ $# -ge 1 ] || die "usage: ci_gate.sh select <sha> <runs.json> [<run-id>] | check <sha> <runs.json> <jobs.json> [<run-id>] | tag <version> <sha> <http-status> <answer.json>"
 cmd=$1
 shift
 case "$cmd" in
@@ -210,6 +240,11 @@ check)
     [ $# -eq 3 ] || check_run_id "$4"
     run=$(select_run "$1" "$2" "${4-}") || exit 1
     check_jobs "$1" "$run" "$3"
+    ;;
+tag)
+    [ $# -eq 4 ] || die "usage: ci_gate.sh tag <version> <sha> <http-status> <answer.json>"
+    check_sha "$2"
+    tag_state "$@"
     ;;
 *)
     die "unknown command: $cmd"

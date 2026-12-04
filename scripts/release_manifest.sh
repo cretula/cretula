@@ -27,16 +27,21 @@
 #       files with the same hashes; prints "manifest match N/N".
 #   release_manifest.sh sbom <.crate> <out-dir>
 #       Run at the top of a checkout of the release commit. Writes the SBOM
-#       to attach into <out-dir> and prints its path: sbom.cdx.json from
-#       scripts/sbom.sh once docs/security/SBOM_VALIDATION.md records the
-#       schema check as passed ("| Result | pass"), otherwise a copy of
-#       docs/security/sbom.md. scripts/sbom.sh must print the same bytes
-#       for the same .crate, or the rebuild comparisons fail.
+#       to attach into <out-dir> and prints its path, and nothing else, on
+#       standard output: sbom.cdx.json once the checkout's
+#       docs/security/SBOM_VALIDATION.md records the schema check as passed
+#       ("| Result | pass"), otherwise a copy of the checkout's
+#       docs/security/sbom.md. The JSON comes from sbom.sh and is checked by
+#       check_sbom.sh next to this script, never from the checkout, so
+#       checking a commit runs no program from that commit. sbom.sh must
+#       print the same bytes for the same .crate, or the rebuild
+#       comparisons fail.
 
 set -eu
 
 prog=release_manifest
 die() { echo "$prog: $*" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -170,11 +175,13 @@ sbom() {
     [ -d "$out" ] || die "no such directory: $out"
     # The JSON SBOM ships only when the validation record says exactly
     # "| Result | pass |" once and no row is still pending or failed.
-    if [ -f scripts/sbom.sh ] && [ -f docs/security/SBOM_VALIDATION.md ] &&
+    if [ -f docs/security/SBOM_VALIDATION.md ] &&
         [ "$(grep -Ec '^\| Result \| pass \|[[:space:]]*$' docs/security/SBOM_VALIDATION.md)" = 1 ] &&
         ! grep -Eiq '\|[[:space:]]*(pending|fail|failed)[[:space:]]*\|' docs/security/SBOM_VALIDATION.md; then
-        sh scripts/sbom.sh "$crate" > "$out/sbom.cdx.json" || die "scripts/sbom.sh failed"
-        sh scripts/check_sbom.sh "$out/sbom.cdx.json" || die "scripts/check_sbom.sh rejected the SBOM"
+        sh "$here/sbom.sh" "$crate" > "$out/sbom.cdx.json" || die "sbom.sh failed"
+        # Its "sbom fields ok" goes to standard error: standard output is
+        # the path the caller reads.
+        sh "$here/check_sbom.sh" "$out/sbom.cdx.json" >&2 || die "check_sbom.sh rejected the SBOM"
         printf '%s\n' "$out/sbom.cdx.json"
     elif [ -f docs/security/sbom.md ]; then
         cp docs/security/sbom.md "$out/sbom.md"
