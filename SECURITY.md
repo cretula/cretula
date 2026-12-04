@@ -18,8 +18,6 @@ Use GitHub Private vulnerability reporting: open this repository's **Security** 
 
 Reports about cryptography are in scope. That covers how signatures are checked, which algorithms are used, and how keys are handled. See [docs/security/KEY_MANAGEMENT.md](docs/security/KEY_MANAGEMENT.md).
 
-You may also report a vulnerability to the commercial contact listed in [LICENSING.md](LICENSING.md).
-
 The first response to a report is best effort. No number of days is promised.
 
 Coordinated disclosure is 90 days. Please wait 90 days after the report before you publish the details.
