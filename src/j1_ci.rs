@@ -712,14 +712,16 @@ fn discard_stage(stage: &Path, failed: Error) -> Error {
     }
 }
 
-/// The bytes of the file at `path`, read again from the disk.
+/// The bytes of the store file at `path`, read again from the disk as a
+/// store opens its files (only a regular file, no symbolic link followed,
+/// no wait on a named pipe).
 fn read_back(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(feature = "fault-injection")]
     if land_fault(LandFault::ReadBackFails) {
         return Err(io::Error::other("injected read-back failure"));
     }
-    #[allow(unused_mut)]
-    let mut bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut crate::storage::vfs::open_store_file(path)?, &mut bytes)?;
     #[cfg(feature = "fault-injection")]
     if land_fault(LandFault::ReadBackDiffers)
         && let Some(last) = bytes.last_mut()
@@ -1088,13 +1090,18 @@ fn check_git(req: &CheckRequest<'_>) -> std::result::Result<(Git, Oid), Cause> {
     Ok((git, tree))
 }
 
-/// The store file's bytes; `None` when it does not exist.
+/// The store file's bytes; `None` when it does not exist. Read as a store
+/// opens its files: only a regular file, no symbolic link followed, no
+/// wait on a named pipe.
 fn read_store(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Io(e)),
-    }
+    let mut file = match crate::storage::vfs::open_store_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(Error::Io)?;
+    Ok(Some(bytes))
 }
 
 fn candidate_parents(git: &mut Git, base: &Oid, head: &Oid, merge: &Oid) -> std::result::Result<Oid, Cause> {

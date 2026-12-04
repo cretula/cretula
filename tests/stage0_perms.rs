@@ -181,6 +181,109 @@ fn perms_6b_an_existing_device_directory_must_be_the_accounts_own() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// F1 of the store attack round, the rule of D-8 for a store's directory:
+/// a lock file someone else removes is a second lock, so a writable open
+/// (and a create) takes group and other write off this account's own
+/// directory, keeps a sticky one as it is, and refuses a symbolic link and a
+/// directory of another account (a sticky one of `root` aside). A read-only
+/// open changes nothing.
+#[cfg(unix)]
+#[test]
+fn perms_8_a_writable_open_checks_the_store_directory() {
+    use cretula::storage::log::LogBackend;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let base = s0::scratch("p8");
+    fs::create_dir_all(&base).expect("base");
+    let dir_mode = |p: &Path| fs::symlink_metadata(p).expect("metadata").permissions().mode() & 0o7777;
+    let wide = base.join("wide");
+    fs::create_dir(&wide).expect("dir");
+    fs::set_permissions(&wide, fs::Permissions::from_mode(0o777)).expect("chmod");
+    drop(LogBackend::create(OsVfs, &wide, s0::NAME, s0::config()).expect("create"));
+    assert_eq!(dir_mode(&wide), 0o755, "a create takes group and other write off");
+    fs::set_permissions(&wide, fs::Permissions::from_mode(0o775)).expect("chmod");
+    assert!(open_snapshot(OsVfs, &wide, s0::NAME, s0::config()).is_ok(), "read-only open");
+    assert_eq!(dir_mode(&wide), 0o775, "a read-only open changes nothing");
+    drop(s0::open(&wide));
+    assert_eq!(dir_mode(&wide), 0o755, "a writable open takes group write off");
+
+    let sticky = base.join("sticky");
+    fs::create_dir(&sticky).expect("dir");
+    fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).expect("chmod");
+    drop(LogBackend::create(OsVfs, &sticky, s0::NAME, s0::config()).expect("a sticky directory of the account"));
+    drop(s0::open(&sticky));
+    assert_eq!(dir_mode(&sticky), 0o1777, "a sticky directory keeps its mode");
+
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&wide, &link).expect("link");
+    fs::set_permissions(&wide, fs::Permissions::from_mode(0o777)).expect("chmod");
+    assert!(LogBackend::open(OsVfs, &link, s0::NAME, s0::config()).is_err(), "a symbolic link to the directory is refused");
+    assert!(LogBackend::create(OsVfs, &link, "other", s0::config()).is_err(), "also by a create");
+    assert_eq!(dir_mode(&wide), 0o777, "and not followed");
+    assert!(!wide.join("other.vlog").exists() && !wide.join("other.open").exists(), "nothing made through it");
+
+    let me = fs::metadata(&wide).expect("metadata").uid();
+    if me != 0 {
+        // Another account's directory, not sticky: refused before anything.
+        let foreign = Path::new("/");
+        let before = dir_mode(foreign);
+        let err = LogBackend::create(OsVfs, foreign, "cretula-p8", s0::config()).err().expect("another account's directory");
+        assert!(format!("{err}").contains("another account could remove"), "{err}");
+        assert_eq!(dir_mode(foreign), before);
+    }
+    // A sticky directory of root (the shared temporary directory).
+    let shared = ["/tmp", "/private/tmp"].iter().map(Path::new).find(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && m.uid() == 0 && m.permissions().mode() & 0o1000 != 0)
+    });
+    if let Some(shared) = shared {
+        let name = format!("cretula-p8-{}", std::process::id());
+        let before = dir_mode(shared);
+        let made = LogBackend::create(OsVfs, shared, &name, s0::config()).map(drop);
+        for ext in ["vlog", "vidx", "lock", "open"] {
+            let _ = fs::remove_file(shared.join(format!("{name}.{ext}")));
+        }
+        assert!(made.is_ok(), "a sticky directory of root: {:?}", made.err());
+        assert_eq!(dir_mode(shared), before, "keeps its mode");
+    }
+    // macOS: `/tmp` is a link to `/private/tmp`, so it is refused by that
+    // name, before anything is made there.
+    let tmp = Path::new("/tmp");
+    if fs::symlink_metadata(tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+        let name = format!("cretula-p8-link-{}", std::process::id());
+        let err = LogBackend::create(OsVfs, tmp, &name, s0::config()).err().expect("/tmp as a link");
+        assert!(format!("{err}").contains("symbolic link"), "{err}");
+        assert!(!tmp.join(format!("{name}.open")).exists(), "nothing made through it");
+    }
+    fs::set_permissions(&sticky, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// The store attack round, F3 beyond the backend: a compare reads the store
+/// file whole by its path. A named pipe at that path does not hold the
+/// compare: it is not a regular file, and the compare is a fault.
+#[cfg(unix)]
+#[test]
+fn perms_9_a_named_pipe_at_a_compared_store_holds_no_compare() {
+    use cretula::gitsrc::Oid;
+    use cretula::j1_ci::{self, CompareRequest, CompareStatus};
+    let repo = ci_common::Line::new(&[]).materialize();
+    let hex = repo.hex("G");
+    let dir = s0::scratch("p9");
+    fs::create_dir_all(&dir).expect("dir");
+    let store = dir.join("s.vlog");
+    let made = std::process::Command::new("mkfifo").arg(&store).status().expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (repo_dir, at) = (repo.dir.clone(), store.clone());
+    std::thread::spawn(move || {
+        let oid = Oid::from_hex(&hex).expect("oid");
+        let status = j1_ci::compare_root(&CompareRequest { repo: &repo_dir, oid: &oid, store: &at, now_ms: 1, genesis: ci_common::genesis() }).status;
+        let _ = tx.send(status);
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(got.ok(), Some(CompareStatus::Fault), "the compare returns at once, as a fault");
+}
+
 /// (6) The device's pack-state directory: every directory the open makes
 /// is 0700; the state file, an installed pack, and the lock are 0600.
 #[cfg(unix)]

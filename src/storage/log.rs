@@ -17,12 +17,24 @@
 //!   or finding it damaged only costs a replay of the log.
 //! - `<name>.lock`: writer lock. `<name>.open`: every open handle holds a
 //!   shared lock; maintenance holds it exclusively. Neither is ever written.
+//!   A lock belongs to the open file, so a writable open first checks that
+//!   no other account may remove them ([`Vfs::secure_dir`]), and under the
+//!   locks a handle checks that both are still the files at their names
+//!   before a transaction starts, before its commit writes (the log too),
+//!   and before a rewrite or a swap goes on ([`Vfs::still_names`]).
 //! - `<name>.rewrite-pending`: a whole-file rewrite being written.
 //!
 //! Everything a transaction publishes is in the log: objects, key-value
 //! operations, the new local state object, and a commit frame carrying the
 //! transaction's commit log records. So `.vidx` is only a cache; deleting it
-//! and reopening gives the same logical contents.
+//! and reopening gives the same logical contents. An open that uses it
+//! checks it against the log only where that needs no replay: it must end
+//! at the newest commit frame (offset, end, CRC), and the head, the local
+//! state, and that commit's log records must be the frame's; each object
+//! is checked against its frame when read. The key-value tables and the
+//! older commit log records are taken as `.vidx` holds them: a `.vidx`
+//! changed by someone who can write it (its CRCs take no key) is served
+//! until [`VerifyLevel::Full`] compares the index with the log.
 //!
 //! # Commit (both [`Durability`] levels)
 //!
@@ -265,8 +277,10 @@ impl<V: Vfs> Shared<V> {
     /// write access. A file that is not a regular file (a symbolic link is
     /// never followed) or whose mode cannot be changed (another account's)
     /// fails the open. A read-only open ([`open_snapshot`]) never changes
-    /// them.
+    /// them. The directory is checked first ([`Vfs::secure_dir`]): another
+    /// account that may remove a lock file there makes a second lock.
     fn tighten_files(&self) -> Result<()> {
+        self.vfs.secure_dir(&self.dir)?;
         for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING, LOCK, OPEN] {
             self.vfs.tighten(&self.path(ext))?;
         }
@@ -435,6 +449,22 @@ impl<V: Vfs> Shared<V> {
             && ix.head_frame + HDR as u64 + u64::from(fh.len) == ix.log_len
             && crc32c(frame.get(4..).unwrap_or_default()) == fh.crc;
         if !bound {
+            return None;
+        }
+        // The frame is the log's own, so the newest commit log records
+        // `.vidx` claims must be the ones it carries. Only those: the rest of
+        // the commit log and the key-value tables are taken from `.vidx` as
+        // they are (a full verify compares them with the log). Its head,
+        // transaction, and local state need no comparison here: `settle`
+        // keeps the base only at a slot of its transaction with the same
+        // head and local state whose commit frame passes `check_tail`
+        // (`logfmt::choose`); a base behind the slots is followed by the
+        // transactions parsed after it, which must continue its transaction
+        // number and replace its head and local state.
+        let commit = logfmt::CommitRec::decode(frame.get(HDR..)?).ok()?;
+        let records = commit.records();
+        let newest = ix.log.len().checked_sub(records.len())?;
+        if records.iter().enumerate().any(|(i, r)| ix.log.get(&(newest + i)) != Some(r)) {
             return None;
         }
         let loc = ix.objects.get(&ix.local_hash)?;
@@ -1089,6 +1119,7 @@ impl<V: Vfs> LogBackend<V> {
             open: super::next_origin(),
             committed: super::Committed::default(),
         });
+        sh.vfs.secure_dir(&sh.dir)?;
         let open_lock = sh.vfs.open(&sh.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
             return Err(Error::Busy {
@@ -1240,7 +1271,7 @@ impl<V: Vfs> LogBackend<V> {
         if repair && (be.shared.exists(PENDING)? || be.shared.exists(PENDING_GIT)?) && be.writer.try_lock()? {
             let r = match be.open_lock.try_lock() {
                 Ok(true) => {
-                    let r = be.resolve_pending(&mut slot);
+                    let r = be.check_held().and_then(|()| be.resolve_pending(&mut slot));
                     let _ = be.open_lock.unlock();
                     r
                 }
@@ -1525,6 +1556,23 @@ impl<V: Vfs> LogBackend<V> {
             file,
             ix,
         })
+    }
+
+    /// The two lock files this handle locks are still the files at their
+    /// names. A lock belongs to an open file: once someone removes the name
+    /// (a writable directory is enough) the next opener makes a new file
+    /// there and locks it beside this one, so neither lock excludes the
+    /// other. Checked under the locks before a transaction starts, before
+    /// its commit, and before a maintenance session or a rewrite goes on.
+    fn check_held(&self) -> Result<()> {
+        let sh = &*self.shared;
+        if sh.vfs.still_names(&sh.path(LOCK), &self.writer)? && sh.vfs.still_names(&sh.path(OPEN), &self.open_lock)? {
+            Ok(())
+        } else {
+            Err(Error::Busy {
+                what: "a lock file of the store was removed or replaced while this handle held it; reopen the store",
+            })
+        }
     }
 
     /// Takes the shared open lock again; a few tries.
@@ -1812,6 +1860,7 @@ impl<V: Vfs> LogBackend<V> {
     /// this handle has not synced it itself (a repairing handle always does
     /// this), so nothing is decided on bytes a crash may still take back.
     fn locked_base(&self, maintenance: bool, durable: bool) -> Result<(Arc<V::File>, Arc<Index>)> {
+        self.check_held()?;
         // A kept Git candidate stops a controlled writer's ordinary
         // transactions too; the purge's own maintenance continues it.
         if !self.repair && (self.shared.exists(PENDING)? || (!maintenance && self.shared.exists(PENDING_GIT)?)) {
@@ -2111,6 +2160,16 @@ impl<V: Vfs> LogBackend<V> {
         if g.as_ref().map(|l| identity_of(&l.index)) != Some(p.source) {
             let _ = sh.vfs.remove(&pending);
             return Err(Error::Stale);
+        }
+        // Another opener may hold a lock of its own beside this session's
+        // ([`Self::check_held`]): nothing is published then.
+        if let Err(e) = self.check_held() {
+            if !p.git {
+                let _ = sh.vfs.remove(&pending);
+            } else {
+                self.wrote_candidate.store(true, Ordering::Relaxed);
+            }
+            return Err(e);
         }
         // The old generation's index must not outlive a purge: remove it
         // (and any temporary) before the new file is published.
@@ -2469,6 +2528,7 @@ impl<V: Vfs> Backend for LogBackend<V> {
             }
         }
         let m = LogMaint { be: &*self, session_recovered: std::cell::Cell::new(None) };
+        m.be.check_held()?;
         // A controlled handle never finishes or removes a pending file;
         // explicit resume owns that recovery.
         if !m.be.repair && m.be.has_unhandled_pending()? {
@@ -2760,7 +2820,7 @@ impl<V: Vfs> LockedStore<V> {
             git_resume: false,
             wrote_candidate: AtomicBool::new(false),
         };
-        match Self::settle(&be) {
+        match be.check_held().and_then(|()| Self::settle(&be)) {
             Ok(physical) => Ok(LockedStore {
                 be,
                 physical,
@@ -3067,6 +3127,7 @@ impl<V: Vfs> LockedStore<V> {
         if matches!(self.pending()?, PendingFile::Purge { .. }) {
             return Err(Error::PurgePending);
         }
+        self.be.check_held()?;
         let main = sh.path(VLOG);
         let (_, now) = hash_copy(&sh.vfs.open(&main, OpenMode::ReadOnly)?, None)?;
         if now != self.physical.file_hash {
@@ -4593,6 +4654,16 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
             local_hash,
             digest,
         };
+        // Under the writer lock, nothing written yet: the lock files and the
+        // log are still the files at their names. Another opener's lock
+        // beside this one, or a rewrite renamed over the log meanwhile,
+        // would take this commit's bytes away once acknowledged.
+        be.check_held()?;
+        if !sh.vfs.still_names(&sh.path(VLOG), &*self.file)? {
+            return Err(Error::Busy {
+                what: "the store file was replaced under this transaction; reopen the store",
+            });
+        }
         #[cfg(feature = "fault-injection")]
         let write_started = std::time::Instant::now();
         write_all(&*self.file, &buf, start)?;
