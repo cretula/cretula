@@ -264,6 +264,11 @@ path = "tests/e6b_verify.rs"
 required-features = ["raw"]
 
 [[test]]
+name = "verify_cli_pack"
+path = "tests/verify_cli_pack.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
 name = "e6b5_state"
 path = "tests/e6b5_state.rs"
 required-features = ["raw"]

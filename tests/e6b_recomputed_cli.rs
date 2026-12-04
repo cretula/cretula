@@ -2,8 +2,8 @@
 // Copyright (C) 2026 h4lo-void
 //! Offline `cretula-verify recomputed` process. No database, Git, or network.
 //!
-//! Every exact case runs twice, at `i64::MIN` and `i64::MAX`. Exit code,
-//! standard output, and standard error must match byte for byte.
+//! Version 1 has no clock, so the command takes no `--as-of-ms`; passing it
+//! is a usage error.
 //! `build_container` is a test fixture that derives nonces and is used here
 //! only to make data.
 #![forbid(unsafe_code)]
@@ -288,12 +288,6 @@ struct Out {
     stderr: String,
 }
 
-impl Out {
-    fn same(&self, other: &Out) -> bool {
-        self.code == other.code && self.stdout == other.stdout && self.stderr == other.stderr
-    }
-}
-
 fn work() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
@@ -309,7 +303,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn args_for(root: &Hash, anchor_id: &Hash, table: &str, id: &str, as_of: &str, file: &Path) -> Vec<String> {
+fn args_for(root: &Hash, anchor_id: &Hash, table: &str, id: &str, file: &Path) -> Vec<String> {
     vec![
         "recomputed".to_owned(),
         "--root".to_owned(),
@@ -320,8 +314,6 @@ fn args_for(root: &Hash, anchor_id: &Hash, table: &str, id: &str, as_of: &str, f
         table.to_owned(),
         "--id".to_owned(),
         id.to_owned(),
-        "--as-of-ms".to_owned(),
-        as_of.to_owned(),
         file.to_str().unwrap().to_owned(),
     ]
 }
@@ -337,30 +329,18 @@ fn run_args(dir: &Path, args: &[String]) -> Out {
     }
 }
 
-fn run_with(dir: &Path, built: &Built, root: &Hash, anchor_id: &Hash, id: &str, as_of: &str) -> Out {
+fn run_with(dir: &Path, built: &Built, root: &Hash, anchor_id: &Hash, id: &str) -> Out {
     let file = write_file(dir, "one.recomputed", &built.bytes);
-    run_args(dir, &args_for(root, anchor_id, "place", id, as_of, &file))
+    run_args(dir, &args_for(root, anchor_id, "place", id, &file))
 }
 
-/// Runs at both extremes. The two runs must be byte for byte the same.
-fn at_extremes(dir: &Path, built: &Built) -> Out {
-    at_extremes_for(dir, built, "1")
+/// Runs on record `1` with the container's own root and anchor.
+fn run_one(dir: &Path, built: &Built) -> Out {
+    run_for(dir, built, "1")
 }
 
-fn at_extremes_for(dir: &Path, built: &Built, id: &str) -> Out {
-    let low = run_with(dir, built, &built.root, &built.anchor_id, id, &i64::MIN.to_string());
-    let high = run_with(dir, built, &built.root, &built.anchor_id, id, &i64::MAX.to_string());
-    assert!(
-        low.same(&high),
-        "as_of_ms changed the output\nlow {} {:?} {:?}\nhigh {} {:?} {:?}",
-        low.code,
-        low.stdout,
-        low.stderr,
-        high.code,
-        high.stdout,
-        high.stderr
-    );
-    low
+fn run_for(dir: &Path, built: &Built, id: &str) -> Out {
+    run_with(dir, built, &built.root, &built.anchor_id, id)
 }
 
 fn assert_exact(out: &Out, level: u8, name: &str) {
@@ -383,12 +363,10 @@ fn assert_refused(out: &Out, reason: &str) {
 #[test]
 fn exact_empty_tables() {
     let dir = work();
-    let out = at_extremes(&dir, &built(&simple_tables()));
+    let out = run_one(&dir, &built(&simple_tables()));
     assert_exact(&out, 1, "D1");
     assert!(out.stdout.contains("input recomputed\n"), "{}", out.stdout);
     assert!(out.stdout.contains(&format!("anchor {}\n", anchor().to_hex())), "{}", out.stdout);
-    assert!(!out.stdout.contains(&i64::MIN.to_string()), "{}", out.stdout);
-    assert!(!out.stdout.contains(&i64::MAX.to_string()), "{}", out.stdout);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -397,7 +375,7 @@ fn exact_all_nine_tables() {
     let dir = work();
     let container = built(&nine_tables());
     eprintln!("e6b_recomputed_cli proof_bytes_nine_tables={}", container.bytes.len());
-    assert_exact(&at_extremes(&dir, &container), 1, "D1");
+    assert_exact(&run_one(&dir, &container), 1, "D1");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -413,9 +391,9 @@ fn exact_with_many_rows_and_other_target() {
         table("_schema", vec![schema_row("place", &["name"])]),
         table("place", rows),
     ]);
-    assert_exact(&at_extremes_for(&dir, &container, "row-00"), 1, "D1");
-    assert_exact(&at_extremes_for(&dir, &container, "row-39"), 1, "D1");
-    let absent = at_extremes_for(&dir, &container, "row-40");
+    assert_exact(&run_for(&dir, &container, "row-00"), 1, "D1");
+    assert_exact(&run_for(&dir, &container, "row-39"), 1, "D1");
+    let absent = run_for(&dir, &container, "row-40");
     assert_refused(&absent, "target");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -461,10 +439,10 @@ fn newer_valid_failure_downgrades() {
     ];
     let mut older_only = base.clone();
     older_only.push(table("_claims", vec![older.clone()]));
-    assert_exact(&at_extremes(&dir, &built(&older_only)), 1, "D1");
+    assert_exact(&run_one(&dir, &built(&older_only)), 1, "D1");
     let mut both = base;
     both.push(table("_claims", vec![older, newer]));
-    assert_exact(&at_extremes(&dir, &built(&both)), 0, "D0");
+    assert_exact(&run_one(&dir, &built(&both)), 0, "D0");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -500,9 +478,9 @@ fn close_and_revert_restore() {
         place.clone(),
         table("_claims", vec![finding.clone()]),
     ]);
-    assert_exact(&at_extremes(&dir, &open), 0, "D0");
+    assert_exact(&run_one(&dir, &open), 0, "D0");
     let shut = built(&[policy, schema, actors, place, table("_claims", vec![finding, close])]);
-    assert_exact(&at_extremes(&dir, &shut), 1, "D1");
+    assert_exact(&run_one(&dir, &shut), 1, "D1");
 
     let bad_session = hash_of("sess-bad");
     let bad = claim_row("bad", version_subject("place", "1", &content), "ann", 10, Vec::new(), &bad_session);
@@ -517,7 +495,7 @@ fn close_and_revert_restore() {
         place.clone(),
         table("_claims", vec![bad.clone()]),
     ]);
-    assert_exact(&at_extremes(&dir, &open), 0, "D0");
+    assert_exact(&run_one(&dir, &open), 0, "D0");
     let reverted = built(&[
         policy,
         schema,
@@ -526,7 +504,7 @@ fn close_and_revert_restore() {
         table("_claims", vec![bad]),
         table("_reverts", vec![revert_row(&bad_session, &hash_of("sess-by"))]),
     ]);
-    assert_exact(&at_extremes(&dir, &reverted), 1, "D1");
+    assert_exact(&run_one(&dir, &reverted), 1, "D1");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -540,7 +518,7 @@ fn masked_target_is_unknown() {
         table("_schema", vec![schema_row("place", &["name"])]),
         table("place", vec![place]),
     ]);
-    let out = at_extremes(&dir, &container);
+    let out = run_one(&dir, &container);
     assert_eq!(out.code, 3, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("verdict unknown\n"), "{}", out.stdout);
     assert!(!out.stdout.contains("level "), "{}", out.stdout);
@@ -566,9 +544,9 @@ fn confirm_tables(actor: &str, family: &str, body: Vec<(&str, Value)>) -> Vec<Ta
 fn timed_confirm_and_automation_without_first_seen_are_refused() {
     let dir = work();
     let timed = built(&confirm_tables("ann", "west", vec![("expires_ms", Value::Int(i64::MAX))]));
-    assert_refused(&at_extremes(&dir, &timed), "timed");
+    assert_refused(&run_one(&dir, &timed), "timed");
     let automation = built(&confirm_tables("automation", "bot", Vec::new()));
-    assert_refused(&at_extremes(&dir, &automation), "seen");
+    assert_refused(&run_one(&dir, &automation), "seen");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -577,9 +555,9 @@ fn wrong_anchor_and_wrong_root_are_refused() {
     let dir = work();
     let container = built(&simple_tables());
     let other = hash_of("other");
-    let wrong_anchor = run_with(&dir, &container, &container.root, &other, "1", "0");
+    let wrong_anchor = run_with(&dir, &container, &container.root, &other, "1");
     assert_refused(&wrong_anchor, "anchor");
-    let wrong_root = run_with(&dir, &container, &other, &container.anchor_id, "1", "0");
+    let wrong_root = run_with(&dir, &container, &other, &container.anchor_id, "1");
     assert_refused(&wrong_root, "signed root");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -598,13 +576,13 @@ fn cut_claims_and_unreadable_reverts_are_not_empty() {
         table("_claims", vec![bad]),
         table("place", vec![place_row(fields)]),
     ];
-    assert_exact(&at_extremes(&dir, &built(&tables)), 0, "D0");
+    assert_exact(&run_one(&dir, &built(&tables)), 0, "D0");
     for item in &mut tables {
         if item.name == "_claims" {
             item.residual = true;
         }
     }
-    assert_refused(&at_extremes(&dir, &built(&tables)), "claims residual");
+    assert_refused(&run_one(&dir, &built(&tables)), "claims residual");
 
     let mut nine = nine_tables();
     for item in &mut nine {
@@ -612,14 +590,14 @@ fn cut_claims_and_unreadable_reverts_are_not_empty() {
             item.rows[0].masked = true;
         }
     }
-    assert_refused(&at_extremes(&dir, &built(&nine)), "reverts unreadable");
+    assert_refused(&run_one(&dir, &built(&nine)), "reverts unreadable");
     for item in &mut nine {
         if item.name == "_reverts" {
             item.residual = true;
             item.rows[0].masked = false;
         }
     }
-    assert_refused(&at_extremes(&dir, &built(&nine)), "reverts unreadable");
+    assert_refused(&run_one(&dir, &built(&nine)), "reverts unreadable");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -633,7 +611,7 @@ fn each_cut_control_table_refuses() {
                 item.residual = true;
             }
         }
-        let out = at_extremes(&dir, &built(&tables));
+        let out = run_one(&dir, &built(&tables));
         assert_eq!(out.code, 3, "{name}: {}\n{}", out.stdout, out.stderr);
         assert!(!out.stdout.contains("verdict exact"), "{name} cut still graded: {}", out.stdout);
         assert!(!out.stdout.contains("level "), "{name}: {}", out.stdout);
@@ -654,7 +632,7 @@ fn missing_materials_never_give_a_lower_grade() {
         table("_schema", vec![schema_row("place", &["_pins", "name"])]),
         table("place", vec![place_row(vec![("_pins", pin), ("name", Value::Str("ada".into()))])]),
     ]);
-    assert_refused(&at_extremes(&dir, &upstream), "upstream");
+    assert_refused(&run_one(&dir, &upstream), "upstream");
 
     let session = hash_of("sess-ghost");
     let family = built(&[
@@ -663,19 +641,19 @@ fn missing_materials_never_give_a_lower_grade() {
         table("_sessions", vec![session_row(&session, "ghost", &[("place", "1")])]),
         table("place", vec![place_row(vec![("name", Value::Str("ada".into()))])]),
     ]);
-    assert_refused(&at_extremes(&dir, &family), "family");
+    assert_refused(&run_one(&dir, &family), "family");
 
     let schema = built(&[
         policy_table(policy_bytes(field_eq("name", Value::Str("ada".into())))),
         table("place", vec![place_row(vec![("name", Value::Str("ada".into()))])]),
     ]);
-    assert_refused(&at_extremes(&dir, &schema), "schema");
+    assert_refused(&run_one(&dir, &schema), "schema");
 
     let policy = built(&[
         table("_schema", vec![schema_row("place", &["name"])]),
         table("place", vec![place_row(vec![("name", Value::Str("ada".into()))])]),
     ]);
-    let out = at_extremes(&dir, &policy);
+    let out = run_one(&dir, &policy);
     assert_eq!(out.code, 3, "{}\n{}", out.stdout, out.stderr);
     assert!(!out.stdout.contains("verdict exact"), "{}", out.stdout);
     let _ = fs::remove_dir_all(&dir);
@@ -692,14 +670,23 @@ fn self_reported_grade_is_ignored() {
             vec![place_row(vec![("grade", Value::Int(9)), ("name", Value::Str("ada".into()))])],
         ),
     ]);
-    assert_exact(&at_extremes(&dir, &container), 0, "D0");
+    assert_exact(&run_one(&dir, &container), 0, "D0");
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn bad_frames_exit_two() {
+fn bad_frames_exit_two_and_another_version_exits_five() {
     let dir = work();
     let good = built(&simple_tables());
+    let mut version = b"cretula/v1/recomputed\0".to_vec();
+    version.push(2);
+    version.extend_from_slice(&good.anchor_id.0);
+    varint::encode_u64(0, &mut version);
+    let newer = Built { bytes: version, root: good.root, anchor_id: good.anchor_id };
+    let out = run_with(&dir, &newer, &newer.root, &newer.anchor_id, "1");
+    assert_eq!(out.code, 5, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("math fail\n"), "{}", out.stdout);
+    assert!(!out.stdout.contains("verdict"), "{}", out.stdout);
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut short = good.bytes.clone();
     short.pop();
@@ -710,15 +697,10 @@ fn bad_frames_exit_two() {
     let mut magic = good.bytes.clone();
     magic[0] ^= 1;
     cases.push(("magic", magic));
-    let mut version = b"cretula/v1/recomputed\0".to_vec();
-    version.push(2);
-    version.extend_from_slice(&good.anchor_id.0);
-    varint::encode_u64(0, &mut version);
-    cases.push(("version", version));
     cases.push(("empty", Vec::new()));
     for (label, bytes) in cases {
         let built = Built { bytes, root: good.root, anchor_id: good.anchor_id };
-        let out = run_with(&dir, &built, &built.root, &built.anchor_id, "1", "0");
+        let out = run_with(&dir, &built, &built.root, &built.anchor_id, "1");
         assert_eq!(out.code, 2, "{label}: {}\n{}", out.stdout, out.stderr);
         assert!(out.stdout.contains("math fail\n"), "{label}: {}", out.stdout);
         assert!(!out.stdout.contains("verdict"), "{label}: {}", out.stdout);
@@ -734,7 +716,7 @@ fn overlong_container_is_refused_unread() {
     handle.set_len(recomputed::MAX_CONTAINER_LEN as u64 + 1).unwrap();
     drop(handle);
     let container = built(&simple_tables());
-    let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, "place", "1", "0", &big));
+    let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, "place", "1", &big));
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("recomputed container exceeds"), "{}", out.stdout);
     assert!(!out.stdout.contains("verdict"), "{}", out.stdout);
@@ -746,7 +728,7 @@ fn usage_errors_exit_four_and_never_grade() {
     let dir = work();
     let container = built(&simple_tables());
     let file = write_file(&dir, "one.recomputed", &container.bytes);
-    let good = args_for(&container.root, &container.anchor_id, "place", "1", "0", &file);
+    let good = args_for(&container.root, &container.anchor_id, "place", "1", &file);
     let strip = |flag: &str| -> Vec<String> {
         let at = good.iter().position(|s| s == flag).unwrap();
         let mut args = good.clone();
@@ -769,16 +751,19 @@ fn usage_errors_exit_four_and_never_grade() {
         assert_eq!(out.code, 4, "{extra}: {}\n{}", out.stdout, out.stderr);
         assert!(out.stdout.is_empty(), "{extra}: {}", out.stdout);
     }
-    let mut bad_time = good.clone();
-    let at = bad_time.iter().position(|s| s == "--as-of-ms").unwrap();
-    bad_time[at + 1] = "9223372036854775808".to_owned();
-    assert_eq!(run_args(&dir, &bad_time).code, 4);
+    let mut with_time = good.clone();
+    with_time.insert(1, "--as-of-ms".to_owned());
+    with_time.insert(2, "0".to_owned());
+    let out = run_args(&dir, &with_time);
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    assert!(out.stderr.contains("--as-of-ms"), "{}", out.stderr);
     let mut bad_hex = good.clone();
     let at = bad_hex.iter().position(|s| s == "--root").unwrap();
     bad_hex[at + 1] = container.root.to_hex().to_uppercase();
     assert_eq!(run_args(&dir, &bad_hex).code, 4);
     let missing = dir.join("absent.recomputed");
-    let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, "place", "1", "0", &missing));
+    let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, "place", "1", &missing));
     assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -789,13 +774,13 @@ fn control_table_or_empty_target_is_not_a_business_record() {
     let container = built(&simple_tables());
     let file = write_file(&dir, "one.recomputed", &container.bytes);
     for (table, id) in [("_policy", "p"), ("place", ""), ("", "1")] {
-        let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, table, id, "0", &file));
+        let out = run_args(&dir, &args_for(&container.root, &container.anchor_id, table, id, &file));
         assert_ne!(out.code, 0, "{table}/{id}: {}", out.stdout);
         assert!(!out.stdout.contains("verdict exact"), "{table}/{id}: {}", out.stdout);
     }
-    let zero = run_args(&dir, &args_for(&Hash::ZERO, &container.anchor_id, "place", "1", "0", &file));
+    let zero = run_args(&dir, &args_for(&Hash::ZERO, &container.anchor_id, "place", "1", &file));
     assert_ne!(zero.code, 0, "{}", zero.stdout);
-    let zero = run_args(&dir, &args_for(&container.root, &Hash::ZERO, "place", "1", "0", &file));
+    let zero = run_args(&dir, &args_for(&container.root, &Hash::ZERO, "place", "1", &file));
     assert_ne!(zero.code, 0, "{}", zero.stdout);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -818,7 +803,7 @@ fn process_does_not_invoke_git_or_write_a_database() {
     let container = built(&nine_tables());
     let file = write_file(&dir, "one.recomputed", &container.bytes);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cretula-verify"));
-    cmd.args(args_for(&container.root, &container.anchor_id, "place", "1", "0", &file))
+    cmd.args(args_for(&container.root, &container.anchor_id, "place", "1", &file))
         .current_dir(&dir)
         .env("PATH", &bin)
         .env("GIT_DIR", &dir)
@@ -862,7 +847,7 @@ fn records_proof_bytes_and_peak_rss() {
     let output = Command::new(timer)
         .arg(flag)
         .arg(env!("CARGO_BIN_EXE_cretula-verify"))
-        .args(args_for(&container.root, &container.anchor_id, "place", "row-1500", "0", &file))
+        .args(args_for(&container.root, &container.anchor_id, "place", "row-1500", &file))
         .current_dir(&dir)
         .output()
         .unwrap();
