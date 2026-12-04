@@ -1314,6 +1314,26 @@ fn a_byte_separated_hex_nonce_is_refused() {
 }
 
 #[test]
+fn hex_with_any_separator_or_without_zero_padding_is_refused() {
+    // Several bytes below 0x10 so the unpadded forms differ from the padded ones.
+    let nonce: [u8; 16] = [0x05, 0xa1, 0x0c, 0xff, 0x00, 0x3e, 0x07, 0x81, 0x1b, 0x09, 0xd4, 0x02, 0x66, 0x0e, 0x90, 0x4f];
+    let padded = |sep: &str| nonce.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(sep);
+    let unpadded = |sep: &str| nonce.iter().map(|b| format!("0x{b:x}")).collect::<Vec<_>>().join(sep);
+    for (label, variant) in [
+        ("colon-space", padded(": ")),
+        ("semicolon", padded(";")),
+        ("dot", padded(".")),
+        ("slash", padded("/")),
+        ("double-space", padded("  ")),
+        ("unpadded-0x-comma", unpadded(",")),
+        ("unpadded-0x-space", unpadded(" ")),
+        ("unpadded-bare-dot", nonce.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(".")),
+    ] {
+        assert_nonce_variant_refused(nonce, label, &variant);
+    }
+}
+
+#[test]
 fn a_uuid_formatted_nonce_is_refused() {
     let hex: String = NONCE.iter().map(|b| format!("{b:02x}")).collect();
     let uuid_lower = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);

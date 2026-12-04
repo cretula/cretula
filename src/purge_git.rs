@@ -2464,12 +2464,10 @@ mod cold {
         }
     }
 
+    /// Keeps the error class and reduces the text to the fixed preview
+    /// catalog (see `sanitize_preview_error`).
     fn safe_error(error: Error) -> Error {
-        match error {
-            Error::Stale | Error::NotFound | Error::Limit { .. } => error,
-            Error::Io(_) => Error::Io(std::io::Error::other(PREVIEW_IO_MESSAGE)),
-            _ => invalid("the Git plan or its trusted source could not be verified"),
-        }
+        sanitize_preview_error(error)
     }
 
     /// A formal Git purge preview: the local formal preview made on
@@ -2725,6 +2723,23 @@ mod cold {
                     .unwrap_or(PREVIEW_LIMIT_FALLBACK);
                 Error::Limit { what: fixed, max }
             }
+            // Sizes and times in a Full error describe the store, not a
+            // target value, but they still vary with the data; keep only
+            // which limit stopped it.
+            Error::Full { cause, .. } => {
+                use crate::error::FullCause;
+                let cause = match cause {
+                    FullCause::Growth { .. } => FullCause::Growth { history_bytes: 0, unreferenced_bytes: 0 },
+                    FullCause::Readers { .. } => FullCause::Readers { since_ms: 0 },
+                    FullCause::Window { .. } => FullCause::Window { protected_bytes: 0, oldest_protected_ms: 0 },
+                    FullCause::ReserveInsufficient { .. } => FullCause::ReserveInsufficient { need: 0, have: 0 },
+                    FullCause::ReserveExhausted => FullCause::ReserveExhausted,
+                };
+                Error::Full { cause, file_bytes: 0, limit: 0 }
+            }
+            // Unsupported carries only format version numbers and
+            // CommitUncertain only a commit identity; neither holds a value
+            // from a record or request.
             other @ (Error::NotFound
             | Error::Stale
             | Error::Locked
@@ -2736,7 +2751,6 @@ mod cold {
             | Error::PurgePending
             | Error::Pending { .. }
             | Error::Unsupported { .. }
-            | Error::Full { .. }
             | Error::CommitUncertain { .. }) => other,
         }
     }

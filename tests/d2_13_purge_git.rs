@@ -1975,11 +1975,13 @@ fn encoded_nonce_variants_in_git_preview_ref_are_refused_with_fixed_error() {
         ) else {
             panic!("{label}: encoded nonce in ref must be refused");
         };
+        // The covered check's own fixed reason now reaches the caller with
+        // its class kept (it is no longer folded into the generic text).
         assert_in_fixed_preview_catalog(&err);
-        assert_eq!(err.to_string(), "invalid: the Git plan or its trusted source could not be verified", "{label}");
+        assert_eq!(err.to_string(), "invalid: the bound source or keep position echoed a masked value or nonce", "{label}");
         assert_eq!(
             format!("{err:?}"),
-            "Invalid { what: \"the Git plan or its trusted source could not be verified\" }",
+            "Invalid { what: \"the bound source or keep position echoed a masked value or nonce\" }",
             "{label}"
         );
     }

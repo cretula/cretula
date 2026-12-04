@@ -1589,7 +1589,7 @@ pub(crate) fn nonce_leaks(hay: &[u8], nonce: &[u8; 16]) -> bool {
     }
     if contains_bytes(hay, nonce)
         || contains_ascii_case_insensitive(hay, &hex)
-        || contains_separated_hex(hay, &hex)
+        || contains_separated_hex(hay, nonce, &hex)
     {
         return true;
     }
@@ -1622,52 +1622,67 @@ fn contains_ascii_case_insensitive(hay: &[u8], needle: &[u8]) -> bool {
         && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn has_0x_prefix(slice: &[u8]) -> bool {
-    slice.len() >= 2 && slice[0] == b'0' && matches!(slice[1], b'x' | b'X')
-}
-
-fn contains_separated_hex(hay: &[u8], hex: &[u8; 32]) -> bool {
-    if hay.len() < 32 {
-        return false;
-    }
-    let first_hi = hex[0];
-    let mut start = 0;
-    while start < hay.len() {
-        let mut pos = start;
-        if has_0x_prefix(&hay[pos..]) {
-            pos += 2;
+/// Hex written with any separators: every hex digit of `hay` in order,
+/// with `0x`/`0X` prefixes dropped, must not contain the nonce's 32 digits,
+/// and no 16 consecutive hex runs of one or two digits each (bytes written
+/// without zero padding, such as `0x5`) may spell the nonce. A random
+/// 128-bit nonce makes an accidental match negligible.
+fn contains_separated_hex(hay: &[u8], nonce: &[u8; 16], hex: &[u8; 32]) -> bool {
+    let mut digits = Vec::with_capacity(hay.len());
+    let mut runs: Vec<Vec<u8>> = Vec::new();
+    let mut run: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < hay.len() {
+        let c = hay[i];
+        let prefix = c == b'0'
+            && run.is_empty()
+            && i + 2 < hay.len()
+            && matches!(hay[i + 1], b'x' | b'X')
+            && hay[i + 2].is_ascii_hexdigit();
+        if prefix {
+            i += 2;
+            continue;
         }
-        if pos + 2 <= hay.len() && hay[pos].eq_ignore_ascii_case(&first_hi) {
-            let mut matched = true;
-            for byte_idx in 0..16 {
-                if byte_idx > 0 {
-                    if pos < hay.len() && matches!(hay[pos], b'-' | b':' | b' ' | b'_' | b',') {
-                        let sep = hay[pos];
-                        pos += 1;
-                        if sep == b',' && pos < hay.len() && hay[pos] == b' ' {
-                            pos += 1;
-                        }
-                    }
-                    if has_0x_prefix(&hay[pos..]) {
-                        pos += 2;
-                    }
-                }
-                if pos + 2 > hay.len()
-                    || !hay[pos].eq_ignore_ascii_case(&hex[byte_idx * 2])
-                    || !hay[pos + 1].eq_ignore_ascii_case(&hex[byte_idx * 2 + 1])
-                {
-                    matched = false;
-                    break;
-                }
-                pos += 2;
-            }
-            if matched {
-                return true;
-            }
+        if c.is_ascii_hexdigit() {
+            let lower = c.to_ascii_lowercase();
+            digits.push(lower);
+            run.push(lower);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
         }
-        start += 1;
+        i += 1;
     }
-    false
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    if contains_bytes(&digits, hex) {
+        return true;
+    }
+    // One byte as one or two digits. The first and last runs of a match may
+    // touch other hex-looking bytes of the surrounding text, so they only
+    // have to end (first) or start (last) with the byte.
+    let forms = |b: u8| -> ([u8; 2], Option<u8>) {
+        const H: &[u8; 16] = b"0123456789abcdef";
+        let two = [H[usize::from(b >> 4)], H[usize::from(b & 15)]];
+        (two, if b < 16 { Some(H[usize::from(b)]) } else { None })
+    };
+    let exact = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d == two || one.is_some_and(|o| d == [o])
+    };
+    let ends = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d.ends_with(&two) || one.is_some_and(|o| d.ends_with(&[o]))
+    };
+    let starts = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d.starts_with(&two) || one.is_some_and(|o| d.starts_with(&[o]))
+    };
+    runs.windows(16).any(|w| {
+        ends(&w[0], nonce[0])
+            && w[1..15].iter().zip(&nonce[1..15]).all(|(d, b)| exact(d, *b))
+            && starts(&w[15], nonce[15])
+    })
 }
 
 fn key_has(key: &Option<TargetKey>, needle: &[u8]) -> bool {
