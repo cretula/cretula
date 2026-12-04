@@ -438,27 +438,32 @@ impl Frozen {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] when a part names nothing in the pack, and
-    /// [`Error::Corrupt`] when a cold block is not valid text.
+    /// Returns [`Error::Invalid`] when a part names nothing in the pack,
+    /// [`Error::Limit`] when the selected cold blocks together hold more
+    /// than a fixed multiple of the file length, and [`Error::Corrupt`] when
+    /// a cold block is not valid text.
     pub fn call_cx<'a>(&'a self, parts: &[PartKey<'_>]) -> Result<CallCx<'a>> {
-        let mut cold = Vec::with_capacity(self.frame.blocks.len());
-        for _ in 0..self.frame.blocks.len() {
-            cold.push(None);
-        }
+        let mut picked = vec![false; self.frame.blocks.len()];
+        let mut total = 0u64;
+        let max = cold_raw_max(self.hold.as_slice().len());
         for part in parts {
             let Some(part_index) = self.find_part(part.table, part.partition) else {
                 return Err(Error::invalid("unknown partition"));
             };
             for (index, block) in self.frame.blocks.iter().enumerate() {
-                if block.part != part_index || block.flags & BLOCK_HOT != 0 {
+                if block.part != part_index || block.flags & BLOCK_HOT != 0 || picked[index] {
                     continue;
                 }
-                if cold[index].is_some() {
-                    continue;
+                picked[index] = true;
+                total = total.saturating_add(u64::from(block.raw_len));
+                if total > max {
+                    return Err(Error::Limit { what: "cold string blocks", max });
                 }
-                let text = decode_block(self.hold.as_slice(), block)?;
-                cold[index] = Some(text);
             }
+        }
+        let mut cold = Vec::with_capacity(self.frame.blocks.len());
+        for (block, &load) in self.frame.blocks.iter().zip(&picked) {
+            cold.push(if load { Some(decode_block(self.hold.as_slice(), block)?) } else { None });
         }
         Ok(CallCx { pack: self, cold })
     }
@@ -728,7 +733,7 @@ impl<'a> RecordRef<'a> {
         if !self.pack.frame.has_proof {
             return Ok(None);
         }
-        let mut cache = Vec::new();
+        let mut cache = ColdCache::default();
         let hash = recompute_row(
             &mut ProofCx {
                 file: self.pack.file(),
@@ -2338,7 +2343,19 @@ struct ProofCx<'a> {
     file: &'a [u8],
     frame: &'a Frame,
     hot: &'a [HotStr],
-    cache: &'a mut Vec<Option<Box<str>>>,
+    cache: &'a mut ColdCache,
+}
+
+/// Cold blocks decoded during proof work, and the bytes they hold.
+#[derive(Default)]
+struct ColdCache {
+    blocks: Vec<Option<Box<str>>>,
+    total: u64,
+}
+
+/// Most cold text one call context or one proof pass may decode for `file_len`.
+fn cold_raw_max(file_len: usize) -> u64 {
+    (file_len as u64).saturating_mul(COLD_RAW_RATIO)
 }
 
 struct LeafIn {
@@ -2384,7 +2401,7 @@ fn selftest_pair(pack: &Frozen) -> Result<([u8; 32], [u8; 32])> {
         let hash = match rec.record_hash()? {
             Some(hash) => hash,
             None => {
-                let mut cache = Vec::new();
+                let mut cache = ColdCache::default();
                 recompute_row(
                     &mut ProofCx {
                         file: pack.file(),
@@ -2497,7 +2514,7 @@ fn read_lp(reader: &mut Reader<'_>) -> Result<String> {
 }
 
 fn verify_roots(file: &[u8], frame: &Frame, hot: &[HotStr]) -> Result<()> {
-    let mut cache = Vec::new();
+    let mut cache = ColdCache::default();
     let mut pairs = Vec::new();
     for (table_index, table) in frame.tables.iter().enumerate() {
         if table.rows.is_empty() {
@@ -2734,14 +2751,20 @@ fn string_at(cx: &mut ProofCx<'_>, at: StrAt) -> Result<String> {
         };
         return Ok(piece(text, at.off, at.len)?.to_owned());
     }
-    if cx.cache.len() != cx.frame.blocks.len() {
+    if cx.cache.blocks.len() != cx.frame.blocks.len() {
         let count = cx.frame.blocks.len();
-        cx.cache.resize_with(count, || None);
+        cx.cache.blocks.resize_with(count, || None);
     }
-    if cx.cache[index].is_none() {
-        cx.cache[index] = Some(decode_block(cx.file, &block)?);
+    if cx.cache.blocks[index].is_none() {
+        let max = cold_raw_max(cx.file.len());
+        let total = cx.cache.total.saturating_add(u64::from(block.raw_len));
+        if total > max {
+            return Err(Error::Limit { what: "cold string blocks", max });
+        }
+        cx.cache.blocks[index] = Some(decode_block(cx.file, &block)?);
+        cx.cache.total = total;
     }
-    let text = cx.cache[index].as_deref().ok_or(corrupt("string block"))?;
+    let text = cx.cache.blocks[index].as_deref().ok_or(corrupt("string block"))?;
     Ok(piece(text, at.off, at.len)?.to_owned())
 }
 
@@ -3259,7 +3282,7 @@ fn packed_rows(file: &[u8], candidate: &Candidate) -> Result<Vec<crate::frozen_p
         selftest_len: 0,
     };
     let hot = materialize_owned(file, &frame.blocks)?;
-    let mut cache = Vec::new();
+    let mut cache = ColdCache::default();
     let mut cx = ProofCx { file, frame: &frame, hot: &hot, cache: &mut cache };
     let mut rows = Vec::new();
     for table_index in 0..cx.frame.tables.len() {

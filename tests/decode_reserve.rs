@@ -7,7 +7,7 @@
 //! lock for its whole run, so only one test measures at a time.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -68,8 +68,8 @@ const SEC_TRIE: u16 = 10;
 const SEC_GRP: u16 = 11;
 const HOT_COMPRESSED: u8 = 3;
 const COLD_COMPRESSED: u8 = 2;
-const BLOCK_RAW_MAX: u64 = 1 << 30;
 const HOT_RAW_RATIO: u64 = 64;
+const COLD_RAW_RATIO: u64 = 64;
 /// A count far past a small section that a lazy allocator still grants.
 const BIG_COUNT: u32 = 1 << 24;
 /// `MAX_ROWS`, the most tables a pack may declare.
@@ -294,10 +294,79 @@ fn with_hot_runs(pack: &[u8], extra: u32, raw: u32) -> Vec<u8> {
     replace_section(pack, SEC_STRB, &strb)
 }
 
+/// The pack with the data of every block whose flags are `want` replaced by
+/// a run of `raw` bytes. String references stay inside the new text.
+fn with_block_runs(pack: &[u8], want: u8, raw: u32) -> Vec<u8> {
+    let (_, off, len) = section(pack, SEC_STRB);
+    let count = read_u32(pack, off);
+    let data = run_block(raw);
+    let mut strb = count.to_le_bytes().to_vec();
+    let mut at = off + 4;
+    let mut hit = 0;
+    for _ in 0..count {
+        let flags = pack[at + 4];
+        let stored_len = read_u32(pack, at + 12) as usize;
+        if flags == want {
+            strb.extend_from_slice(&pack[at..at + 8]);
+            strb.extend_from_slice(&raw.to_le_bytes());
+            strb.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            strb.extend_from_slice(&data);
+            hit += 1;
+        } else {
+            strb.extend_from_slice(&pack[at..at + 16 + stored_len]);
+        }
+        at += 16 + stored_len;
+    }
+    assert!(hit > 0, "no block with flags {want}");
+    assert_eq!(at, off + len, "string block section walked");
+    replace_section(pack, SEC_STRB, &strb)
+}
+
 fn cold_pack() -> Vec<u8> {
     let mut profile = FreezeProfile::default();
     profile.cold = vec![("cards".to_owned(), "main".to_owned())];
     build_pack(&source(), &profile).expect("cold pack")
+}
+
+/// A cold pack whose cold block decodes to 64 MiB of `a` from about 260 KiB.
+fn cold_bomb() -> Vec<u8> {
+    let bomb = with_block_runs(&cold_pack(), COLD_COMPRESSED, 64 << 20);
+    assert!(bomb.len() < 1 << 20, "bomb is {} bytes", bomb.len());
+    bomb
+}
+
+fn cold_limit(got: Option<&Error>, file_len: usize) -> bool {
+    matches!(got, Some(Error::Limit { what: "cold string blocks", max }) if *max == COLD_RAW_RATIO * file_len as u64)
+}
+
+/// Mixed text and catalog records like the ones measured for the ratios,
+/// every partition cold and compressed.
+fn normal_cold_pack(mixed: bool) -> Vec<u8> {
+    let unit = "分類 tw：您好，這是測試文字，請稍後再撥。group=tw hello=你好 ";
+    let records = (0..2000usize)
+        .map(|i| {
+            let byte = (i % 200) as u8;
+            let fields = if mixed {
+                vec![
+                    field("title", byte, Value::Str(format!("{unit} #{i} {}", i * 7919 % 1000))),
+                    field("cc", byte, Value::Str(["tw", "us", "jp", "de"][i % 4].to_owned())),
+                    field("note", byte, Value::Str(format!("note {} for record {i}", i % 37))),
+                ]
+            } else {
+                vec![
+                    field("name", byte, Value::Str(format!("Product {i} model X{}", i % 13))),
+                    field("desc", byte, Value::Str(format!("A durable item, size {} cm, color {}", i % 50, ["red", "blue", "green"][i % 3]))),
+                    field("price", byte, Value::Int((i * 37 % 10_000) as i64)),
+                ]
+            };
+            Record::Live { id: format!("r{i:05}"), fields }
+        })
+        .collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let mut profile = FreezeProfile::default();
+    profile.cold = vec![("cards".to_owned(), "main".to_owned())];
+    build_pack(&src, &profile).expect("normal cold pack")
 }
 
 #[test]
@@ -341,11 +410,95 @@ fn vpk_cold_block_over_cap_is_refused() {
     let bad = declare_block_len(&pack, COLD_COMPRESSED, u32::MAX);
     let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("cold blocks are not decoded at open");
     let (got, largest) = largest_during(|| opened.call_cx(&main).err());
-    assert!(
-        matches!(got, Some(Error::Limit { what: "string block", max: BLOCK_RAW_MAX })),
-        "huge cold raw_len: {got:?}"
-    );
+    // A small file reaches the cold total before the per-block cap.
+    assert!(cold_limit(got.as_ref(), bad.len()), "huge cold raw_len: {got:?}");
     assert!(largest < LARGE, "a 4 GiB cold string block asked for {largest} bytes");
+}
+
+#[test]
+fn cold_bomb_call_cx_is_refused() {
+    let _serial = serial();
+    let bomb = cold_bomb();
+    let opened = Frozen::from_bytes(&bomb, OpenCheck::Crc).expect("cold blocks are not decoded at open");
+    let main = [PartKey { table: "cards", partition: "main" }];
+    let (got, largest) = largest_during(|| catch_unwind(AssertUnwindSafe(|| opened.call_cx(&main).err())));
+    let got = got.unwrap_or_else(|_| panic!("call_cx panicked"));
+    assert!(cold_limit(got.as_ref(), bomb.len()), "cold bomb call_cx: {got:?}");
+    assert!(largest < LARGE, "cold bomb call_cx asked for {largest} bytes");
+}
+
+#[test]
+fn cold_bomb_verify_is_refused() {
+    let _serial = serial();
+    let bomb = cold_bomb();
+    let (got, largest) = largest_during(|| catch_unwind(|| Frozen::from_bytes(&bomb, OpenCheck::Full).err()));
+    let got = got.unwrap_or_else(|_| panic!("full open panicked"));
+    assert!(cold_limit(got.as_ref(), bomb.len()), "cold bomb full open: {got:?}");
+    assert!(largest <= bomb.len() + LARGE, "cold bomb full open asked for {largest} bytes");
+}
+
+#[test]
+fn cold_bomb_selftest_is_refused() {
+    let _serial = serial();
+    let bomb = cold_bomb();
+    let opened = Frozen::from_bytes(&bomb, OpenCheck::Crc).expect("cold blocks are not decoded at open");
+    let (got, largest) = largest_during(|| catch_unwind(AssertUnwindSafe(|| opened.selftest().err())));
+    let got = got.unwrap_or_else(|_| panic!("selftest panicked"));
+    assert!(cold_limit(got.as_ref(), bomb.len()), "cold bomb selftest: {got:?}");
+    assert!(largest < LARGE, "cold bomb selftest asked for {largest} bytes");
+}
+
+/// Four cold partitions, each one record holding a 1 MiB run of one letter.
+/// The builder writes consistent hashes, so a full open reaches every row;
+/// each block fits the cold total alone but not all four together.
+#[test]
+fn cold_blocks_add_up_across_rows() {
+    const RUN: usize = 1 << 20;
+    let _serial = serial();
+    let mut src = DumpSource::new();
+    let mut profile = FreezeProfile::default();
+    for (index, scope) in ["p0", "p1", "p2", "p3"].into_iter().enumerate() {
+        let letter = char::from(b'a' + index as u8);
+        src.add_dump(Dump {
+            table: "cards".to_owned(),
+            scope: scope.to_owned(),
+            records: vec![Record::Live {
+                id: format!("c{index}"),
+                fields: vec![field("body", 10 + index as u8, Value::Str(letter.to_string().repeat(RUN)))],
+            }],
+        })
+        .expect("dump");
+        profile.cold.push(("cards".to_owned(), scope.to_owned()));
+    }
+    let bomb = build_pack(&src, &profile).expect("four cold parts");
+    let budget = COLD_RAW_RATIO * bomb.len() as u64;
+    assert!((RUN as u64) < budget && 4 * RUN as u64 > budget, "run {RUN}, budget {budget}");
+
+    let (got, largest) = largest_during(|| Frozen::from_bytes(&bomb, OpenCheck::Full).err());
+    assert!(cold_limit(got.as_ref(), bomb.len()), "four cold blocks, full open: {got:?}");
+    assert!(largest <= bomb.len() + 2 * RUN + LARGE, "full open asked for {largest} bytes");
+
+    let opened = Frozen::from_bytes(&bomb, OpenCheck::Crc).expect("cold blocks are not decoded at open");
+    let one = [PartKey { table: "cards", partition: "p0" }];
+    assert!(opened.call_cx(&one).is_ok(), "one cold part fits");
+    let all: Vec<PartKey<'_>> = ["p0", "p1", "p2", "p3"].into_iter().map(|partition| PartKey { table: "cards", partition }).collect();
+    let (got, largest) = largest_during(|| opened.call_cx(&all).err());
+    assert!(cold_limit(got.as_ref(), bomb.len()), "four cold parts in one call: {got:?}");
+    assert!(largest < LARGE, "call_cx asked for {largest} bytes");
+}
+
+#[test]
+fn normal_cold_packs_still_verify_and_load() {
+    let _serial = serial();
+    let main = [PartKey { table: "cards", partition: "main" }];
+    for mixed in [true, false] {
+        let pack = normal_cold_pack(mixed);
+        let opened = Frozen::from_bytes(&pack, OpenCheck::Full).expect("full open verifies the roots");
+        opened.selftest().expect("selftest");
+        let rec = opened.get("cards", "r01999").expect("lookup").expect("row");
+        assert!(rec.record_hash().expect("record hash").is_some(), "proof section");
+        assert!(opened.call_cx(&main).is_ok(), "every cold block loads");
+    }
 }
 
 /// The audit's pack: four hot blocks of 64 MiB each in about 1 MiB of file.

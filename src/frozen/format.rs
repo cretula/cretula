@@ -198,6 +198,10 @@ pub(crate) const HOT_RAW_MAX: u64 = 1 << 30;
 /// file length. Built packs measure under 1; a run of one repeated byte
 /// reaches about 150.
 pub(crate) const HOT_RAW_RATIO: u64 = 64;
+/// Cold blocks decoded by one call context, or by one proof pass, may hold
+/// at most this many times the file length. No fixed cap: cold text is
+/// meant to be loaded a part at a time.
+pub(crate) const COLD_RAW_RATIO: u64 = 64;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }
