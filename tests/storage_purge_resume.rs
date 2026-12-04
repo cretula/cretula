@@ -1235,6 +1235,97 @@ fn the_completion_mark_never_overwrites_custom_authoritative_data() {
     assert!(cretula::storage::log::finished_purge(s.local()).is_some(), "the mark is in its own table");
 }
 
+#[test]
+fn kl_ta_repair_keeps_a_git_candidate_with_an_unrecognized_p1() {
+    use cretula::storage::LocalChange;
+    for (tag, kind) in [("absent", None), ("wrong-kind", Some(ObjKind::PENDING)), ("wrong-layout", Some(ObjKind::BLOB))] {
+        let d = fresh_dir(tag);
+        let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+        let mut m = b.maintain().expect("maintain");
+        let mut t = m.begin(WriteClass::Remedy, SpaceBudget::new(1 << 20)).expect("begin");
+        let purge_id = match kind {
+            Some(kind) => t.put_object(kind, b"unrecognized P1 record").expect("record"),
+            None => h(77),
+        };
+        t.set_local(LocalChange::SetRewrite(RewriteState::Masked { purge_id, plan_hash: h(78) })).expect("masked");
+        let hd = t.head();
+        t.commit(hd, Durability::Full).expect("commit");
+        drop(m);
+        drop(b);
+        let candidate = d.0.join(format!("{NAME}.rewrite-pending-git"));
+        let main = d.0.join(format!("{NAME}.vlog"));
+        let old = std::fs::read(&main).expect("main");
+        std::fs::write(&candidate, b"candidate").expect("candidate");
+        let out = LogBackend::open(OsVfs, &d.0, NAME, cfg());
+        assert!(out.is_err(), "{tag}: the open accepted an unrecognized P1");
+        assert_eq!(std::fs::read(candidate).expect("candidate kept"), b"candidate");
+        assert_eq!(std::fs::read(main).expect("main"), old);
+    }
+}
+
+#[test]
+fn kl_ta_omitting_a_reserved_table_does_not_allow_a_purge_to_replace_its_data() {
+    use cretula::storage::{LocalChange, UpperKind, UpperTable};
+    let mark = cretula::storage::log::PURGE_DONE_UPPER_ID;
+    for (tag, key, value) in [
+        ("app-mark-key", b"purge-done".as_slice(), b"app-value".to_vec()),
+        ("app-other-key", b"another-key".as_slice(), b"another-value".to_vec()),
+        ("app-marker-shaped", b"purge-done".as_slice(), vec![0; 48]),
+    ] {
+        let d = fresh_dir(tag);
+        let mut declared = cfg();
+        declared.upper.push(UpperTable { id: mark, name: "app", kind: UpperKind::Authoritative });
+        let z = {
+            let mut b = LogBackend::create(OsVfs, &d.0, NAME, declared).expect("store");
+            let z = seeded(&mut b);
+            let mut t = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 20)).expect("begin");
+            t.set_local(LocalChange::PutUpper { table: mark, key: key.to_vec(), value: value.clone() }).expect("put");
+            let hd = t.head();
+            t.commit(hd, Durability::Full).expect("commit");
+            z
+        };
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open without declaration");
+        with_judge(|j| {
+            let req = request(&b, &z);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(&out, Ok(PurgeOutcome::MaskedPendingRewrite { reason: PendingReason::Rewrite(r) }) if r.contains("purge-mark-table-in-use")), "{tag}: {out:?}");
+        });
+        assert_eq!(b.snapshot().expect("snapshot").local().upper.get(&(mark, key.to_vec())), Some(&value));
+    }
+}
+
+#[test]
+fn kl_ta_candidate_adoption_checks_the_completion_table() {
+    use cretula::storage::{UpperKind, UpperTable};
+    let d = fresh_dir("candidate-completion-table");
+    let (_, candidate) = interrupted(&d.0, Left::Valid);
+    let main = d.0.join(format!("{NAME}.vlog"));
+    let old = std::fs::read(&main).expect("main");
+    let mut declared = cfg();
+    declared.upper.push(UpperTable { id: cretula::storage::log::PURGE_DONE_UPPER_ID, name: "app", kind: UpperKind::Authoritative });
+    let out = LogBackend::open(OsVfs, &d.0, NAME, declared);
+    let err = out.err().expect("open must refuse the marker table collision");
+    assert!(err.to_string().contains("purge-mark-table-in-use"), "{err}");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+    assert_eq!(std::fs::read(main).expect("main"), old);
+}
+
+#[test]
+fn kl_ta_local_recovery_refuses_a_candidate_with_a_tail() {
+    let d = fresh_dir("local-candidate-tail");
+    let (_, mut candidate) = interrupted(&d.0, Left::Valid);
+    candidate.extend_from_slice(b"trailing bytes");
+    std::fs::write(pending_of(&d), &candidate).expect("append tail");
+    let main = d.0.join(format!("{NAME}.vlog"));
+    let old = std::fs::read(&main).expect("main");
+    let out = LogBackend::open(OsVfs, &d.0, NAME, cfg());
+    assert!(out.is_err(), "local recovery must refuse candidate with trailing bytes");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+    assert_eq!(std::fs::read(main).expect("main"), old);
+}
+
 /// A resume whose directory sync under its locks fails again
 /// on a rename an earlier call made renamed nothing this time; confirmed,
 /// it gives the renamed file's head.

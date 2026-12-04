@@ -53,6 +53,7 @@ struct State {
     head: Head,
     local: Arc<LocalState>,
     local_hash: Hash,
+    last_purge: Option<(Hash, (u64, u64))>,
     objects: BTreeMap<Hash, Vec<ObjVersion>>,
     kv: BTreeMap<Kv, KvSpace>,
     log: Vec<StepRecord>,
@@ -223,6 +224,7 @@ impl MemStore {
             head: Head::EMPTY,
             local: Arc::new(local),
             local_hash,
+            last_purge: None,
             objects,
             kv: BTreeMap::new(),
             log: Vec::new(),
@@ -402,8 +404,8 @@ impl Maintenance for MemMaint<'_> {
         self.rewrite_gated(plan, walker, None)
     }
 
-    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut dyn FnMut() -> Result<()>) -> Result<RewriteReport> {
-        self.rewrite_gated(plan, walker, Some(gate))
+    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut super::BoundGate<'_>) -> Result<RewriteReport> {
+        self.rewrite_gated(plan, walker, Some(&mut || gate.check()))
     }
 }
 
@@ -412,13 +414,15 @@ impl MemMaint<'_> {
         let snap = self.shared.snap();
         let closure = reachable(&snap, walker)?;
         // A Git-bound purge is renamed only behind its Git check.
-        let bound = matches!(plan.purpose, RewritePurpose::Purge { .. }) && super::purge_bound(&snap)?;
+        let bound = matches!(plan.purpose, RewritePurpose::Purge { .. }) && super::purge_bound(&snap, false)?;
         drop(snap);
         let mut st = self.shared.lock();
         let identity = st.identity();
         let (head, local, local_hash) = (st.head, st.local.clone(), st.local_hash);
         check_rewrite_plan(plan, &identity, &head, &local, &local_hash, &closure)?;
-        super::check_mark_table(&self.shared.cfg, &plan.purpose)?;
+        if matches!(plan.purpose, RewritePurpose::Purge { .. }) {
+            super::check_mark_table(&self.shared.cfg, &local, st.last_purge)?;
+        }
         if bound {
             match gate {
                 Some(gate) => gate()?,
@@ -457,6 +461,7 @@ impl MemMaint<'_> {
             );
             let published = Head { txn: new_txn, ..head };
             st.local = Arc::new(cleared);
+            st.last_purge = Some((purge_id, (identity.generation, txn)));
             st.local_hash = h;
             st.txn = new_txn;
             st.head = published;
