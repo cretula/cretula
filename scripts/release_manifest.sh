@@ -122,6 +122,7 @@ NR == 3 {
     next
 }
 NR == 4 { if ($0 !~ /^ci-run: [1-9][0-9]*$/) fail("expected \"ci-run: <run id>\""); next }
+/\t|  | $/ { fail("fields not separated by exactly one space") }
 /^artifact: / {
     if (files) fail("artifact line after file lines")
     if (NF != 3 || $2 !~ /^[0-9a-f]+$/ || length($2) != 64 || $3 !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/) fail("bad artifact line")

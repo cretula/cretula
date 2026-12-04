@@ -76,7 +76,7 @@ env:
   RELEASE_SCRIPTS_SHA256: |
     aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
     a7ac9720c2534ab75b8847300a58c1281bdf4c9d9d0c1408e06bdb0afe0e772c  scripts/check_sbom.sh
-    bbdd699f84fdfad3fa1c542bb4d21e94faad53d4f3db2ee552c551282b82d1b5  scripts/release_manifest.sh
+    6b59b4236e83b59b734458f80266d7cb24eba31501a5ae6b6f7d60fbe0533ecb  scripts/release_manifest.sh
     c7681f2bd554d7e0230e792b5a18bf628a48a4e42f57c9de4c0c30ed61086597  scripts/sbom.sh
     fb475f0391dbbf187c086947fe1edfe1e8fba5e4094ea74a9d9019930e2f5a4c  scripts/verify_signed.sh
   # The release keys of the first signed release (0.2.0), as printed on the

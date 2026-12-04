@@ -6,10 +6,11 @@
 # layout. scripts/test_release_scripts.sh runs it once per check:
 #
 #   ruby scripts/check_release_workflow.rb <repo> <check>
+#   ruby scripts/check_release_workflow.rb <repo> step-run <job> <step name>
 #
 # Prints "ok: <what>" and exits 0, or prints why and exits 1. The checks
-# first-step-run, guard-run and first-use-pins print data for the caller
-# instead.
+# first-step-run, guard-run, step-run and first-use-pins print data for the
+# caller instead.
 # Ruby standard library only (yaml, digest); Ruby 2.6 or later.
 
 require 'yaml'
@@ -49,6 +50,7 @@ PIN_RUN = %q(printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -).fr
 TRUSTED = '$GITHUB_WORKSPACE/trusted/scripts'.freeze
 GUARD_STEP = 'The candidate sets no cargo configuration or build script'.freeze
 LIST_STEP = 'The downloaded list is the one verify-signed checked'.freeze
+SKIP = "steps.state.outputs.published == 'no'".freeze
 
 def job(name)
   JOBS[name] || die("release.yml has no job #{name}")
@@ -253,15 +255,55 @@ when 'ci-query'
 
 when 'resume'
   ps = job('publish')['steps']
-  skip = "steps.state.outputs.published == 'no'"
   auth = ps.find { |s| s['uses'].to_s.start_with?('rust-lang/crates-io-auth-action@') }
   pub = ps.find { |s| s['name'] == 'Publish' }
-  die('the token exchange or cargo publish runs for a version crates.io has') unless auth && pub && auth['if'] == skip && pub['if'] == skip
+  die('the token exchange or cargo publish runs for a version crates.io has') unless auth && pub && auth['if'] == SKIP && pub['if'] == SKIP
   cmp = step('publish', 'The crate on crates.io matches the signed list')
   die('the crates.io comparison is conditional') if cmp['if']
   up = job('verify-signed')['steps'].find { |s| s['uses'].to_s.start_with?('actions/upload-artifact@') }
   die('the artifact upload cannot run twice') unless up && up['with']['overwrite'] == true
   ok('a run can be repeated: publish skips a version crates.io has and still checks it')
+
+when 'no-soft-fail'
+  # A failing step stops its job, and a stopped job stops the release: no
+  # job or step carries on after a failure, every step runs in bash with
+  # GitHub's -e, and only the two publish steps that skip a version
+  # crates.io already has may be skipped.
+  die("release.yml: defaults #{R['defaults'].inspect}") if R.key?('defaults')
+  JOBS.each do |n, j|
+    die("#{n}: job continue-on-error #{j['continue-on-error'].inspect}") if j.key?('continue-on-error')
+    die("#{n}: defaults #{j['defaults'].inspect}") if j.key?('defaults')
+    j['steps'].each do |s|
+      label = "#{n}/#{s['name'] || s['uses']}"
+      die("#{label}: continue-on-error #{s['continue-on-error'].inspect}") if s.key?('continue-on-error')
+      die("#{label}: shell #{s['shell'].inspect}") unless s['shell'].nil? || s['shell'] == 'bash'
+      next unless s.key?('if')
+      allowed = n == 'publish' && s['if'] == SKIP &&
+                (s['name'] == 'Publish' || s['uses'].to_s.start_with?('rust-lang/crates-io-auth-action@'))
+      die("#{label}: if #{s['if'].inspect}") unless allowed
+    end
+  end
+  ok('no job or step continues after a failure or is skipped, except the two publish steps')
+
+when 'pinned-only'
+  # Every script a step names, from the trusted checkout or by its file
+  # name, is one of the five whose hashes RELEASE_SCRIPTS_SHA256 pins.
+  JOBS.each do |n, j|
+    j['steps'].each do |s|
+      r = s['run'].to_s
+      names = r.scan(%r{(?:\$\{?S\}?/|trusted/scripts/)([A-Za-z0-9_.-]+)}).flatten +
+              r.scan(/([A-Za-z0-9_.-]+\.(?:sh|bash|rb|py|pl))\b/).flatten
+      names.uniq.each do |name|
+        die("#{n}/#{s['name']}: runs #{name}, which RELEASE_SCRIPTS_SHA256 does not pin") unless SCRIPTS.include?(name)
+      end
+    end
+  end
+  ok('every trusted script a step runs is pinned')
+
+when 'step-run'
+  # ruby check_release_workflow.rb <repo> step-run <job> <step name>
+  print step(ARGV[2].to_s, ARGV[3].to_s)['run']
+  exit 0
 
 else
   die("unknown check: #{$check}")
