@@ -1576,18 +1576,113 @@ fn put_opt_key(out: &mut Vec<u8>, key: Option<&TargetKey>) {
     }
 }
 
+/// Returns `true` if `hay` contains `nonce` in any supported encoding:
+/// raw 16 bytes, contiguous or separated/UUID ASCII hex (any case, optional
+/// `0x`/`0X` prefix per value or per byte), or standard / URL-safe Base64
+/// (padded, unpadded, or `b64:`-prefixed).
 pub(crate) fn nonce_leaks(hay: &[u8], nonce: &[u8; 16]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut text = [0u8; 32];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(nonce) {
+    let mut hex = [0u8; 32];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(nonce) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 15)];
     }
-    contains_bytes(hay, nonce) || contains_bytes(hay, &text)
+    if contains_bytes(hay, nonce)
+        || contains_ascii_case_insensitive(hay, &hex)
+        || contains_separated_hex(hay, nonce, &hex)
+    {
+        return true;
+    }
+    // 16 bytes encode to 22 base64 payload characters followed by "==".
+    // Matching the 22-character payload catches padded, unpadded, and
+    // `b64:`-prefixed forms for both standard and URL-safe alphabets.
+    let std_b64 = crate::base64::encode(nonce);
+    let std_payload = &std_b64.as_bytes()[..22];
+    if contains_bytes(hay, std_payload) {
+        return true;
+    }
+    let mut url_payload = [0u8; 22];
+    for (dst, &src) in url_payload.iter_mut().zip(std_payload) {
+        *dst = match src {
+            b'+' => b'-',
+            b'/' => b'_',
+            other => other,
+        };
+    }
+    contains_bytes(hay, &url_payload)
 }
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ascii_case_insensitive(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && hay.len() >= needle.len()
+        && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Hex written with any separators: every hex digit of `hay` in order,
+/// with `0x`/`0X` prefixes dropped, must not contain the nonce's 32 digits,
+/// and no 16 consecutive hex runs of one or two digits each (bytes written
+/// without zero padding, such as `0x5`) may spell the nonce. A random
+/// 128-bit nonce makes an accidental match negligible.
+fn contains_separated_hex(hay: &[u8], nonce: &[u8; 16], hex: &[u8; 32]) -> bool {
+    let mut digits = Vec::with_capacity(hay.len());
+    let mut runs: Vec<Vec<u8>> = Vec::new();
+    let mut run: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < hay.len() {
+        let c = hay[i];
+        let prefix = c == b'0'
+            && run.is_empty()
+            && i + 2 < hay.len()
+            && matches!(hay[i + 1], b'x' | b'X')
+            && hay[i + 2].is_ascii_hexdigit();
+        if prefix {
+            i += 2;
+            continue;
+        }
+        if c.is_ascii_hexdigit() {
+            let lower = c.to_ascii_lowercase();
+            digits.push(lower);
+            run.push(lower);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+        i += 1;
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    if contains_bytes(&digits, hex) {
+        return true;
+    }
+    // One byte as one or two digits. The first and last runs of a match may
+    // touch other hex-looking bytes of the surrounding text, so they only
+    // have to end (first) or start (last) with the byte.
+    let forms = |b: u8| -> ([u8; 2], Option<u8>) {
+        const H: &[u8; 16] = b"0123456789abcdef";
+        let two = [H[usize::from(b >> 4)], H[usize::from(b & 15)]];
+        (two, if b < 16 { Some(H[usize::from(b)]) } else { None })
+    };
+    let exact = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d == two || one.is_some_and(|o| d == [o])
+    };
+    let ends = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d.ends_with(&two) || one.is_some_and(|o| d.ends_with(&[o]))
+    };
+    let starts = |d: &[u8], b: u8| {
+        let (two, one) = forms(b);
+        d.starts_with(&two) || one.is_some_and(|o| d.starts_with(&[o]))
+    };
+    runs.windows(16).any(|w| {
+        ends(&w[0], nonce[0])
+            && w[1..15].iter().zip(&nonce[1..15]).all(|(d, b)| exact(d, *b))
+            && starts(&w[15], nonce[15])
+    })
 }
 
 fn key_has(key: &Option<TargetKey>, needle: &[u8]) -> bool {
