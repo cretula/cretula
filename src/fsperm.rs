@@ -42,6 +42,55 @@ pub(crate) fn private_options() -> OpenOptions {
     o
 }
 
+/// [`private_options`] whose open does not wait: a named pipe with no
+/// writer opens at once instead of holding the open. A regular file reads
+/// and writes the same either way. Set only where the flag's value is
+/// confirmed: Linux and Android on x86, x86-64, ARM, AArch64, and RISC-V
+/// (`0o4000`), macOS and the BSDs (`0x0004`); elsewhere these are
+/// [`private_options`].
+#[cfg_attr(not(feature = "store"), allow(dead_code))]
+pub(crate) fn private_options_nowait() -> OpenOptions {
+    let mut o = private_options();
+    nowait(&mut o);
+    o
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+))]
+const NOWAIT_FLAG: i32 = 0o4000;
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+const NOWAIT_FLAG: i32 = 0x0004;
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn nowait(o: &mut OpenOptions) {
+    std::os::unix::fs::OpenOptionsExt::custom_flags(o, NOWAIT_FLAG);
+}
+
+#[cfg(not(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn nowait(_o: &mut OpenOptions) {}
+
 /// Takes the group and other permissions off the existing file `path`
 /// (Unix: 0644 becomes 0600). A missing file, or one only its owner may
 /// use already, is left as it is. A symbolic link is never followed: it,
@@ -95,6 +144,62 @@ pub(crate) fn tighten_private(path: &Path) -> io::Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Checks the directory `path` a store is opened for writing in, so that
+/// no other account may remove or rename the store's files there: a lock
+/// file removed and made again is a second lock beside the first. The rule
+/// of the device's directory ([`own_dir`]): a symbolic link, or anything
+/// else that is not a directory, is an error and is never followed; a
+/// directory of this account loses its group and other write permissions,
+/// through the directory opened here and only when it is the very one
+/// looked at. One with the sticky bit keeps its mode (only a file's owner,
+/// the directory's owner, and `root` may remove or rename an entry), and
+/// may also be `root`'s (`/tmp`). Any other directory of another account is
+/// an error. Only its owner may change a directory's mode, which is what
+/// tells this account's own; the account `root` may change any, so it
+/// passes every directory. An empty path is the current directory.
+/// Elsewhere it only checks that `path` is a directory.
+#[cfg_attr(not(feature = "store"), allow(dead_code))]
+pub(crate) fn store_dir(path: &Path) -> io::Result<()> {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let seen = fs::symlink_metadata(path)?;
+    if !seen.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a directory (a symbolic link?): a store's directory must be one", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = seen.permissions().mode();
+        let sticky = mode & 0o1000 != 0;
+        let refuse = |e: io::Error| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{} is neither this account's own directory nor a sticky one of root (mode {:o}, owner uid {}): \
+                     another account could remove the store's lock files: {e}",
+                    path.display(),
+                    mode & 0o7777,
+                    seen.uid()
+                ),
+            )
+        };
+        let dir = File::open(path).map_err(refuse)?;
+        let opened = dir.metadata().map_err(refuse)?;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(refuse(io::Error::other("the directory changed while it was opened")));
+        }
+        let keep = if sticky { mode & 0o7777 } else { mode & 0o7755 };
+        match dir.set_permissions(fs::Permissions::from_mode(keep)) {
+            Ok(()) => {}
+            Err(e) if sticky && seen.uid() == 0 && e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(refuse(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Checks that the existing directory `path` is this account's own and

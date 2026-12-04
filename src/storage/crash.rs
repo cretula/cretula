@@ -322,6 +322,10 @@ impl Vfs for CrashVfs {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.core.sync_dir(dir)
     }
+
+    fn still_names(&self, path: &Path, file: &MemFile) -> io::Result<bool> {
+        Ok(self.core.still_names(path, file))
+    }
 }
 
 fn ensure(nodes: &mut Vec<Vec<u8>>, pending: &mut Vec<Vec<usize>>, n: usize) {

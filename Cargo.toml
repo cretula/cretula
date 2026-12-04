@@ -418,6 +418,11 @@ path = "tests/storage_vfs.rs"
 required-features = ["raw"]
 
 [[test]]
+name = "atk_store"
+path = "tests/atk_store.rs"
+required-features = ["raw"]
+
+[[test]]
 name = "v06_harness"
 path = "tests/v06_harness.rs"
 required-features = ["raw"]

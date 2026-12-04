@@ -1456,3 +1456,81 @@ mod signed_pack {
         }
     }
 }
+
+/// A store's `.vidx`: an object location there is not trusted with a
+/// reservation.
+#[cfg(feature = "raw")]
+mod store_index {
+    use super::{largest_during, read_u32, read_u64, serial};
+    use std::path::Path;
+
+    use cretula::Hash;
+    use cretula::crc32c::crc32c;
+    use cretula::storage::vfs::{MemVfs, OpenMode, Vfs, VfsFile};
+    use cretula::storage::{Backend, BackendConfig, Durability, Head, Kv, LocalChange, LogBackend, ObjKind, ReadStore, SpaceBudget, WriteClass};
+
+    /// `IX_HEAD`, then txn, committed length, head frame, commit CRC, head.
+    const LOCAL_HASH_AT: usize = 44 + 8 + 8 + 8 + 4 + 72;
+    /// Hash, offset, length, kind, codec.
+    const LOC_LEN: usize = 46;
+
+    fn cfg() -> BackendConfig {
+        BackendConfig::new([7; 16], Hash([9; 32]))
+    }
+
+    /// F2 of the store attack round: the base's entry for the local state
+    /// object claims a 4 GiB frame (CRC recomputed: it takes no key). An
+    /// open used to reserve that length before it read the frame header,
+    /// and a host that refuses such a reservation aborts. Now the entry is
+    /// refused against the log, the open replays the log, and serves what
+    /// was committed.
+    #[test]
+    fn a_vidx_object_length_is_not_reserved() {
+        let _serial = serial();
+        let vfs = MemVfs::new();
+        let dir = Path::new("/db");
+        let mut b = LogBackend::create(vfs.clone(), dir, "s", cfg()).expect("create");
+        let mut x = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 20)).expect("begin");
+        let c = x.put_object(ObjKind::COMMIT, b"commit 0").expect("put");
+        x.set_local(LocalChange::SetRef { name: "main".into(), target: c }).expect("ref");
+        x.kv_put(Kv::Dict, b"k", b"v").expect("kv");
+        x.commit(Head { txn: 0, commit: c, db_root: Hash([1; 32]), time_ms: 1 }, Durability::Full).expect("commit");
+        drop(b);
+        let path = dir.join("s.vidx");
+        let mut v = vfs.contents(&path).expect("index");
+        let base = read_u64(&v, 36);
+        assert_eq!(base, v.len(), "one base, no records");
+        let local_hash = v[LOCAL_HASH_AT..LOCAL_HASH_AT + 32].to_vec();
+        let mut at = LOCAL_HASH_AT + 32;
+        let (mut count, mut shift) = (0usize, 0);
+        loop {
+            let byte = v[at];
+            at += 1;
+            count |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut patched = 0;
+        for _ in 0..count {
+            if v[at..at + 32] == local_hash[..] {
+                assert!(read_u32(&v, at + 40) < 1 << 16, "a small local state");
+                v[at + 40..at + 44].copy_from_slice(&u32::MAX.to_le_bytes());
+                patched += 1;
+            }
+            at += LOC_LEN;
+        }
+        assert_eq!(patched, 1, "the local state's entry");
+        let crc = crc32c(&v[..base - 4]);
+        v[base - 4..base].copy_from_slice(&crc.to_le_bytes());
+        let f = vfs.open(&path, OpenMode::ReadWrite).expect("index");
+        f.write_at(&v, 0).expect("write the forged index");
+        drop(f);
+        let (opened, largest) = largest_during(|| LogBackend::open(vfs.clone(), dir, "s", cfg()));
+        assert!(largest < 16 << 20, "the open reserved {largest} bytes at once");
+        let b = opened.expect("the open replays the log");
+        let got = b.snapshot().expect("snapshot").kv_get(Kv::Dict, b"k").expect("get");
+        assert_eq!(got.as_deref(), Some(b"v".as_slice()));
+    }
+}
