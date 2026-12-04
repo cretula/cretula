@@ -1184,3 +1184,207 @@ fn engine_codes_are_key_positions_only_at_their_fixed_fields() {
         assert_eq!(cred.hit_fields(&rec).expect("scans"), vec![field.to_owned()], "{word} in malformed bytes");
     }
 }
+
+// ---------------------------------------------------------------- table names and record ids at their places
+
+/// A target value that is also a table name or record id.
+const KEY: &str = "zq-key-place-77";
+
+/// A credential over the target value [`KEY`] that records [`KEY`] as a
+/// table name or record id when `keyed`.
+fn key_credential(keyed: bool) -> ScanCredential {
+    let mut c = credential_over(Value::Str(KEY.to_owned()));
+    if keyed {
+        c.add_key(KEY).expect("key");
+    }
+    c
+}
+
+fn sv(t: &str) -> Value {
+    Value::Str(t.to_owned())
+}
+
+fn row(table: &str, id: &str, fields: Vec<(&str, Value)>) -> Record {
+    let rec = Record {
+        table: table.to_owned(),
+        id: id.to_owned(),
+        fields: fields
+            .into_iter()
+            .zip(0x60u8..)
+            .map(|((name, value), n)| Field { name: name.to_owned(), nonce: [n; 16], value })
+            .collect(),
+    };
+    let bytes = rec.encode().expect("the record encodes");
+    assert_eq!(Record::decode(&bytes).expect("the record decodes"), rec);
+    rec
+}
+
+/// Checks `rec` against [`KEY`]: with the key recorded it hits exactly in
+/// `want`; without it, every case hits somewhere (the place is scanned,
+/// and only the recorded key exempts it).
+fn check_key_case(label: &str, rec: &Record, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(key_credential(true).hit_fields(rec).expect("scans"), want, "{label}: with the key recorded");
+    assert!(!key_credential(false).hit_fields(rec).expect("scans").is_empty(), "{label}: without the key the place hits");
+}
+
+/// The `_guard` rows that keep table names (`groups`, `protected`, and an
+/// invariant rule's `table` and `target`) do not hit at those places when
+/// the table name is a recorded key; their field names, a lexicon term,
+/// and the same shape in another row or control table still hit.
+#[test]
+fn guard_rows_keep_table_names_at_their_table_places_only() {
+    let l = Value::List;
+    let cases: Vec<(&str, Record, Vec<&str>)> = vec![
+        ("groups table", row("_guard", "groups", vec![("tables", l(vec![l(vec![sv(KEY), l(vec![sv("f")])])]))]), vec![]),
+        ("protected table", row("_guard", "protected", vec![("fields", l(vec![l(vec![sv(KEY), sv("f")])]))]), vec![]),
+        (
+            "rule table and target",
+            row(
+                "_guard",
+                "inv-r1",
+                vec![("field", sv("f")), ("kind", sv("ref_exists")), ("strength", sv("soft")), ("table", sv(KEY)), ("target", sv(KEY))],
+            ),
+            vec![],
+        ),
+        ("groups field", row("_guard", "groups", vec![("tables", l(vec![l(vec![sv("t"), l(vec![sv(KEY)])])]))]), vec!["tables"]),
+        ("protected field", row("_guard", "protected", vec![("fields", l(vec![l(vec![sv("t"), sv(KEY)])]))]), vec!["fields"]),
+        (
+            "rule field",
+            row("_guard", "inv-r1", vec![("field", sv(KEY)), ("kind", sv("not_empty")), ("strength", sv("soft")), ("table", sv("t"))]),
+            vec!["field"],
+        ),
+        ("lexicon term", row("_guard", "lexicon", vec![("terms", l(vec![sv(KEY)]))]), vec!["terms"]),
+        ("tables of another row", row("_guard", "detectors", vec![("tables", l(vec![l(vec![sv(KEY), l(vec![])])]))]), vec!["tables"]),
+        ("table of a non-rule row", row("_guard", "limits", vec![("table", sv(KEY))]), vec!["table"]),
+        ("groups shape in _policy", row("_policy", "groups", vec![("tables", l(vec![l(vec![sv(KEY), l(vec![])])]))]), vec!["tables"]),
+    ];
+    for (label, rec, want) in cases {
+        check_key_case(label, &rec, &want);
+    }
+}
+
+/// Every place of a report body that holds a table name or record id
+/// (module docs of `guard::erase`) is a key place: with the key recorded
+/// it does not hit. The report's data places (actor, instruction
+/// reference, a fields row's field name, a sample's field, a reason
+/// object's field target) still hit.
+#[test]
+fn report_keys_are_key_places_and_report_data_still_hits() {
+    use cretula::guard::{
+        Drift, DriftRow, Entry, FieldRow, GroupKey, GroupRow, Op, OpArgs, OpKind, PolicyRoots, ReasonInstance, ReasonRow, Report,
+        Sample, Severity, decode_report, encode_report,
+    };
+    let h = |b: u8| Hash([b; 32]);
+    let body = |f: &dyn Fn(&mut Report)| {
+        let mut r = Report::new(Op::plain(OpKind::Work, Entry::Commit), h(3), "actor-a", "test:ref", PolicyRoots::default(), h(4), h(5), h(6));
+        f(&mut r);
+        let b = encode_report(&r).expect("the report encodes");
+        decode_report(&b).expect("the report decodes");
+        stored_in("_reports", "body", Value::Bytes(b))
+    };
+    let group = |t: &str| GroupRow {
+        group: GroupKey::new(t, Some(Vec::new())),
+        before: 0,
+        inserted: 1,
+        changed: 0,
+        removed: 0,
+        moved_in: 0,
+        after: 1,
+    };
+    let reason = |code: &str, table: &str, target: Option<&str>, raw: Severity, samples: Vec<Sample>| ReasonRow {
+        instance: ReasonInstance::new(code, Some(table), None, target).expect("instance"),
+        raw,
+        waived: raw,
+        effective: raw,
+        count: 1,
+        samples,
+    };
+    let field_row = |table: &str, field: &str| FieldRow {
+        table: table.to_owned(),
+        field: field.to_owned(),
+        baseline: 1,
+        cleared: 1,
+        shrunk: 0,
+        changed: 0,
+    };
+    let op = |kind: OpKind, params: Vec<Hash>, entry: Entry, args: OpArgs| Op { kind, params, entry, args };
+    type Edit = Box<dyn Fn(&mut Report)>;
+    let keys: Vec<(&str, Edit)> = vec![
+        ("groups table", Box::new(move |r: &mut Report| r.groups = vec![group(KEY)])),
+        ("fields table", Box::new(move |r: &mut Report| r.fields = vec![field_row(KEY, "f")])),
+        (
+            "drift groups table",
+            Box::new(move |r: &mut Report| {
+                r.drift = Some(Drift {
+                    baseline: h(8),
+                    groups: vec![DriftRow {
+                        group: GroupKey::new(KEY, Some(Vec::new())),
+                        base_count: 1,
+                        cumulative: 1,
+                    }],
+                });
+            }),
+        ),
+        ("reason table", Box::new(move |r: &mut Report| r.reasons = vec![reason("a5-duplicate-exact", KEY, None, Severity::Low, Vec::new())])),
+        (
+            "reason control target",
+            Box::new(move |r: &mut Report| r.reasons = vec![reason("a10-rule-tightened", "_actors", Some(KEY), Severity::High, Vec::new())]),
+        ),
+        (
+            "sample table",
+            Box::new(move |r: &mut Report| r.reasons = vec![reason("a5-duplicate-exact", "t", None, Severity::Low, vec![Sample::new(KEY, "i", None)])]),
+        ),
+        (
+            "sample id",
+            Box::new(move |r: &mut Report| r.reasons = vec![reason("a5-duplicate-exact", "t", None, Severity::Low, vec![Sample::new("t", KEY, None)])]),
+        ),
+        (
+            "restore-at table",
+            Box::new(move |r: &mut Report| {
+                r.op = op(OpKind::Work, Vec::new(), Entry::RestoreAt, OpArgs::RestoreAt { at_ms: 1, keys: vec![(KEY.to_owned(), "i".to_owned())] });
+            }),
+        ),
+        (
+            "restore-at id",
+            Box::new(move |r: &mut Report| {
+                r.op = op(OpKind::Work, Vec::new(), Entry::RestoreAt, OpArgs::RestoreAt { at_ms: 1, keys: vec![("t".to_owned(), KEY.to_owned())] });
+            }),
+        ),
+        (
+            "undelete id",
+            Box::new(move |r: &mut Report| r.op = op(OpKind::Work, Vec::new(), Entry::Undelete, OpArgs::Undelete(vec![("t".to_owned(), KEY.to_owned(), h(9))]))),
+        ),
+        (
+            "revert batch id",
+            Box::new(move |r: &mut Report| {
+                r.op = op(
+                    OpKind::Revert,
+                    vec![h(9)],
+                    Entry::RevertSessions,
+                    OpArgs::RevertBatch {
+                        sessions: vec![h(9)],
+                        records: vec![("t".to_owned(), KEY.to_owned())],
+                        last: true,
+                    },
+                );
+            }),
+        ),
+    ];
+    for (label, f) in &keys {
+        check_key_case(label, &body(f.as_ref()), &[]);
+    }
+    let data: Vec<(&str, Edit)> = vec![
+        ("actor", Box::new(|r: &mut Report| r.actor = KEY.to_owned())),
+        ("instruction reference", Box::new(|r: &mut Report| r.instruction_ref = KEY.to_owned())),
+        ("fields field", Box::new(move |r: &mut Report| r.fields = vec![field_row("t", KEY)])),
+        (
+            "sample field",
+            Box::new(move |r: &mut Report| r.reasons = vec![reason("a5-duplicate-exact", "t", None, Severity::Low, vec![Sample::new("t", "i", Some(KEY))])]),
+        ),
+        ("reason field target", Box::new(move |r: &mut Report| r.reasons = vec![reason("a3-fields-cleared", "t", Some(KEY), Severity::Low, Vec::new())])),
+    ];
+    for (label, f) in &data {
+        check_key_case(label, &body(f.as_ref()), &["body"]);
+    }
+}

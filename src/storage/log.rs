@@ -4425,6 +4425,14 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
             .collect()
     }
 
+    fn masked_in_file(&self) -> Vec<Hash> {
+        self.objects
+            .iter()
+            .filter(|(h, o)| o.repr == Repr::Masked && self.base.objects.get(*h).is_some_and(|l| l.repr == Repr::Full))
+            .map(|(h, _)| *h)
+            .collect()
+    }
+
     fn kv_put(&mut self, space: Kv, key: &[u8], val: &[u8]) -> Result<()> {
         check_kv_write(space, key, Some(val), &self.be.shared.cfg.upper)?;
         self.charge(key.len() + val.len() + KV_OP_MAX)?;
