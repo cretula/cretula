@@ -32,8 +32,10 @@ use cretula::gitsrc::{Git, Oid};
 use cretula::hash::sha256::sha256;
 use cretula::j1_anchor;
 use cretula::purge_git::{
-    BoundGitPlan, BoundLocal, DeliveryError, FixedSource, GitBinding, GitPurgePreview, KeepLocation, OFFLINE_FILENAME, PreviewRequest,
-    Replacement, TargetEdit, cold_steps, preview_bound, preview_purge_git_fixture,
+    BoundGitPlan, BoundLocal, DeliveryError, FixedSource, GitBinding, GitPurgePreview, KeepLocation, OFFLINE_FILENAME,
+    PREVIEW_BUSY_MESSAGE, PREVIEW_CORRUPT_MESSAGE, PREVIEW_INVALID_MESSAGES, PREVIEW_IO_MESSAGE,
+    PREVIEW_NOT_RECOVERABLE_MESSAGE, PREVIEW_PARSE_MESSAGE, PREVIEW_TAMPERED_MESSAGE, PreviewRequest, Replacement,
+    TargetEdit, cold_steps, preview_bound, preview_purge_git_fixture,
 };
 use cretula::purge_plan::{DiffField, MaskedField, OriginalField, PlanClass, PurgeTarget, TargetKey, TargetScope};
 use cretula::record::{Field, Record};
@@ -1393,49 +1395,97 @@ fn a_candidate_changed_after_it_was_written_is_never_renamed() {
     assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")), "the changed file is kept, not renamed");
 }
 
-/// A preview diagnostic that would hold a target's
-/// original value is replaced by a fixed code that holds none.
+/// Returns every fixed `(Display, Debug)` pair allowed from a Git preview
+/// entry (derived strictly from the fixed preview error constants).
+fn fixed_preview_error_pairs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for msg in PREVIEW_INVALID_MESSAGES {
+        let e = Error::invalid(msg);
+        out.push((e.to_string(), format!("{e:?}")));
+    }
+    for e in [
+        Error::Io(io::Error::other(PREVIEW_IO_MESSAGE)),
+        Error::Parse { file: None, line: 0, msg: PREVIEW_PARSE_MESSAGE.to_owned() },
+        Error::Corrupt { page: None, what: PREVIEW_CORRUPT_MESSAGE },
+        Error::Tampered { what: PREVIEW_TAMPERED_MESSAGE },
+        Error::Busy { what: PREVIEW_BUSY_MESSAGE },
+        Error::NotRecoverable { reason: PREVIEW_NOT_RECOVERABLE_MESSAGE },
+        Error::NotFound,
+        Error::Stale,
+        Error::Locked,
+        Error::SnapshotExpired,
+        Error::Purged,
+        Error::Truncated,
+        Error::Diverged,
+        Error::Dirty,
+        Error::PurgePending,
+    ] {
+        out.push((e.to_string(), format!("{e:?}")));
+    }
+    out
+}
+
+fn assert_in_fixed_preview_catalog(err: &Error) {
+    let pair = (err.to_string(), format!("{err:?}"));
+    let catalog = fixed_preview_error_pairs();
+    assert!(
+        catalog.contains(&pair),
+        "error not in fixed preview catalog: display={:?}, debug={:?}",
+        pair.0,
+        pair.1
+    );
+}
+
+/// Preview diagnostics are strictly fixed static strings independent of
+/// target values: even when a target value happens to overlap a public fixed
+/// diagnostic literal, the returned error keeps its true class, matches the
+/// fixed catalog verbatim in both Display and Debug, and is identical to an
+/// unrelated random control target value.
 #[test]
 fn a_diagnostic_holding_a_target_value_is_withheld() {
     require_git();
-    let text = "different targets";
-    let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(text.to_owned()))]);
-    let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
-    let path = "db/note/a.vtx";
-    let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
-    let repo = TempRepo::new("withheld");
-    let mut files = BTreeMap::new();
-    files.insert("trust/anchor.vtx".into(), anchor_bytes());
-    files.insert(path.into(), file.clone());
-    let pin = repo.commit_tree(&[], &files, T0, "c0");
-    let mut git = repo.open();
-    let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
-    let preview = PreviewRequest {
-        targets: vec![target_of(&rx, vec![OriginalField { name: "text".into(), value: text.as_bytes().to_vec(), nonce: NONCE_X }])],
-        interactions: vec![],
-        edits: vec![block_edit(&pin, path, &file, &rx)],
-        max_replays: 8,
+    let run = |text: &str| -> Error {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(text.to_owned()))]);
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("withheld");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, vec![OriginalField { name: "text".into(), value: text.as_bytes().to_vec(), nonce: NONCE_X }])],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&ry);
+        let Err(e) = preview_bound(&mut git, &fixed, &preview, &BTreeSet::new(), BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local }) else {
+            panic!("the plan was issued");
+        };
+        e
     };
-    // The local plan names another target: "... plans name different targets".
-    let local = local_request(&ry);
-    let r = preview_bound(&mut git, &fixed, &preview, &BTreeSet::new(), BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local });
-    let Err(e) = r else { panic!("the plan was issued") };
-    assert!(!e.to_string().contains(text), "{e}");
-    assert!(e.to_string().contains("withheld"), "{e}");
+    let e_overlap = run("different targets");
+    let e_control = run("SYNTHETIC-CONTROL-VALUE-55aa11ee");
+    assert!(matches!(e_overlap, Error::Invalid { .. }), "{e_overlap:?}");
+    assert_in_fixed_preview_catalog(&e_overlap);
+    assert_eq!(e_overlap.to_string(), e_control.to_string());
+    assert_eq!(format!("{e_overlap:?}"), format!("{e_control:?}"));
 }
 
 /// When the caller omits `PreviewRequest.targets[].original`, the preview
-/// expands originals from the verified record; diagnostics returned after
-/// expansion (or before expansion when originals are still unknown) must
-/// never echo those record values and must keep the error classification.
+/// still returns fixed static diagnostics from the catalog with true error
+/// classification, identical across unrelated target values.
 #[test]
 fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() {
     require_git();
+    let control = "SYNTHETIC-CONTROL-VALUE-33dd77bb";
 
-    // Case 1: failure inside `covered` after `check_target` expands originals;
-    // `safe_error` turns it into "... trusted source could not be verified".
-    {
-        let secret = "trusted source";
+    // Case 1: failure inside `covered` (uncovered copy).
+    let run_covered_fail = |secret: &str| -> Error {
         let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
         let path = "db/note/a.vtx";
         let copy_path = "db/note/b.vtx";
@@ -1444,7 +1494,7 @@ fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() 
         let mut files = BTreeMap::new();
         files.insert("trust/anchor.vtx".into(), anchor_bytes());
         files.insert(path.into(), file.clone());
-        files.insert(copy_path.into(), b"unparsed copy containing trusted source\n".to_vec());
+        files.insert(copy_path.into(), format!("unparsed copy containing {secret}\n").into_bytes());
         let pin = repo.commit_tree(&[], &files, T0, "c0");
         let mut git = repo.open();
         let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
@@ -1464,17 +1514,17 @@ fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() 
         ) else {
             panic!("uncovered copy must fail");
         };
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {debug}");
-        assert!(!display.contains(secret), "leaked record original in display: {display}");
-        assert!(!debug.contains(secret), "leaked record original in debug: {debug}");
-    }
+        err
+    };
+    let e1 = run_covered_fail("trusted source");
+    let e1_ctrl = run_covered_fail(control);
+    assert!(matches!(e1, Error::Invalid { .. }), "{e1:?}");
+    assert_in_fixed_preview_catalog(&e1);
+    assert_eq!(e1.to_string(), e1_ctrl.to_string());
+    assert_eq!(format!("{e1:?}"), format!("{e1_ctrl:?}"));
 
-    // Case 2: failure in `bound_preview` after `covered` succeeds
-    // (`OFFLINE_FILENAME` collides and another field holds "output name").
-    {
-        let secret = "output name";
+    // Case 2: failure in `bound_preview` after `covered` (`OFFLINE_FILENAME` collision).
+    let run_output_name_fail = |secret: &str| -> Error {
         let rx = rec_with_nonce(
             "note",
             "x",
@@ -1508,19 +1558,17 @@ fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() 
         ) else {
             panic!("output name collision must fail");
         };
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {debug}");
-        assert!(!display.contains(secret), "leaked expanded original in display: {display}");
-        assert!(!debug.contains(secret), "leaked expanded original in debug: {debug}");
-        assert!(!display.contains(OFFLINE_FILENAME), "leaked filename in display: {display}");
-    }
+        err
+    };
+    let e2 = run_output_name_fail("output name");
+    let e2_ctrl = run_output_name_fail(control);
+    assert!(matches!(e2, Error::Invalid { .. }), "{e2:?}");
+    assert_in_fixed_preview_catalog(&e2);
+    assert_eq!(e2.to_string(), e2_ctrl.to_string());
+    assert_eq!(format!("{e2:?}"), format!("{e2_ctrl:?}"));
 
-    // Case 3: failure before `covered` (mismatched local/Git targets) with
-    // empty `original`, both when the record is reachable and when edits are
-    // absent so originals remain unknown.
-    {
-        let secret = "different targets";
+    // Case 3: failure before `covered` (with or without edits).
+    let run_pre_expand = |secret: &str, with_edit: bool| -> Error {
         let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
         let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
         let path = "db/note/a.vtx";
@@ -1533,93 +1581,94 @@ fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() 
         let mut git = repo.open();
         let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
         let local = local_request(&ry);
-
-        for (label, edits) in [
-            ("reachable-record", vec![block_edit(&pin, path, &file, &rx)]),
-            ("unknown-originals", Vec::new()),
-        ] {
-            let preview = PreviewRequest {
-                targets: vec![target_of(&rx, Vec::new())],
-                interactions: vec![],
-                edits,
-                max_replays: 8,
-            };
-            let Err(err) = preview_bound(
-                &mut git,
-                &fixed,
-                &preview,
-                &BTreeSet::new(),
-                BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
-            ) else {
-                panic!("{label}: expected error");
-            };
-            let display = err.to_string();
-            let debug = format!("{err:?}");
-            assert!(matches!(err, Error::Invalid { .. }), "{label} classification changed: {debug}");
-            assert!(!display.contains(secret), "{label} leaked in display: {display}");
-            assert!(!debug.contains(secret), "{label} leaked in debug: {debug}");
-        }
+        let edits = if with_edit { vec![block_edit(&pin, path, &file, &rx)] } else { Vec::new() };
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits,
+            max_replays: 8,
+        };
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("expected error");
+        };
+        err
+    };
+    for with_edit in [true, false] {
+        let e3 = run_pre_expand("different targets", with_edit);
+        let e3_ctrl = run_pre_expand(control, with_edit);
+        assert!(matches!(e3, Error::Invalid { .. }), "{e3:?}");
+        assert_in_fixed_preview_catalog(&e3);
+        assert_eq!(e3.to_string(), e3_ctrl.to_string());
+        assert_eq!(format!("{e3:?}"), format!("{e3_ctrl:?}"));
     }
 
-    // Case 4: formal fixture entry (`preview_purge_git_fixture`) with empty
-    // `original` also withholds record-expanded values on error.
+    // Case 4: formal fixture entry (`preview_purge_git_fixture`) with empty `original`.
     {
         let c = Case::new("empty-orig-formal");
         let mut git = c.repo.open();
         let snap = open_os(&c.path()).expect("snapshot");
         let mut preview = c.preview.clone();
         preview.targets[0].original.clear();
-        // Force a target mismatch against a different local request.
         let other_req = pf::request(&snap, &git_other(), "purger", "other");
         let Err(err) = preview_purge_git_fixture(&snap, &mut git, &c.fixed, &preview, &BTreeSet::new(), &other_req, pf::NOW) else {
             panic!("target mismatch must fail");
         };
-        let display = err.to_string();
         assert!(matches!(err, Error::Invalid { .. }), "classification changed: {err:?}");
-        assert!(!display.contains(pf::SECRET), "leaked secret: {display}");
+        assert_in_fixed_preview_catalog(&err);
     }
 }
 
-/// When every default placeholder text collides with target values (e.g.
-/// "the", "withheld", "base"), `withhold` must neither leak any target value
-/// nor blindly fall back to `Error::Stale`.
+/// Target values that collide with English prose words ("the", "withheld",
+/// "base", "invalid") never alter the error variant (never fall back to
+/// `Error::Stale` or `Error::NotFound`) and produce the exact same fixed
+/// catalog Display and Debug as an unrelated control value.
 #[test]
 fn colliding_withheld_placeholders_never_leak_or_fall_back_to_stale() {
     require_git();
     let nonce_a: [u8; 16] = *b"nonce-a-collide1";
     let nonce_b: [u8; 16] = *b"nonce-b-collide2";
-    let words = ["the", "withheld", "base", "different targets"];
+    let nonce_c: [u8; 16] = *b"nonce-c-collide3";
 
-    let rx = rec_with_nonce(
-        "note",
-        "x",
-        vec![
-            ("f1", NONCE_X, Value::Str(words[0].to_owned())),
-            ("f2", NONCE_Y, Value::Str(words[1].to_owned())),
-            ("f3", nonce_a, Value::Str(words[2].to_owned())),
-            ("f4", nonce_b, Value::Str(words[3].to_owned())),
-        ],
-    );
-    let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
-    let path = "db/note/a.vtx";
-    let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
-    let repo = TempRepo::new("placeholder-collide");
-    let mut files = BTreeMap::new();
-    files.insert("trust/anchor.vtx".into(), anchor_bytes());
-    files.insert(path.into(), file.clone());
-    let pin = repo.commit_tree(&[], &files, T0, "c0");
-    let mut git = repo.open();
-    let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
-    let local = local_request(&ry);
-
-    let explicit = vec![
-        OriginalField { name: "f1".into(), value: words[0].as_bytes().to_vec(), nonce: NONCE_X },
-        OriginalField { name: "f2".into(), value: words[1].as_bytes().to_vec(), nonce: NONCE_Y },
-        OriginalField { name: "f3".into(), value: words[2].as_bytes().to_vec(), nonce: nonce_a },
-        OriginalField { name: "f4".into(), value: words[3].as_bytes().to_vec(), nonce: nonce_b },
-    ];
-
-    for (label, orig) in [("explicit", explicit), ("expanded", Vec::new())] {
+    let run = |vals: [&str; 5], explicit_orig: bool| -> Error {
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("f1", NONCE_X, Value::Str(vals[0].to_owned())),
+                ("f2", NONCE_Y, Value::Str(vals[1].to_owned())),
+                ("f3", nonce_a, Value::Str(vals[2].to_owned())),
+                ("f4", nonce_b, Value::Str(vals[3].to_owned())),
+                ("f5", nonce_c, Value::Str(vals[4].to_owned())),
+            ],
+        );
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("placeholder-collide");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let local = local_request(&ry);
+        let orig = if explicit_orig {
+            vec![
+                OriginalField { name: "f1".into(), value: vals[0].as_bytes().to_vec(), nonce: NONCE_X },
+                OriginalField { name: "f2".into(), value: vals[1].as_bytes().to_vec(), nonce: NONCE_Y },
+                OriginalField { name: "f3".into(), value: vals[2].as_bytes().to_vec(), nonce: nonce_a },
+                OriginalField { name: "f4".into(), value: vals[3].as_bytes().to_vec(), nonce: nonce_b },
+                OriginalField { name: "f5".into(), value: vals[4].as_bytes().to_vec(), nonce: nonce_c },
+            ]
+        } else {
+            Vec::new()
+        };
         let preview = PreviewRequest {
             targets: vec![target_of(&rx, orig)],
             interactions: vec![],
@@ -1633,56 +1682,21 @@ fn colliding_withheld_placeholders_never_leak_or_fall_back_to_stale() {
             &BTreeSet::new(),
             BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
         ) else {
-            panic!("{label}: expected error");
+            panic!("expected target mismatch error");
         };
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        assert!(matches!(err, Error::Invalid { .. }), "{label}: fell back to wrong variant {debug}");
-        for w in words {
-            assert!(!display.contains(w), "{label}: leaked {w:?} in display: {display}");
-            assert!(!debug.contains(w), "{label}: leaked {w:?} in debug: {debug}");
-        }
-    }
+        err
+    };
 
-    // Even when a target value also collides with the "invalid" display prefix,
-    // every fallback candidate must be re-checked and must not leak any value.
-    let nonce_c: [u8; 16] = *b"nonce-c-collide3";
-    let all_words = ["the", "withheld", "base", "different targets", "invalid"];
-    let rx2 = rec_with_nonce(
-        "note",
-        "x2",
-        vec![
-            ("f1", NONCE_X, Value::Str(all_words[0].to_owned())),
-            ("f2", NONCE_Y, Value::Str(all_words[1].to_owned())),
-            ("f3", nonce_a, Value::Str(all_words[2].to_owned())),
-            ("f4", nonce_b, Value::Str(all_words[3].to_owned())),
-            ("f5", nonce_c, Value::Str(all_words[4].to_owned())),
-        ],
-    );
-    let file2 = dump_bytes("note", "a", std::slice::from_ref(&rx2));
-    let mut files2 = BTreeMap::new();
-    files2.insert("trust/anchor.vtx".into(), anchor_bytes());
-    files2.insert(path.into(), file2.clone());
-    let pin2 = repo.commit_tree(&[], &files2, T0 + 1, "c1");
-    let fixed2 = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 101) * 1000).expect("pin2");
-    let preview2 = PreviewRequest {
-        targets: vec![target_of(&rx2, Vec::new())],
-        interactions: vec![],
-        edits: vec![block_edit(&pin2, path, &file2, &rx2)],
-        max_replays: 8,
-    };
-    let Err(err2) = preview_bound(
-        &mut git,
-        &fixed2,
-        &preview2,
-        &BTreeSet::new(),
-        BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
-    ) else {
-        panic!("all-prefix-collision: expected error");
-    };
-    let display2 = err2.to_string();
-    for w in all_words {
-        assert!(!display2.contains(w), "all-prefix-collision: leaked {w:?} in display: {display2}");
+    let ctrl = run(["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5"], false);
+    assert!(matches!(ctrl, Error::Invalid { .. }), "{ctrl:?}");
+    assert_in_fixed_preview_catalog(&ctrl);
+
+    for explicit in [true, false] {
+        let err = run(["the", "withheld", "base", "different targets", "invalid"], explicit);
+        assert!(matches!(err, Error::Invalid { .. }), "explicit={explicit}: class changed to {err:?}");
+        assert_in_fixed_preview_catalog(&err);
+        assert_eq!(err.to_string(), ctrl.to_string());
+        assert_eq!(format!("{err:?}"), format!("{ctrl:?}"));
     }
 }
 
@@ -1738,10 +1752,235 @@ fn an_uppercase_or_mixed_hex_nonce_in_git_preview_is_refused_and_withheld() {
         ) else {
             panic!("{label} hex nonce in ref must be refused");
         };
+        assert_in_fixed_preview_catalog(&err);
         let display = err.to_string();
         let debug = format!("{err:?}");
         assert!(!display.contains(variant), "{label}: leaked in display: {display}");
         assert!(!debug.contains(variant), "{label}: leaked in debug: {debug}");
         assert!(!display.contains(&lower), "{label}: leaked lower in display: {display}");
+    }
+}
+
+/// Probe values (" ", "invalid", "Invalid { what:", "NotFound", partial
+/// originals, empty targets, deleted repo path) must produce the exact same
+/// fixed error Display and Debug as an unrelated random control value,
+/// preserving the true error class on every public Git preview entry.
+#[test]
+fn preview_errors_are_fixed_and_independent_of_target_values_and_paths() {
+    require_git();
+    let control = "SYNTHETIC-CONTROL-VALUE-91a8c3e2";
+    let probes = [
+        ("space", " "),
+        ("invalid", "invalid"),
+        ("debug-invalid-prefix", "Invalid { what:"),
+        ("not-found-variant", "NotFound"),
+        ("different-targets", "different targets"),
+        ("withheld-word", "withheld"),
+        ("base-word", "base"),
+        ("path-like", "synthetic-secret-path-marker"),
+    ];
+
+    let run_mismatch = |value: &str, provide_partial_orig: bool| -> Error {
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("f1", NONCE_X, Value::Str("benign-first".to_owned())),
+                ("f2", NONCE_Y, Value::Str(value.to_owned())),
+            ],
+        );
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("noninterf");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let orig = if provide_partial_orig {
+            vec![OriginalField { name: "f1".into(), value: b"benign-first".to_vec(), nonce: NONCE_X }]
+        } else {
+            Vec::new()
+        };
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, orig)],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&ry);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("expected target mismatch error");
+        };
+        err
+    };
+
+    let ctrl_err = run_mismatch(control, false);
+    assert!(matches!(ctrl_err, Error::Invalid { .. }), "{ctrl_err:?}");
+    assert_in_fixed_preview_catalog(&ctrl_err);
+    let ctrl_disp = ctrl_err.to_string();
+    let ctrl_dbg = format!("{ctrl_err:?}");
+
+    for (label, value) in probes {
+        for partial in [false, true] {
+            let err = run_mismatch(value, partial);
+            assert!(matches!(err, Error::Invalid { .. }), "{label} partial={partial}: class changed to {err:?}");
+            assert_in_fixed_preview_catalog(&err);
+            assert_eq!(err.to_string(), ctrl_disp, "{label} partial={partial}: display depends on target value");
+            assert_eq!(format!("{err:?}"), ctrl_dbg, "{label} partial={partial}: debug depends on target value");
+        }
+    }
+
+    // Empty `PreviewRequest.targets` must also return a fixed Invalid error
+    // rather than leaking or misclassifying.
+    {
+        let c = Case::new("empty-targets-fixed");
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        let empty_preview = PreviewRequest {
+            targets: Vec::new(),
+            interactions: Vec::new(),
+            edits: Vec::new(),
+            max_replays: 8,
+        };
+        let Err(err_bound) = preview_bound(
+            &mut git,
+            &c.fixed,
+            &empty_preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &c.req },
+        ) else {
+            panic!("empty targets must fail");
+        };
+        assert!(matches!(err_bound, Error::Invalid { .. }), "{err_bound:?}");
+        assert_in_fixed_preview_catalog(&err_bound);
+        assert_eq!(err_bound.to_string(), ctrl_disp);
+        assert_eq!(format!("{err_bound:?}"), ctrl_dbg);
+
+        let Err(err_formal) = cretula::purge_git::preview_purge_git(
+            &snap,
+            &mut git,
+            &c.fixed,
+            &empty_preview,
+            &BTreeSet::new(),
+            &c.req,
+        ) else {
+            panic!("formal empty targets must fail");
+        };
+        assert!(matches!(err_formal, Error::Invalid { .. }), "{err_formal:?}");
+        assert_in_fixed_preview_catalog(&err_formal);
+        assert_eq!(err_formal.to_string(), ctrl_disp);
+        assert_eq!(format!("{err_formal:?}"), ctrl_dbg);
+    }
+
+    // Deleted Git repository triggers GitError -> Error::Io on `preview`,
+    // `preview_covered`, `preview_bound`, and `preview_purge_git_fixture`:
+    // every entry must preserve Error::Io with fixed Display/Debug carrying
+    // no path or Git subprocess text, identical across different repo labels.
+    let run_deleted_io = |repo_label: &str| -> [(String, String); 4] {
+        let c = Case::new(repo_label);
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        fs::remove_dir_all(&c.repo.dir).expect("remove repo");
+
+        let e_prev = cretula::purge_git::preview(&mut git, &c.fixed, &c.preview).expect_err("preview io");
+        assert!(matches!(e_prev, Error::Io(_)), "preview: {e_prev:?}");
+        assert_in_fixed_preview_catalog(&e_prev);
+        let e_cov = cretula::purge_git::preview_covered(&mut git, &c.fixed, &c.preview, &BTreeSet::new()).expect_err("covered io");
+        assert!(matches!(e_cov, Error::Io(_)), "covered: {e_cov:?}");
+        assert_in_fixed_preview_catalog(&e_cov);
+        let Err(e_bound) = preview_bound(
+            &mut git,
+            &c.fixed,
+            &c.preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &c.req },
+        ) else {
+            panic!("bound io");
+        };
+        assert!(matches!(e_bound, Error::Io(_)), "bound: {e_bound:?}");
+        assert_in_fixed_preview_catalog(&e_bound);
+        let Err(e_formal) = preview_purge_git_fixture(&snap, &mut git, &c.fixed, &c.preview, &BTreeSet::new(), &c.req, pf::NOW) else {
+            panic!("formal io");
+        };
+        assert!(matches!(e_formal, Error::Io(_)), "formal: {e_formal:?}");
+        assert_in_fixed_preview_catalog(&e_formal);
+
+        [e_prev, e_cov, e_bound, e_formal].map(|e| (e.to_string(), format!("{e:?}")))
+    };
+
+    let io_a = run_deleted_io("synthetic-secret-path-marker-a");
+    let io_b = run_deleted_io("unrelated-control-repo-b");
+    assert_eq!(io_a, io_b, "Io error must be independent of repository path");
+    for (disp, dbg) in &io_a {
+        assert_eq!(disp, "i/o error: git-preview-io");
+        assert_eq!(dbg, "Io(Custom { kind: Other, error: \"git-preview-io\" })");
+    }
+}
+
+/// Base64, URL-safe Base64, b64: prefix, UUID, and separated / 0x-prefixed hex
+/// encodings of a target nonce must all be refused by Git preview without
+/// echoing dynamic text.
+#[test]
+fn encoded_nonce_variants_in_git_preview_ref_are_refused_with_fixed_error() {
+    require_git();
+    let nonce: [u8; 16] = [0x00, 0x0f, 0x80, 0x00, 0x0f, 0xc0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa];
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let std_b64 = cretula::base64::encode(&nonce);
+    assert!(std_b64.contains('+') && std_b64.contains('/') && !std_b64.contains("//"), "{std_b64}");
+    let url_b64 = std_b64.replace('+', "-").replace('/', "_").trim_end_matches('=').to_owned();
+    let uuid = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
+    let dash_0x = nonce.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join("-");
+
+    let cases = [
+        ("std-b64", format!("refs/heads/tag-{std_b64}")),
+        ("url-b64", format!("refs/heads/tag-{url_b64}")),
+        ("uuid", format!("refs/heads/tag-{uuid}")),
+        ("0x-dash", format!("refs/heads/tag-{dash_0x}")),
+    ];
+
+    for (label, ref_name) in cases {
+        let rx = rec_with_nonce("note", "x", vec![("text", nonce, Value::Str("clean value".to_owned()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new(&format!("nonce-enc-{label}"));
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        repo.git(&["update-ref", &ref_name, &pin.to_hex()]);
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, &ref_name, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("{label}: encoded nonce in ref must be refused");
+        };
+        assert_in_fixed_preview_catalog(&err);
+        assert_eq!(err.to_string(), "invalid: the Git plan or its trusted source could not be verified", "{label}");
+        assert_eq!(
+            format!("{err:?}"),
+            "Invalid { what: \"the Git plan or its trusted source could not be verified\" }",
+            "{label}"
+        );
     }
 }

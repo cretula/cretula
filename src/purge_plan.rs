@@ -1576,14 +1576,40 @@ fn put_opt_key(out: &mut Vec<u8>, key: Option<&TargetKey>) {
     }
 }
 
+/// Returns `true` if `hay` contains `nonce` in any supported encoding:
+/// raw 16 bytes, contiguous or separated/UUID ASCII hex (any case, optional
+/// `0x`/`0X` prefix per value or per byte), or standard / URL-safe Base64
+/// (padded, unpadded, or `b64:`-prefixed).
 pub(crate) fn nonce_leaks(hay: &[u8], nonce: &[u8; 16]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut text = [0u8; 32];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(nonce) {
+    let mut hex = [0u8; 32];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(nonce) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 15)];
     }
-    contains_bytes(hay, nonce) || contains_ascii_case_insensitive(hay, &text)
+    if contains_bytes(hay, nonce)
+        || contains_ascii_case_insensitive(hay, &hex)
+        || contains_separated_hex(hay, &hex)
+    {
+        return true;
+    }
+    // 16 bytes encode to 22 base64 payload characters followed by "==".
+    // Matching the 22-character payload catches padded, unpadded, and
+    // `b64:`-prefixed forms for both standard and URL-safe alphabets.
+    let std_b64 = crate::base64::encode(nonce);
+    let std_payload = &std_b64.as_bytes()[..22];
+    if contains_bytes(hay, std_payload) {
+        return true;
+    }
+    let mut url_payload = [0u8; 22];
+    for (dst, &src) in url_payload.iter_mut().zip(std_payload) {
+        *dst = match src {
+            b'+' => b'-',
+            b'/' => b'_',
+            other => other,
+        };
+    }
+    contains_bytes(hay, &url_payload)
 }
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
@@ -1594,6 +1620,54 @@ fn contains_ascii_case_insensitive(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && hay.len() >= needle.len()
         && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn has_0x_prefix(slice: &[u8]) -> bool {
+    slice.len() >= 2 && slice[0] == b'0' && matches!(slice[1], b'x' | b'X')
+}
+
+fn contains_separated_hex(hay: &[u8], hex: &[u8; 32]) -> bool {
+    if hay.len() < 32 {
+        return false;
+    }
+    let first_hi = hex[0];
+    let mut start = 0;
+    while start < hay.len() {
+        let mut pos = start;
+        if has_0x_prefix(&hay[pos..]) {
+            pos += 2;
+        }
+        if pos + 2 <= hay.len() && hay[pos].eq_ignore_ascii_case(&first_hi) {
+            let mut matched = true;
+            for byte_idx in 0..16 {
+                if byte_idx > 0 {
+                    if pos < hay.len() && matches!(hay[pos], b'-' | b':' | b' ' | b'_' | b',') {
+                        let sep = hay[pos];
+                        pos += 1;
+                        if sep == b',' && pos < hay.len() && hay[pos] == b' ' {
+                            pos += 1;
+                        }
+                    }
+                    if has_0x_prefix(&hay[pos..]) {
+                        pos += 2;
+                    }
+                }
+                if pos + 2 > hay.len()
+                    || !hay[pos].eq_ignore_ascii_case(&hex[byte_idx * 2])
+                    || !hay[pos + 1].eq_ignore_ascii_case(&hex[byte_idx * 2 + 1])
+                {
+                    matched = false;
+                    break;
+                }
+                pos += 2;
+            }
+            if matched {
+                return true;
+            }
+        }
+        start += 1;
+    }
+    false
 }
 
 fn key_has(key: &Option<TargetKey>, needle: &[u8]) -> bool {

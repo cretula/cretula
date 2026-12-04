@@ -1248,6 +1248,104 @@ fn an_uppercase_or_mixed_case_hex_nonce_is_refused_in_each_published_comparison_
     }
 }
 
+fn assert_nonce_variant_refused(nonce: [u8; 16], label: &str, variant: &str) {
+    for (name, plant, both) in copies_out() {
+        if name == "parent key" && variant.len() > cretula::purge_plan::MAX_PARENT_KEY {
+            continue;
+        }
+        let mut live = chain(1);
+        if both {
+            plant(&mut live[0], variant.as_bytes());
+        }
+        let mut rewritten = live.clone();
+        plant(&mut rewritten[0], variant.as_bytes());
+        let mut inp = input(live, rewritten);
+        inp.targets[0].original[0].nonce = nonce;
+        let err = compare(&inp).expect_err(&format!("{label} {name}"));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert_eq!(display, "invalid: plan echoed a masked nonce", "{label} {name}: {display}");
+        assert_eq!(debug, "Invalid { what: \"plan echoed a masked nonce\" }", "{label} {name}: {debug}");
+    }
+    let mut inp = input(chain(1), chain(1));
+    inp.targets[0].original[0].nonce = nonce;
+    inp.targets[0].id = variant.into();
+    let err = compare(&inp).expect_err(&format!("{label} target.id"));
+    assert_eq!(err.to_string(), "invalid: plan echoed a masked nonce");
+    assert_eq!(format!("{err:?}"), "Invalid { what: \"plan echoed a masked nonce\" }");
+}
+
+#[test]
+fn a_0x_prefixed_hex_nonce_is_refused() {
+    let lower: String = NONCE.iter().map(|b| format!("{b:02x}")).collect();
+    let upper: String = NONCE.iter().map(|b| format!("{b:02X}")).collect();
+    let per_byte_dash = NONCE.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join("-");
+    let per_byte_colon = NONCE.iter().map(|b| format!("0X{b:02X}")).collect::<Vec<_>>().join(":");
+    let per_byte_space = NONCE.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(" ");
+    for (label, variant) in [
+        ("0x-lower", format!("0x{lower}")),
+        ("0X-upper", format!("0X{upper}")),
+        ("0x-per-byte-dash", per_byte_dash),
+        ("0X-per-byte-colon", per_byte_colon),
+        ("0x-per-byte-space", per_byte_space),
+    ] {
+        assert_nonce_variant_refused(*NONCE, label, &variant);
+    }
+}
+
+#[test]
+fn a_byte_separated_hex_nonce_is_refused() {
+    let colon_lower = NONCE.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    let colon_upper = NONCE.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+    let space_lower = NONCE.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let space_upper = NONCE.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+    let dash_lower = NONCE.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("-");
+    let dash_upper = NONCE.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("-");
+    for (label, variant) in [
+        ("colon-lower", colon_lower),
+        ("colon-upper", colon_upper),
+        ("space-lower", space_lower),
+        ("space-upper", space_upper),
+        ("dash-lower", dash_lower),
+        ("dash-upper", dash_upper),
+    ] {
+        assert_nonce_variant_refused(*NONCE, label, &variant);
+    }
+}
+
+#[test]
+fn a_uuid_formatted_nonce_is_refused() {
+    let hex: String = NONCE.iter().map(|b| format!("{b:02x}")).collect();
+    let uuid_lower = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
+    let uuid_upper = uuid_lower.to_ascii_uppercase();
+    for (label, variant) in [("uuid-lower", uuid_lower), ("uuid-upper", uuid_upper)] {
+        assert_nonce_variant_refused(*NONCE, label, &variant);
+    }
+}
+
+#[test]
+fn a_standard_and_url_safe_base64_nonce_is_refused() {
+    // Nonce whose standard base64 contains both '+' and '/' so URL-safe
+    // ('-' and '_') genuinely differs from standard base64.
+    let nonce: [u8; 16] = [0xfb, 0xff, 0xfe, 0x3e, 0x3f, 0xfb, 0xef, 0xbe, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let std_padded = cretula::base64::encode(&nonce);
+    assert!(std_padded.contains('+') && std_padded.contains('/'), "{std_padded}");
+    let std_unpadded = std_padded.trim_end_matches('=').to_owned();
+    let url_padded = std_padded.replace('+', "-").replace('/', "_");
+    let url_unpadded = std_unpadded.replace('+', "-").replace('/', "_");
+    assert_ne!(url_padded, std_padded);
+    for (label, variant) in [
+        ("std-b64-padded", std_padded.clone()),
+        ("std-b64-unpadded", std_unpadded.clone()),
+        ("url-b64-padded", url_padded.clone()),
+        ("url-b64-unpadded", url_unpadded.clone()),
+        ("prefixed-std-b64", format!("b64:{std_padded}")),
+        ("prefixed-url-b64", format!("b64:{url_unpadded}")),
+    ] {
+        assert_nonce_variant_refused(nonce, label, &variant);
+    }
+}
+
 #[test]
 fn a_short_original_does_not_hit_fixed_fields_or_unemitted_text() {
     for byte in [0x0a_u8, 0x01, 0xff, 0x0b, 0x28] {
