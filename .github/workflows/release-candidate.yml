@@ -1,7 +1,8 @@
 name: release-candidate
 
 # Builds a release candidate from a commit on main after `ci` passed on it
-# for a push: the .crate, its SBOM, and the list to sign,
+# for a push: the .crate, the SBOM (sbom.cdx.json after the schema check
+# has passed, sbom.md before), and the list to sign,
 # release-v<version>.txt (version, commit, ci run, and the SHA-256 of every
 # artifact and of every file in the .crate). They are kept only as an
 # Actions artifact; nothing is published or written to the repository.
@@ -53,10 +54,11 @@ jobs:
           out="$RUNNER_TEMP/candidate"
           mkdir -p "$out"
           cp "target/package/cretula-$version.crate" "$out/"
-          sh scripts/sbom.sh "$out/cretula-$version.crate" > "$out/sbom.cdx.json"
-          sh scripts/check_sbom.sh "$out/sbom.cdx.json"
+          # sbom.cdx.json once docs/security/SBOM_VALIDATION.md records the
+          # schema check as passed, docs/security/sbom.md until then.
+          sbom="$(sh scripts/release_manifest.sh sbom "$out/cretula-$version.crate" "$out")"
           sh scripts/release_manifest.sh build "$out/cretula-$version.crate" "$HEAD_SHA" "$CI_RUN" \
-            "$out/sbom.cdx.json" > "$out/release-v$version.txt"
+            "$sbom" > "$out/release-v$version.txt"
           sh scripts/release_manifest.sh check "$out/release-v$version.txt" "$version" "$HEAD_SHA"
           cat "$out/release-v$version.txt"
           echo "version=$version" >> "$GITHUB_OUTPUT"

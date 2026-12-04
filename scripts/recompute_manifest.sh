@@ -10,8 +10,8 @@
 # Run it inside a clone that has <commit>. It checks the commit out in a
 # fresh clone, packages it with `cargo package --no-verify` (no build),
 # checks that the .crate holds exactly what `cargo package --list` names,
-# hashes the .crate and every file in it with SHA-256 (and the SBOM, when
-# that commit has scripts/sbom.sh), and compares entry by entry. Prints
+# hashes the .crate, the SBOM (release_manifest.sh sbom) and every file in
+# the .crate with SHA-256, and compares entry by entry. Prints
 # "manifest match N/N"; any difference fails, and the manifest must not be
 # signed.
 
@@ -46,13 +46,9 @@ set -- "$tmp/target/package/"*.crate
 crate=$1
 
 mkdir "$tmp/out"
-if [ -f "$tmp/src/scripts/sbom.sh" ]; then
-    sh "$tmp/src/scripts/sbom.sh" "$crate" > "$tmp/out/sbom.cdx.json" || die "scripts/sbom.sh failed"
-    set -- "$tmp/out/sbom.cdx.json"
-else
-    set --
-fi
-sh "$here/release_manifest.sh" build "$crate" "$commit" "$run" "$@" > "$tmp/actual"
+sbom=$(cd "$tmp/src" && sh "$here/release_manifest.sh" sbom "$crate" "$tmp/out") || die "no SBOM"
+sh "$here/release_manifest.sh" build "$crate" "$commit" "$run" "$sbom" > "$tmp/actual"
 sed -n 's/^file: [0-9a-f]* //p' "$tmp/actual" > "$tmp/files"
 cmp -s "$tmp/list" "$tmp/files" || die "cargo package --list and the .crate disagree"
 sh "$here/release_manifest.sh" compare "$manifest" "$tmp/actual"
+echo "ci-run in the manifest: $run (it must be the ci run whose release-candidate run you took the list from)"

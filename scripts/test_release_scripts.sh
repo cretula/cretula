@@ -3,9 +3,10 @@
 # Copyright (C) 2026 h4lo-void
 #
 # Runs the release scripts against tests/release_fixtures:
-#   ci_gate         recorded GitHub API answers (one passes, six must fail)
+#   ci_gate         recorded GitHub API answers
 #   verify_signed   signatures made here with throwaway Ed25519 keys
 #   previous        picking the previous release from a crates.io index
+#   sbom            which SBOM a release attaches
 #   recompute       a small package committed to a throwaway git repository
 # Needs git, cargo, tar and ssh-keygen with -Y. Exits non-zero if any
 # case does not behave as expected.
@@ -91,6 +92,17 @@ t "event is pull_request" \
     expect_fail 'event is "pull_request"' gate runs_pull_request.json jobs_all.json
 t "branch is not main" \
     expect_fail 'branch is "release/0.2"' gate runs_not_main.json jobs_all.json
+t "the run is for another commit" \
+    expect_fail 'commit is "1aa5050a3f804b5c99e379631a5ddbc667fb3943"' gate runs_other_sha.json jobs_all.json
+t "the jobs ran on another commit" \
+    expect_fail 'ran on "1aa5050a3f804b5c99e379631a5ddbc667fb3943"' gate runs_success.json jobs_other_sha.json
+gate_run() { sh "$here/ci_gate.sh" check "$sha" "$g/runs_success.json" "$g/jobs_all.json" "$1"; }
+t "the manifest's ci-run is the passing push run" \
+    expect_ok "ci gate ok: run 47150000002" gate_run 47150000002
+t "the manifest's ci-run is a pull_request run" \
+    expect_fail "run 47150000001 does not count: event is" gate_run 47150000001
+t "the manifest's ci-run is not a ci run on the commit" \
+    expect_fail "run 47150009999 is not a ci run on" gate_run 47150009999
 summary ci_gate
 
 # ---- verify_signed
@@ -139,6 +151,9 @@ t "manifest changed after signing" \
 t "commit does not match" \
     expect_fail "expected 1aa5050a3f804b5c99e379631a5ddbc667fb3943" \
     vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" 1aa5050a3f804b5c99e379631a5ddbc667fb3943
+t "version does not match" \
+    expect_fail "version is 0.2.0, expected 0.2.1" \
+    vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" 0.2.1 "$commit"
 t "key not in the previous allowed_signers" \
     expect_fail "is not signed by a key in" \
     vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
@@ -150,17 +165,41 @@ summary verify_signed
 
 # ---- previous release from the crates.io index
 
-prev() { sh "$here/verify_signed.sh" previous "$1" "$v/index"; }
-t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev 0.2.1
-t "0.2.0 follows 0.1.0" expect_ok "0.1.0 1d16a461" prev 0.2.0
-t "0.10.0 follows 0.10.0-rc.1, not 0.9.1" expect_ok "0.10.0-rc.1 4049d794" prev 0.10.0
-c_none() {
-    if prev 0.1.0 > "$tmp/out" 2>&1 && [ ! -s "$tmp/out" ]; then return 0; fi
-    echo "expected no output" >> "$tmp/out"
-    return 1
-}
-t "0.1.0 has none" c_none
+prev() { sh "$here/verify_signed.sh" previous "$2" "$v/$1"; }
+: > "$tmp/index_empty"
+t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev index 0.2.1
+t "0.10.0 follows 0.10.0-rc.2, not rc.1, alpha or 0.9.1" expect_ok "0.10.0-rc.2 6a6bf9a6" prev index 0.10.0
+t "1.0.0 follows 1.0.0-rc.11, not rc.2" expect_ok "1.0.0-rc.11 9d9e2cd9" prev index 1.0.0
+t "1.0.0-rc.11 follows 1.0.0-rc.2" expect_ok "1.0.0-rc.2 aeaf3de0" prev index 1.0.0-rc.11
+t "0.1.1 after a signed 0.2.0 is refused" expect_fail "none below 0.1.1" prev index 0.1.1
+t "0.2.0 after unsigned 0.0.1 and 0.1.0 is first use" expect_ok "first-use" prev index_unsigned 0.2.0
+t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1" prev index_rc 0.2.0-rc.2
+t "nothing on crates.io is first use" expect_ok "first-use" sh "$here/verify_signed.sh" previous 0.2.0 "$tmp/index_empty"
 summary previous
+
+# ---- sbom
+
+sb=$tmp/sbom
+mkdir -p "$sb/pending/docs/security" "$sb/pending/scripts" "$sb/passed/docs/security" "$sb/passed/scripts" "$sb/bad/docs/security" "$sb/bad/scripts" "$sb/out"
+printf 'crate bytes\n' > "$sb/x.crate"
+for d in pending passed bad; do
+    cp "$fx/crate/docs/security/sbom.md" "$sb/$d/docs/security/sbom.md"
+done
+printf '| Item | Value |\n|---|---|\n| Result | pending |\n' > "$sb/pending/docs/security/SBOM_VALIDATION.md"
+printf '| Item | Value |\n|---|---|\n| Result | pass |\n' > "$sb/passed/docs/security/SBOM_VALIDATION.md"
+cp "$sb/passed/docs/security/SBOM_VALIDATION.md" "$sb/bad/docs/security/SBOM_VALIDATION.md"
+for d in pending passed bad; do
+    echo "echo '{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.6\"}'" > "$sb/$d/scripts/sbom.sh"
+done
+# shellcheck disable=SC2016 # writes a script; $1 is its argument
+echo 'grep -q specVersion "$1"' > "$sb/passed/scripts/check_sbom.sh"
+cp "$sb/passed/scripts/check_sbom.sh" "$sb/pending/scripts/check_sbom.sh"
+echo 'exit 1' > "$sb/bad/scripts/check_sbom.sh"
+pick() { (cd "$sb/$1" && sh "$here/release_manifest.sh" sbom "$sb/x.crate" "$sb/out"); }
+t "schema check pending: sbom.md" expect_ok "/out/sbom.md" pick pending
+t "schema check passed: sbom.cdx.json" expect_ok "/out/sbom.cdx.json" pick passed
+t "schema check passed but check_sbom.sh rejects it" expect_fail "check_sbom.sh rejected the SBOM" pick bad
+summary sbom
 
 # ---- recompute
 
@@ -178,10 +217,14 @@ rcommit=$(git -C "$r" rev-parse HEAD)
     echo "cannot package the fixture"
     exit 1
 }
-sh "$here/release_manifest.sh" build "$tmp/repo-target/package/release-fixture-0.2.0.crate" "$rcommit" 47150000002 > "$tmp/m_good"
-grep -v ' src/lib.rs$' "$tmp/m_good" > "$tmp/m_short"
+mkdir "$tmp/repo-sbom"
+rsbom=$(cd "$r" && sh "$here/release_manifest.sh" sbom "$tmp/repo-target/package/release-fixture-0.2.0.crate" "$tmp/repo-sbom") ||
+    echo "setup: no SBOM for the fixture"
+sh "$here/release_manifest.sh" build "$tmp/repo-target/package/release-fixture-0.2.0.crate" "$rcommit" 47150000002 \
+    "$rsbom" > "$tmp/m_good" || echo "setup: cannot build the manifest"
+grep -v ' src/lib.rs$' "$tmp/m_good" > "$tmp/m_short" || true
 rc() { (cd "$r" && sh "$here/recompute_manifest.sh" "$rcommit" "$1"); }
-t "match" expect_ok "manifest match" rc "$tmp/m_good"
+t "match, with the SBOM" expect_ok "manifest match" rc "$tmp/m_good"
 t "manifest lacks a file" expect_fail "file: src/lib.rs is built but not in the expected manifest" rc "$tmp/m_short"
 summary recompute
 

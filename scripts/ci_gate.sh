@@ -8,10 +8,12 @@
 # commit SHA, its conclusion is success, and every one of the 18 matrix
 # cells and `agent-boundary` exists in that run and succeeded.
 #
-#   ci_gate.sh select <sha> <runs.json>
-#       Prints the id of the run that counts. <runs.json> is the answer to
+#   ci_gate.sh select <sha> <runs.json> [<run-id>]
+#       Prints the id of the run that counts: the newest qualifying run, or
+#       <run-id> (the ci-run of the signed manifest) if it qualifies.
+#       <runs.json> is the answer to
 #       GET /repos/{repo}/actions/workflows/ci.yml/runs?head_sha=<sha>
-#   ci_gate.sh check <sha> <runs.json> <jobs.json>
+#   ci_gate.sh check <sha> <runs.json> <jobs.json> [<run-id>]
 #       Selects the run as above and checks its jobs. <jobs.json> is the
 #       answer to GET /repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100
 #
@@ -87,11 +89,11 @@ check_sha() {
 }
 
 # Prints the id of the newest run for <sha> that is bound to ci.yml, push,
-# main and <sha>, and completed with success. Explains every run that
-# does not count.
+# main and <sha>, and completed with success; with <run-id>, only that run
+# is considered. Explains every run that does not count.
 select_run() {
     flat "$2" "$tmp/runs.flat"
-    LC_ALL=C awk -F '\t' -v sha="$1" '
+    LC_ALL=C awk -F '\t' -v sha="$1" -v want="${3-}" '
 $1 == "/total_count" { total = $2 }
 $1 ~ /^\/workflow_runs\/[0-9]+\/[a-z_]+$/ {
     split($1, p, "/"); seen[p[3]] = 1; v[p[3], p[4]] = $2
@@ -105,7 +107,10 @@ END {
         exit 1
     }
     best = ""
+    found = 0
     for (i in seen) {
+        if (want != "" && (v[i, "id"] "") != want) continue
+        found = 1
         why = ""
         if (v[i, "head_sha"] != q(sha)) why = "commit is " v[i, "head_sha"]
         else if (v[i, "path"] != q(".github/workflows/ci.yml")) why = "workflow file is " v[i, "path"]
@@ -120,6 +125,10 @@ END {
         }
         if (best == "" || length(v[i, "id"]) > length(best) || (length(v[i, "id"]) == length(best) && v[i, "id"] > best))
             best = v[i, "id"]
+    }
+    if (want != "" && !found) {
+        printf "ci_gate: run %s is not a ci run on %s\n", want, sha > "/dev/stderr"
+        exit 1
     }
     if (best == "") {
         printf "ci_gate: no successful ci run (.github/workflows/ci.yml, push, main) on %s\n", sha > "/dev/stderr"
@@ -177,19 +186,25 @@ END {
 }' "$tmp/jobs.flat"
 }
 
-[ $# -ge 1 ] || die "usage: ci_gate.sh select <sha> <runs.json> | check <sha> <runs.json> <jobs.json>"
+check_run_id() {
+    printf '%s\n' "$1" | grep -Eq '^[1-9][0-9]*$' || die "not a run id: $1"
+}
+
+[ $# -ge 1 ] || die "usage: ci_gate.sh select <sha> <runs.json> [<run-id>] | check <sha> <runs.json> <jobs.json> [<run-id>]"
 cmd=$1
 shift
 case "$cmd" in
 select)
-    [ $# -eq 2 ] || die "usage: ci_gate.sh select <sha> <runs.json>"
+    [ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: ci_gate.sh select <sha> <runs.json> [<run-id>]"
     check_sha "$1"
-    select_run "$1" "$2"
+    [ $# -eq 2 ] || check_run_id "$3"
+    select_run "$1" "$2" "${3-}"
     ;;
 check)
-    [ $# -eq 3 ] || die "usage: ci_gate.sh check <sha> <runs.json> <jobs.json>"
+    [ $# -eq 3 ] || [ $# -eq 4 ] || die "usage: ci_gate.sh check <sha> <runs.json> <jobs.json> [<run-id>]"
     check_sha "$1"
-    run=$(select_run "$1" "$2") || exit 1
+    [ $# -eq 3 ] || check_run_id "$4"
+    run=$(select_run "$1" "$2" "${4-}") || exit 1
     check_jobs "$1" "$run" "$3"
     ;;
 *)

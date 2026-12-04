@@ -9,7 +9,7 @@
 #   commit: <40 hex>
 #   ci-run: <id of the ci run that passed on the commit>
 #   artifact: <sha256> <name>-<version>.crate
-#   artifact: <sha256> <other file built by Actions, such as sbom.cdx.json>
+#   artifact: <sha256> <the SBOM: sbom.cdx.json or sbom.md>
 #   file: <sha256> <path inside the .crate>
 #   ...
 #
@@ -25,6 +25,13 @@
 #   release_manifest.sh compare <expected> <actual>
 #       Checks that both list the same version, commit, artifacts and
 #       files with the same hashes; prints "manifest match N/N".
+#   release_manifest.sh sbom <.crate> <out-dir>
+#       Run at the top of a checkout of the release commit. Writes the SBOM
+#       to attach into <out-dir> and prints its path: sbom.cdx.json from
+#       scripts/sbom.sh once docs/security/SBOM_VALIDATION.md records the
+#       schema check as passed ("| Result | pass"), otherwise a copy of
+#       docs/security/sbom.md. scripts/sbom.sh must print the same bytes
+#       for the same .crate, or the rebuild comparisons fail.
 
 set -eu
 
@@ -157,7 +164,24 @@ END {
 }' "$1" "$2"
 }
 
-[ $# -ge 1 ] || die "usage: release_manifest.sh build|check|compare ..."
+sbom() {
+    crate=$1 out=$2
+    [ -f "$crate" ] || die "no such file: $crate"
+    [ -d "$out" ] || die "no such directory: $out"
+    if [ -f scripts/sbom.sh ] && [ -f docs/security/SBOM_VALIDATION.md ] &&
+        grep -Eq '^\| Result \| pass( |\|)' docs/security/SBOM_VALIDATION.md; then
+        sh scripts/sbom.sh "$crate" > "$out/sbom.cdx.json" || die "scripts/sbom.sh failed"
+        sh scripts/check_sbom.sh "$out/sbom.cdx.json" || die "scripts/check_sbom.sh rejected the SBOM"
+        printf '%s\n' "$out/sbom.cdx.json"
+    elif [ -f docs/security/sbom.md ]; then
+        cp docs/security/sbom.md "$out/sbom.md"
+        printf '%s\n' "$out/sbom.md"
+    else
+        die "no SBOM: run this at the top of the checkout; docs/security/sbom.md is missing"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: release_manifest.sh build|check|compare|sbom ..."
 cmd=$1
 shift
 case "$cmd" in
@@ -172,6 +196,10 @@ check)
 compare)
     [ $# -eq 2 ] || die "usage: release_manifest.sh compare <expected> <actual>"
     compare "$1" "$2"
+    ;;
+sbom)
+    [ $# -eq 2 ] || die "usage: release_manifest.sh sbom <.crate> <out-dir>"
+    sbom "$1" "$2"
     ;;
 *)
     die "unknown command: $cmd"

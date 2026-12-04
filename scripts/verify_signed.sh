@@ -14,9 +14,13 @@
 #       Checks the signatures as above, then the manifest's format,
 #       version and commit.
 #   verify_signed.sh previous <version> <index-file>
-#       Prints "<version> <sha256>" of the highest version below <version>
-#       in a crates.io sparse-index file (one JSON object per line), or
-#       nothing when there is none.
+#       Reads a crates.io sparse-index file (one JSON object per line).
+#       Prints "first-use" when no version at or above the first signed
+#       release (FIRST_SIGNED) is listed. Otherwise prints
+#       "<version> <sha256>" of the highest version below <version> by
+#       SemVer precedence, which must itself be a signed release; fails if
+#       there is none, so key continuity never falls back to first use
+#       once a signed release exists.
 #
 # Needs ssh-keygen with -Y (OpenSSH 8.2 or later).
 
@@ -28,6 +32,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 NS_RELEASE=cretula-release
 NS_SIGNERS=cretula-release-signers
+# The first release signed this way. 0.2.0-0 is below every 0.2.0
+# pre-release, so those count as signed too.
+FIRST_SIGNED=0.2.0-0
 
 has_keys() {
     grep -Eq '^[[:space:]]*[^#[:space:]]' "$1"
@@ -82,27 +89,56 @@ verify() {
 previous() {
     printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "not a version: $1"
     [ -f "$2" ] || die "no such file: $2"
-    LC_ALL=C awk -v cur="$1" '
-function key(v,   a, rel) {
-    rel = 1
-    if (index(v, "-")) { rel = 0; v = substr(v, 1, index(v, "-") - 1) }
-    split(v, a, ".")
-    return sprintf("%012d.%012d.%012d.%d", a[1], a[2], a[3], rel)
+    LC_ALL=C awk -v cur="$1" -v floor="$FIRST_SIGNED" '
+# SemVer 2.0 precedence: build metadata ignored; numeric identifiers
+# compare as numbers, others bytewise; numeric < alphanumeric; a release
+# is above its pre-releases; a longer list of equal identifiers is higher.
+function ncmp(a, b) {
+    a = a ""; b = b ""
+    sub(/^0+/, "", a); sub(/^0+/, "", b)
+    if (length(a) != length(b)) return length(a) < length(b) ? -1 : 1
+    return a < b ? -1 : (a > b ? 1 : 0)
+}
+function vcmp(a, b,   i, pa, pb, x, y, na, nb, r) {
+    a = a ""; b = b ""
+    sub(/\+.*/, "", a); sub(/\+.*/, "", b)
+    pa = ""; pb = ""
+    i = index(a, "-"); if (i) { pa = substr(a, i + 1); a = substr(a, 1, i - 1) }
+    i = index(b, "-"); if (i) { pb = substr(b, i + 1); b = substr(b, 1, i - 1) }
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) { r = ncmp(x[i], y[i]); if (r != 0) return r }
+    if (pa == "" && pb == "") return 0
+    if (pa == "") return 1
+    if (pb == "") return -1
+    na = split(pa, x, "."); nb = split(pb, y, ".")
+    for (i = 1; i <= na && i <= nb; i++) {
+        if (x[i] ~ /^[0-9]+$/ && y[i] ~ /^[0-9]+$/) r = ncmp(x[i], y[i])
+        else if (x[i] ~ /^[0-9]+$/) r = -1
+        else if (y[i] ~ /^[0-9]+$/) r = 1
+        else r = (x[i] "") < (y[i] "") ? -1 : ((x[i] "") > (y[i] "") ? 1 : 0)
+        if (r != 0) return r
+    }
+    return na < nb ? -1 : (na > nb ? 1 : 0)
 }
 NF == 0 { next }
 {
-    if (!match($0, /"vers":"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?"/)) { printf "verify_signed: index line %d has no version\n", NR > "/dev/stderr"; bad = 1; exit 1 }
+    if (!match($0, /"vers":"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?"/)) { printf "verify_signed: index line %d has no version\n", NR > "/dev/stderr"; bad = 1; exit 1 }
     vers = substr($0, RSTART + 8, RLENGTH - 9)
     if (!match($0, /"cksum":"[0-9a-f]+"/) || RLENGTH != 74) { printf "verify_signed: index line %d has no checksum\n", NR > "/dev/stderr"; bad = 1; exit 1 }
     ck = substr($0, RSTART + 9, 64)
-    if (key(vers) < key(cur) && (best == "" || key(vers) > key(best))) { best = vers; bck = ck }
+    if (vcmp(vers, floor) >= 0) signed = 1
+    if (vcmp(vers, cur) < 0 && (best == "" || vcmp(vers, best) > 0)) { best = vers; bck = ck }
 }
 END {
     if (bad) exit 1
-    if (best != "") print best, bck
+    if (!signed) { print "first-use"; exit 0 }
+    if (best == "" || vcmp(best, floor) < 0) {
+        printf "verify_signed: crates.io has signed releases, but none below %s; a release below the first signed one is refused\n", cur > "/dev/stderr"
+        exit 1
+    }
+    print best, bck
 }' "$2"
 }
-
 [ $# -ge 1 ] || die "usage: verify_signed.sh verify ... | previous <version> <index-file>"
 cmd=$1
 shift
