@@ -604,6 +604,9 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
         Err(err @ Error::Limit { .. }) => return Err(err),
         other => other,
     };
+    if let Ok(bound) = &bound {
+        bind_tree(source.tree(), &trusted.profile, &bound.slice, &state_hash)?;
+    }
     let (slice_ok, delivered) = (bound.is_ok(), bound.is_ok());
     let mut tables = Vec::new();
     if let Ok(bound) = &bound {
@@ -651,6 +654,49 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
         selftest_claimed,
         selftest_recomputed,
     })
+}
+
+/// The tree a sealed pack delivers is the tree the trusted profile names,
+/// on every path that admits a pack. Called once `bind_release` held, so the
+/// slice already matches the profile's claim. `SRCS.tree` must be the
+/// profile's tree (as the signer checks it), the slice must climb to a
+/// state, and that state must be the `SRCS` state, which `admit_seals` ties
+/// to the Snapshot seal. A slice anchored at its own root, or at a state it
+/// made up, is refused: only a release key signed that, not the Snapshot.
+#[cfg(feature = "build")]
+fn bind_tree(
+    source: super::source::Tree,
+    profile: &crate::frozen_profile::ReleaseProfile,
+    slice: &crate::proof::Slice,
+    state_hash: &Hash,
+) -> Result<()> {
+    use super::source::Tree as SourceTree;
+    use crate::frozen_profile::ProfileTree;
+    use crate::proof::{Anchor, Tree};
+
+    let same_source = match (source, profile.tree) {
+        (SourceTree::Db, ProfileTree::Db) => true,
+        (SourceTree::Level(a), ProfileTree::Level(b)) => a == b,
+        _ => false,
+    };
+    if !same_source {
+        return Err(tampered("source tree"));
+    }
+    let Anchor::State { tree, .. } = &slice.anchor else {
+        return Err(tampered("slice anchor"));
+    };
+    let same_slice = match (*tree, profile.tree) {
+        (Tree::Db, ProfileTree::Db) => true,
+        (Tree::Level(a), ProfileTree::Level(b)) => a == b,
+        _ => false,
+    };
+    if !same_slice {
+        return Err(tampered("slice anchor"));
+    }
+    if slice.root != *state_hash {
+        return Err(tampered("slice root"));
+    }
+    Ok(())
 }
 
 fn admit_source(source: EvidenceSource) -> Result<()> {

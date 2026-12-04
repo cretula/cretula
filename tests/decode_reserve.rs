@@ -7,6 +7,15 @@
 //! bytes live at once. Each test holds one lock for its whole run, so only
 //! one test measures at a time.
 
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod ci_common;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod e4_common;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod e6b_support;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod replay_common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1089,4 +1098,189 @@ fn packed_rows_count_the_table_name_of_every_row() {
     let got = got.unwrap_or_else(|_| panic!("bind_release panicked"));
     assert!(copy_limit(got.as_ref(), file.len()), "long table name: {got:?}");
     assert!(peak < file.len() + budget + (8 << 20), "bind_release held {peak} bytes at once");
+}
+
+/// A CE value of `depth` nested lists, each declaring `count` items, then
+/// `count` nulls: every level's count fits what is left of the bytes.
+fn nested_lists(depth: usize, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..depth {
+        out.push(0x07);
+        cretula::varint::encode_u64(count as u64, &mut out);
+    }
+    out.resize(out.len() + count, 0);
+    out
+}
+
+/// Mythos A-2: a CE value does not reserve its declared count at every
+/// nesting level. Sixty lists of 4 Mi items each used to ask for
+/// 60 × 128 MiB at once; what is left is the innermost list that does
+/// decode, about 32 bytes per input byte.
+#[test]
+fn nested_ce_lists_do_not_reserve_their_counts() {
+    let _serial = serial();
+    let bomb = nested_lists(60, 4 << 20);
+    let (got, peak) = peak_during(|| ce::decode(&bomb).is_err());
+    assert!(got, "the nested lists decoded");
+    assert!(peak < 40 * bomb.len(), "a {}-byte value held {peak} bytes at once", bomb.len());
+}
+
+/// Mythos A-6: a 16 MiB trust bundle whose anchor count fills the file
+/// (four bytes per item) does not reserve that many statements.
+#[test]
+fn a_trust_bundle_does_not_reserve_its_declared_count() {
+    use cretula::evidence::trust_bundle::{MAX_TRUST_BUNDLE_LEN, TrustBundle};
+
+    let _serial = serial();
+    let body_len = MAX_TRUST_BUNDLE_LEN - 4;
+    let room = (body_len - 16) / 4;
+    let mut file = b"VTB1".to_vec();
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&u32::try_from(room).expect("count").to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.resize(body_len, 0);
+    let crc = crc32c(&file);
+    file.extend_from_slice(&crc.to_le_bytes());
+    let (got, largest) = largest_during(|| TrustBundle::decode(&file).is_err());
+    assert!(got, "an empty statement decoded");
+    assert!(largest < LARGE, "a {}-byte bundle asked for {largest} bytes", file.len());
+}
+
+/// Mythos A-2 through the whole `verify_pack` entry, on a real sealed pack
+/// whose `REQM` is replaced by the report's two shapes: 8 MiB of one flat
+/// list and 4 MiB of sixty nested lists.
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod signed_pack {
+    use std::sync::OnceLock;
+
+    use cretula::evidence::Seal;
+    use cretula::frozen::offline::{self, PackFault, PackInputs};
+    use cretula::frozen::pack::Candidate;
+    use cretula::frozen_profile::ReleaseProfile;
+
+    use super::ci_common::{Line, insert_step};
+    use super::e6b_support::*;
+    use super::replay_common::T0;
+    use super::{crc32c, nested_lists, peak_during, serial};
+
+    const SEC_REQM: u16 = 15;
+    /// A key that holds no role on the fixture chain.
+    const STRANGER: u8 = 0x5a;
+    /// Far below either bomb's reservation (the report measured 268 MiB and
+    /// 8 GiB), far above what checking an honest pack takes (16 KiB).
+    const PEAK_CAP: usize = 2 << 20;
+
+    struct Sealed {
+        profile: ReleaseProfile,
+        rel: Seal,
+        file: Vec<u8>,
+    }
+
+    fn db_pack() -> &'static Sealed {
+        static FX: OnceLock<Sealed> = OnceLock::new();
+        FX.get_or_init(|| {
+            let profile = db_profile(&["w"], &[], &[]);
+            let mut line = Line::new(&root_with(&profile));
+            line.push("B", "G", T0 + 10, &insert_step("ada", "b", 3));
+            let repo = line.materialize();
+            let dir = std::env::temp_dir().join(format!("decode-reserve-pack-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            let signed = agreed(&repo, "B", None, &dir, &spec(&profile)).expect("agreed");
+            let (rel, file) = seal_pack(&signed, &device(), &inputs_of(&profile)).expect("sealed");
+            let _ = std::fs::remove_dir_all(&dir);
+            Sealed { profile, rel, file }
+        })
+    }
+
+    /// The fixture body with its `REQM` replaced by `bytes`.
+    fn body_with_reqm(bytes: &[u8]) -> Vec<u8> {
+        let file = &db_pack().file;
+        let body_len = u32::from_le_bytes(file[92..96].try_into().expect("body_len")) as usize;
+        let body = &file[..body_len];
+        let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("u64")) as usize;
+        let count = u32::from_le_bytes(body[84..88].try_into().expect("count")) as usize;
+        let entry = (0..count)
+            .map(|i| 96 + i * 32)
+            .find(|at| u16::from_le_bytes(body[*at..*at + 2].try_into().expect("kind")) == SEC_REQM)
+            .expect("REQM");
+        let (off, len) = (u64_at(entry + 8), u64_at(entry + 16));
+        let mut out = body[..off].to_vec();
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(&body[off + len..]);
+        for at in (0..count).map(|i| 96 + i * 32) {
+            let start = u64::from_le_bytes(out[at + 8..at + 16].try_into().expect("off")) as usize;
+            if start > off {
+                out[at + 8..at + 16].copy_from_slice(&((start - len + bytes.len()) as u64).to_le_bytes());
+            }
+        }
+        out[entry + 16..entry + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[entry + 24..entry + 28].copy_from_slice(&crc32c(bytes).to_le_bytes());
+        let total = u32::try_from(out.len()).expect("body_len");
+        out[92..96].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    /// A CE value of one flat list of `count` nulls.
+    fn flat_list(count: usize) -> Vec<u8> {
+        let mut out = vec![0x07];
+        cretula::varint::encode_u64(count as u64, &mut out);
+        out.resize(out.len() + count, 0);
+        out
+    }
+
+    fn bombs() -> [(&'static str, Vec<u8>); 2] {
+        [("flat 8 MiB", flat_list(8 << 20)), ("nested 4 MiB", nested_lists(60, 4 << 20))]
+    }
+
+    fn verify(file: &[u8], trust: &[u8]) -> Option<PackFault> {
+        let profile = db_pack().profile.to_ce().expect("profile");
+        offline::verify_pack(
+            file,
+            &PackInputs {
+                trust_bundle: trust,
+                genesis: s0().id().expect("genesis"),
+                min_anchor: (1, s1().id().expect("id")),
+                profile: &profile,
+                manifest: b"cretula-manifest 1\n",
+            },
+        )
+        .err()
+    }
+
+    /// Signed by a key the trust bundle does not vouch for: refused before
+    /// `REQM` is decoded at all.
+    #[test]
+    fn an_oversized_profile_section_of_an_untrusted_pack_is_not_decoded() {
+        let _serial = serial();
+        let fx = db_pack();
+        let snapshot = Candidate::open(&fx.file).expect("opens").snapshot_seal().to_vec();
+        let trust = trust_of(&device(), &fx.rel);
+        for (what, reqm) in bombs() {
+            let (_, file) = reseal_by(STRANGER, &body_with_reqm(&reqm), &builtin_seal(), &snapshot);
+            let (got, peak) = peak_during(|| verify(&file, &trust));
+            let err = got.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(matches!(err, PackFault::Untrusted { .. }), "{what}: {err:?}");
+            assert!(peak < PEAK_CAP, "{what}: a {}-byte pack held {peak} bytes at once", file.len());
+        }
+    }
+
+    /// Signed by the release key and listed: refused at the `REQM` cap,
+    /// before it is decoded. The self-test before it may hold one copy of
+    /// the file, not a multiple.
+    #[test]
+    fn an_oversized_profile_section_is_refused_at_its_cap() {
+        let _serial = serial();
+        let fx = db_pack();
+        let snapshot = Candidate::open(&fx.file).expect("opens").snapshot_seal().to_vec();
+        for (what, reqm) in bombs() {
+            let (rel, file) = reseal(&body_with_reqm(&reqm), &builtin_seal(), &snapshot);
+            let trust = trust_of(&device(), &rel);
+            let (got, peak) = peak_during(|| verify(&file, &trust));
+            let err = got.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(matches!(&err, PackFault::Corrupt(why) if why.contains("reqm")), "{what}: {err:?}");
+            assert!(peak < file.len() + PEAK_CAP, "{what}: a {}-byte pack held {peak} bytes at once", file.len());
+        }
+    }
 }

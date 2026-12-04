@@ -370,12 +370,14 @@ fn exact_empty_tables() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The nine tables read; the claim row among them is not signature-checked,
+/// so the grade is not exact.
 #[test]
-fn exact_all_nine_tables() {
+fn all_nine_tables_read_and_a_claim_row_is_refused() {
     let dir = work();
     let container = built(&nine_tables());
     eprintln!("e6b_recomputed_cli proof_bytes_nine_tables={}", container.bytes.len());
-    assert_exact(&run_one(&dir, &container), 1, "D1");
+    assert_refused(&run_one(&dir, &container), "claims unsigned");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -398,8 +400,10 @@ fn exact_with_many_rows_and_other_target() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Mythos A-9: claims that would decide the grade are not signature-checked
+/// here, so the process exits 3 without a level.
 #[test]
-fn newer_valid_failure_downgrades() {
+fn a_claim_that_would_decide_the_grade_is_refused() {
     let dir = work();
     let session = hash_of("sess-ann");
     let fields = vec![
@@ -439,15 +443,16 @@ fn newer_valid_failure_downgrades() {
     ];
     let mut older_only = base.clone();
     older_only.push(table("_claims", vec![older.clone()]));
-    assert_exact(&run_one(&dir, &built(&older_only)), 1, "D1");
+    assert_refused(&run_one(&dir, &built(&older_only)), "claims unsigned");
     let mut both = base;
     both.push(table("_claims", vec![older, newer]));
-    assert_exact(&run_one(&dir, &built(&both)), 0, "D0");
+    assert_refused(&run_one(&dir, &built(&both)), "claims unsigned");
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Open, closed, and reverted claims are all claim rows: refused each time.
 #[test]
-fn close_and_revert_restore() {
+fn closed_or_reverted_claims_are_still_refused() {
     let dir = work();
     let fields = vec![("name", Value::Str("ada".into()))];
     let content = place_content(&fields);
@@ -478,9 +483,9 @@ fn close_and_revert_restore() {
         place.clone(),
         table("_claims", vec![finding.clone()]),
     ]);
-    assert_exact(&run_one(&dir, &open), 0, "D0");
+    assert_refused(&run_one(&dir, &open), "claims unsigned");
     let shut = built(&[policy, schema, actors, place, table("_claims", vec![finding, close])]);
-    assert_exact(&run_one(&dir, &shut), 1, "D1");
+    assert_refused(&run_one(&dir, &shut), "claims unsigned");
 
     let bad_session = hash_of("sess-bad");
     let bad = claim_row("bad", version_subject("place", "1", &content), "ann", 10, Vec::new(), &bad_session);
@@ -495,7 +500,7 @@ fn close_and_revert_restore() {
         place.clone(),
         table("_claims", vec![bad.clone()]),
     ]);
-    assert_exact(&run_one(&dir, &open), 0, "D0");
+    assert_refused(&run_one(&dir, &open), "claims unsigned");
     let reverted = built(&[
         policy,
         schema,
@@ -504,7 +509,7 @@ fn close_and_revert_restore() {
         table("_claims", vec![bad]),
         table("_reverts", vec![revert_row(&bad_session, &hash_of("sess-by"))]),
     ]);
-    assert_exact(&run_one(&dir, &reverted), 1, "D1");
+    assert_refused(&run_one(&dir, &reverted), "claims unsigned");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -576,7 +581,7 @@ fn cut_claims_and_unreadable_reverts_are_not_empty() {
         table("_claims", vec![bad]),
         table("place", vec![place_row(fields)]),
     ];
-    assert_exact(&run_one(&dir, &built(&tables)), 0, "D0");
+    assert_refused(&run_one(&dir, &built(&tables)), "claims unsigned");
     for item in &mut tables {
         if item.name == "_claims" {
             item.residual = true;
@@ -809,7 +814,8 @@ fn process_does_not_invoke_git_or_write_a_database() {
         .env("GIT_DIR", &dir)
         .env("GIT_EXEC_PATH", &bin);
     let output = cmd.output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    // The claim row among the nine tables makes the verdict insufficient.
+    assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(!marker.exists(), "tool invoked {}", fs::read_to_string(&marker).unwrap_or_default());
     let names: std::collections::BTreeSet<String> = fs::read_dir(&dir)
         .unwrap()

@@ -11,6 +11,13 @@
 //! fails, `3` when math passes and trust does not, `4` for usage, `5` when
 //! a version or an algorithm is not supported.
 //!
+//! `member`, `proof`, and `slice` verify no signature: they take no seal and
+//! no trust bundle. Their trust column only checks that the caller's own
+//! `--anchor`, `--role`, `--scope`, `--state`, and `--view` are consistent
+//! with the rebuilt root, and says so (`trust claim-consistent`,
+//! `signature unchecked`). Whether that root was signed is for the caller to
+//! establish apart (`pack` and `file` do check signatures).
+//!
 //! `recomputed` prints an exact level only when the container rebuilds the
 //! caller's root under the caller's anchor and the engine finds no timed
 //! confirmation and no missing first-seen evidence. Anything else exits `3`
@@ -27,9 +34,15 @@
 //! from the publisher apart from the pack; when they come from the same
 //! place as the pack, a pass only says the pack agrees with that place.
 //! `--min-anchor 0:<genesis id>` pins the genesis only and prints
-//! `pin: genesis-only`. Compare the printed `anchor-head` and
-//! `release-seal` with what the publisher announces now: an offline check
-//! knows only the revocations in the trust bundle it was given. A trusted
+//! `pin: genesis-only`. Compare the printed `anchor-head`,
+//! `release-seal-id`, and `pack-hash` (not the seq alone: two seals can
+//! share one) with what the publisher announces now: an offline check
+//! knows only the revocations in the trust bundle it was given. `accepted`
+//! means acceptable under the given trust material, not the newest release:
+//! `release-head` is the bundle's last release and `superseded: yes` says
+//! the pack is older than it (the exit stays `0`). `--release <seq>:<id>`
+//! accepts only that one release seal and exits `3` (`release-pin`) for any
+//! other. A trusted
 //! input file over its cap is a usage error and is not read (`--trust`
 //! included: the caller chose the file, as with `--profile`).
 //!
@@ -73,7 +86,7 @@ fn main() -> ExitCode {
                 "usage: cretula-verify recomputed --root <64 hex> --anchor <64 hex> --table <name> --id <id> <file>"
             );
             eprintln!(
-                "usage: cretula-verify pack --trust <vtb> --genesis <64 hex> --min-anchor <seq>:<64 hex> --profile <file> --manifest <file> <pack>"
+                "usage: cretula-verify pack --trust <vtb> --genesis <64 hex> --min-anchor <seq>:<64 hex> --profile <file> --manifest <file> [--release <seq>:<64 hex>] <pack>"
             );
             eprintln!(
                 "usage: cretula-verify file --key <public key or allowed_signers line> --namespace <ns> --sig <file.sig> <file>"
@@ -120,6 +133,7 @@ struct Flags {
     min_anchor: Option<String>,
     profile: Option<String>,
     manifest: Option<String>,
+    release: Option<String>,
     key: Option<String>,
     namespace: Option<String>,
     sig: Option<String>,
@@ -147,6 +161,7 @@ where
         min_anchor: None,
         profile: None,
         manifest: None,
+        release: None,
         key: None,
         namespace: None,
         sig: None,
@@ -183,6 +198,7 @@ where
             "min-anchor" => &mut flags.min_anchor,
             "profile" => &mut flags.profile,
             "manifest" => &mut flags.manifest,
+            "release" => &mut flags.release,
             "key" => &mut flags.key,
             "namespace" => &mut flags.namespace,
             "sig" => &mut flags.sig,
@@ -291,6 +307,10 @@ fn pack_cmd(flags: &Flags) -> Result<(i32, String), String> {
     })?)?;
     let profile_path = flags.profile.as_deref().ok_or_else(|| "missing --profile".to_owned())?;
     let manifest_path = flags.manifest.as_deref().ok_or_else(|| "missing --manifest".to_owned())?;
+    let pinned_release = match flags.release.as_deref() {
+        None => None,
+        Some(text) => Some(parse_seq_id(text, "--release")?),
+    };
     let path = file_of(flags)?;
     let trust = read_input(trust_path, offline::MAX_TRUST_LEN, "--trust")?;
     let profile = read_input(profile_path, offline::MAX_PROFILE_LEN, "--profile")?;
@@ -312,6 +332,10 @@ fn pack_cmd(flags: &Flags) -> Result<(i32, String), String> {
     };
     match offline::verify_pack(&bytes, &inputs) {
         Ok(report) => {
+            if pinned_release.is_some_and(|pin| pin != (report.release_seal_seq, report.release_seal_id)) {
+                let fault = PackFault::Untrusted { passed: report.level, code: "release-pin" };
+                return Ok((i32::from(fault.exit_code()), render_pack_fault(&fault)));
+            }
             let mut out = String::from("cretula-verify 1\ninput pack\nverdict: accepted\n");
             out.push_str(&format!("level: {}\n", report.level.name()));
             out.push_str(&format!("anchor-head: {}:{}\n", report.anchor_head.0, report.anchor_head.1.to_hex()));
@@ -321,6 +345,10 @@ fn pack_cmd(flags: &Flags) -> Result<(i32, String), String> {
             }
             out.push_str(&format!("release-seal-id: {}\n", report.release_seal_id.to_hex()));
             out.push_str(&format!("pack-hash: {}\n", report.pack_hash.to_hex()));
+            out.push_str(&format!("release-head: {}:{}\n", report.release_head.0, report.release_head.1.to_hex()));
+            if report.superseded {
+                out.push_str("superseded: yes\n");
+            }
             Ok((0, out))
         }
         Err(PackFault::Input(message)) => Err(message),
@@ -344,10 +372,15 @@ fn render_pack_fault(fault: &cretula::frozen::offline::PackFault) -> String {
     out
 }
 
-/// `<seq>:<64 hex>`, the seq in decimal digits.
 #[cfg(feature = "build")]
 fn parse_min_anchor(text: &str) -> Result<(u64, Hash), String> {
-    let bad = || "bad --min-anchor (want <seq>:<64 hex>)".to_owned();
+    parse_seq_id(text, "--min-anchor")
+}
+
+/// `<seq>:<64 hex>`, the seq in decimal digits.
+#[cfg(feature = "build")]
+fn parse_seq_id(text: &str, flag: &str) -> Result<(u64, Hash), String> {
+    let bad = || format!("bad {flag} (want <seq>:<64 hex>)");
     let (seq, id) = text.split_once(':').ok_or_else(bad)?;
     if seq.is_empty() || !seq.bytes().all(|byte| byte.is_ascii_digit()) || (seq.len() > 1 && seq.starts_with('0')) {
         return Err(bad());
@@ -380,6 +413,7 @@ fn recomputed_cmd(flags: &Flags) -> Result<(i32, String), String> {
         ("--min-anchor", &flags.min_anchor),
         ("--profile", &flags.profile),
         ("--manifest", &flags.manifest),
+        ("--release", &flags.release),
         ("--key", &flags.key),
         ("--namespace", &flags.namespace),
         ("--sig", &flags.sig),
@@ -471,6 +505,7 @@ fn file_cmd(flags: &Flags) -> Result<(i32, String), String> {
         ("--min-anchor", &flags.min_anchor),
         ("--profile", &flags.profile),
         ("--manifest", &flags.manifest),
+        ("--release", &flags.release),
     ];
     for (name, slot) in unused {
         if slot.is_some() {
@@ -669,17 +704,63 @@ enum ReadError {
     Message(String),
 }
 
+/// Reads at most `max` bytes of one regular file. The file is opened once
+/// (non-blocking on Unix, so a FIFO swapped in does not hang the open), its
+/// type and size are taken from that handle, and the read itself stops one
+/// byte past `max`: a file that grows or is replaced after the check is
+/// still cut off.
 fn read_bounded(path: &str, max: usize) -> Result<Vec<u8>, ReadError> {
-    let meta = std::fs::metadata(path).map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
+    use std::io::Read;
+
+    let file = open_nonblocking(Path::new(path)).map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
+    let meta = file.metadata().map_err(|err| ReadError::Message(format!("cannot stat file: {err}")))?;
     if !meta.is_file() {
         return Err(ReadError::Message("path is not a file".to_owned()));
     }
     if meta.len() > max as u64 {
         return Err(ReadError::Limit);
     }
-    let bytes = std::fs::read(Path::new(path)).map_err(|err| ReadError::Message(format!("cannot read file: {err}")))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(max).min(max));
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| ReadError::Message(format!("cannot read file: {err}")))?;
     if bytes.len() > max {
         return Err(ReadError::Limit);
     }
     Ok(bytes)
+}
+
+/// `O_NONBLOCK`: opening a FIFO with no writer returns at once instead of
+/// waiting. A regular file reads the same either way.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+const O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
