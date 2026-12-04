@@ -78,7 +78,7 @@ g=$fx/ci_gate
 sha=2a64aceb32670b5a2b3094878c136f16d335d20a
 gate() { sh "$here/ci_gate.sh" check "$sha" "$g/$1" "$g/$2"; }
 
-t "success: ci.yml, push, main, all 19 jobs passed" \
+t "success: ci.yml, push, main, all 15 jobs passed" \
     expect_ok "ci gate ok: run 47150000002" gate runs_success.json jobs_all.json
 t "ci failed" \
     expect_fail 'conclusion is "failure"' gate runs_ci_failed.json jobs_all.json

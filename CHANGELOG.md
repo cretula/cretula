@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Security: grading no longer takes the verification cache rows stored in the grade table as verified signatures (anyone who could write the store file could plant one); only checks run in the current process are reused. On Unix, store files, device pack-state files and directories, and the publish output and `compare-root` scratch copy are now created owner-only (0600, 0700); the scratch copy gets a random name and never reuses an existing path. Files that already exist keep their permissions: nothing is changed or reported when an older store is opened (a file the engine later replaces by rename, such as the index, is created anew and so becomes 0600); run `chmod 600` on older store files yourself.
+- Security: grading no longer takes the verification cache rows stored in the grade table as verified signatures (anyone who could write the store file could plant one); only checks run in the current process are reused. The gate no longer acts on a stored grade stamp and rows that this process did not write: the first time, it compares them with a full regrade and uses the regrade when they differ. On Unix, the files and directories the engine creates (store files, dump files, the publish output, device pack-state files and directories, temporary copies; not the dump's directories in the Git working tree) are owner-only (0600, 0700); the `compare-root` copy now sits beside the store file instead of the system temporary directory and never reuses an existing path. Opening a store for writing narrows the current user's existing log and index to 0600 and fails with an error if that fails; a read-only open changes nothing.
 
 ## 0.1.0
 

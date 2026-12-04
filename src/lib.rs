@@ -104,6 +104,8 @@ pub mod vtp;
 pub mod digest;
 /// The crate-wide error type.
 pub mod error;
+/// Files and directories only their owner may use.
+mod fsperm;
 /// Git purge plan derived from two already-replayed commit chains.
 pub mod purge_plan;
 /// Locate a Git purge plan difference per target group.

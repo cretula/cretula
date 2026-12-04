@@ -29,7 +29,7 @@
 //!   replace an open file (`ERROR_SHARING_VIOLATION` or access denied).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -60,6 +60,14 @@ pub trait Vfs: Send + Sync + 'static {
     fn remove(&self, path: &Path) -> io::Result<()>;
     /// Makes creates, renames, and removes in `dir` durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Takes the group and other permissions off the existing file `path`
+    /// when it is the current user's (a writable open of a store made with
+    /// wider permissions). A missing file is no error. The default does
+    /// nothing: a file system without permissions.
+    fn tighten(&self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// An open file.
@@ -174,7 +182,9 @@ impl Vfs for OsVfs {
     type File = OsFile;
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<OsFile> {
-        let mut o = OpenOptions::new();
+        // A file this creates is the owner's alone; an existing file keeps
+        // its mode.
+        let mut o = crate::fsperm::private_options();
         o.read(true);
         match mode {
             OpenMode::ReadOnly => {}
@@ -188,10 +198,6 @@ impl Vfs for OsVfs {
                 o.write(true).create_new(true);
             }
         }
-        // A file this creates is the owner's alone; an existing file keeps
-        // its mode.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         Ok(OsFile {
             file: o.open(path)?,
             #[cfg(windows)]
@@ -221,6 +227,10 @@ impl Vfs for OsVfs {
     #[cfg(not(unix))]
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
+    }
+
+    fn tighten(&self, path: &Path) -> io::Result<()> {
+        crate::fsperm::tighten_private(path)
     }
 }
 

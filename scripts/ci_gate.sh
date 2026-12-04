@@ -5,8 +5,8 @@
 # Checks, from GitHub API responses, that the `ci` workflow passed on a
 # commit for a push to main: the run is bound to the workflow file
 # .github/workflows/ci.yml, the event `push`, the branch `main` and the
-# commit SHA, its conclusion is success, and every one of the 18 matrix
-# cells and `agent-boundary` exists in that run and succeeded.
+# commit SHA, its conclusion is success, and every one of the 13 matrix
+# cells, `agent-boundary` and `ref-py` exists in that run and succeeded.
 #
 #   ci_gate.sh select <sha> <runs.json> [<run-id>]
 #       Prints the id of the run that counts: the newest qualifying run, or
@@ -164,13 +164,17 @@ END {
         if (v[i, "status"] == "\"completed\"" && v[i, "conclusion"] == "\"success\"") ok[name] = 1
         else notok[name] = v[i, "status"] "/" v[i, "conclusion"]
     }
-    nos = split("ubuntu-24.04 macos-latest windows-latest", os, " ")
+    # Must match the matrix in .github/workflows/ci.yml: Linux and Windows
+    # run every feature set, macOS runs one representative cell.
+    nos = split("ubuntu-24.04 windows-latest", os, " ")
     nf = split("default|--features raw|--no-default-features --features raw|--features raw,install|--features raw,accel|--features raw,accel,fault-injection", feat, "|")
     want = 0
     for (a = 1; a <= nos; a++)
         for (b = 1; b <= nf; b++)
             need[++want] = "\"test (" os[a] ", " feat[b] ")\""
+    need[++want] = "\"test (macos-15-intel, --features raw)\""
     need[++want] = "\"agent-boundary\""
+    need[++want] = "\"ref-py\""
     passed = 0
     for (k = 1; k <= want; k++) {
         name = need[k]
@@ -182,7 +186,7 @@ END {
         printf "ci_gate: %d of %d required jobs passed in run %s\n", passed, want, run > "/dev/stderr"
         exit 1
     }
-    printf "ci gate ok: run %s on %s passed all %d matrix cells and agent-boundary\n", run, sha, want - 1
+    printf "ci gate ok: run %s on %s passed all %d matrix cells, agent-boundary and ref-py\n", run, sha, want - 2
 }' "$tmp/jobs.flat"
 }
 

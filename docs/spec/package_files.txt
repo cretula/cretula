@@ -10,8 +10,13 @@ README.md
 README.zh-TW.md
 SECURITY.md
 VERIFYING.md
+docs/security/CLAIMS_CHECKLIST.md
+docs/security/CRYPTO.md
 docs/security/DISK_ENCRYPTION.md
 docs/security/KEY_MANAGEMENT.md
+docs/security/SBOM_VALIDATION.md
+docs/security/crypto_assets.txt
+docs/security/sbom.md
 src/base64.rs
 src/bin/cretula-verify.rs
 src/blame.rs

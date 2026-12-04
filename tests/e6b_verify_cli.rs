@@ -335,14 +335,127 @@ fn truncated_and_overlong_exit_nonzero() {
 }
 
 #[test]
-fn pack_is_refused_until_wired() {
+fn a_member_of_another_version_exits_five() {
+    let dir = work();
+    let fix = fix();
+    let mut bytes = fix.member.clone();
+    let header = cretula::frozen::member::HEADER.len();
+    assert_eq!(bytes[header - 2], b'1');
+    bytes[header - 2] = b'2';
+    let file = write_file(&dir, "two.member", &bytes);
+    let out = run(&dir, &owned(&member_args(&fix, &file)));
+    assert_eq!(out.code, 5, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("math fail\n"), "{}", out.stdout);
+    assert!(out.stdout.contains("not supported"), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn as_of_ms_is_a_usage_error() {
+    let dir = work();
+    let fix = fix();
+    let file = write_file(&dir, "one.member", &fix.member);
+    let mut args = member_args(&fix, &file);
+    args.insert(1, "--as-of-ms".to_owned());
+    args.insert(2, "0".to_owned());
+    let out = run(&dir, &owned(&args));
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_without_trust_material_is_a_usage_error() {
     let dir = work();
     let out = run(&dir, &["pack", "absent.vpk"]);
-    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("not wired"), "{}", out.stdout);
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    assert!(out.stderr.contains("missing --trust"), "{}", out.stderr);
+
+    let genesis = fill(1).to_hex();
+    let pin = format!("0:{genesis}");
+    let flags = |extra: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = ["pack", "--trust", "t.vtb", "--genesis", genesis.as_str(), "--profile", "p.ce", "--manifest", "m.txt"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args.push("absent.vpk".to_owned());
+        args
+    };
+    let out = run(&dir, &owned(&flags(&[])));
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    assert!(out.stderr.contains("missing --min-anchor"), "{}", out.stderr);
+
+    let upper = format!("1:{}", fill(0xab).to_hex().to_uppercase());
+    for bad in ["1", ":", "01:00", "-1:x", upper.as_str()] {
+        let out = run(&dir, &owned(&flags(&["--min-anchor", bad])));
+        assert_eq!(out.code, 4, "{bad}: {}\n{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("bad --min-anchor"), "{bad}: {}", out.stderr);
+    }
+
+    let out = run(&dir, &owned(&flags(&["--min-anchor", pin.as_str(), "--as-of-ms", "1"])));
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("--as-of-ms"), "{}", out.stderr);
+
+    let out = run(&dir, &owned(&flags(&["--min-anchor", pin.as_str(), "--root", genesis.as_str()])));
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
     assert!(!dir.join("absent.vpk").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A VPK 1.0 local pack and the trusted inputs `pack` reads before it.
+#[cfg(unix)]
+fn local_pack_files(dir: &Path) -> Vec<String> {
+    use cretula::build::{DumpSource, FreezeProfile, build_pack};
+    use cretula::ce::Value;
+    use cretula::frozen_profile::{ProfileTree, ReleaseProfile, TableProfile};
+    use cretula::record::Field;
+    use cretula::vtx::{self, Dump};
+
+    let mut src = DumpSource::new();
+    src.add_dump(Dump {
+        table: "cards".to_owned(),
+        scope: "main".to_owned(),
+        records: vec![vtx::Record::Live {
+            id: "a1".to_owned(),
+            fields: vec![Field { name: "title".to_owned(), nonce: [1; 16], value: Value::Str("hello".to_owned()) }],
+        }],
+    })
+    .unwrap();
+    let pack = write_file(dir, "local.vpk", &build_pack(&src, &FreezeProfile::default()).unwrap());
+    let profile = ReleaseProfile {
+        tree: ProfileTree::Db,
+        tables: vec![TableProfile {
+            name: "cards".to_owned(),
+            schema_version: 1,
+            columns: vec!["title".to_owned()],
+            cut_prefixes: Vec::new(),
+            cut_fields: Vec::new(),
+        }],
+    };
+    let profile = write_file(dir, "profile.ce", &profile.to_ce().unwrap());
+    let manifest = write_file(dir, "manifest.txt", b"cretula-manifest 1\n");
+    let trust = write_file(dir, "trust.vtb", b"not read for a local pack");
+    let genesis = fill(1).to_hex();
+    let path = |p: &Path| p.to_str().unwrap().to_owned();
+    vec![
+        "pack".to_owned(),
+        "--trust".to_owned(),
+        path(&trust),
+        "--genesis".to_owned(),
+        genesis.clone(),
+        "--min-anchor".to_owned(),
+        format!("0:{genesis}"),
+        "--profile".to_owned(),
+        path(&profile),
+        "--manifest".to_owned(),
+        path(&manifest),
+        path(&pack),
+    ]
+}
+
 
 #[test]
 fn verifier_source_has_no_database_git_or_network() {
@@ -384,21 +497,29 @@ fn process_does_not_invoke_git_or_write_a_database() {
     }
     let fix = fix();
     let file = write_file(&dir, "one.member", &fix.member);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cretula-verify"));
-    cmd.args(owned(&member_args(&fix, &file)))
-        .current_dir(&dir)
-        .env("PATH", &bin)
-        .env("GIT_DIR", &dir)
-        .env("GIT_EXEC_PATH", &bin);
-    let output = cmd.output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(!marker.exists(), "tool invoked {}", fs::read_to_string(&marker).unwrap_or_default());
+    let pack_args = local_pack_files(&dir);
+    for (args, want) in [(member_args(&fix, &file), 0), (pack_args, 3)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cretula-verify"));
+        cmd.args(owned(&args))
+            .current_dir(&dir)
+            .env("PATH", &bin)
+            .env("GIT_DIR", &dir)
+            .env("GIT_EXEC_PATH", &bin);
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(want), "{}", String::from_utf8_lossy(&output.stderr));
+        if want == 3 {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("verdict: local-pack\n"));
+        }
+        assert!(!marker.exists(), "tool invoked {}", fs::read_to_string(&marker).unwrap_or_default());
+    }
     let names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|ent| ent.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.contains(&"one.member".to_owned()), "{names:?}");
+    assert!(names.contains(&"local.vpk".to_owned()), "{names:?}");
     assert!(names.contains(&"bin".to_owned()), "{names:?}");
+    assert_eq!(names.len(), 6, "{names:?}");
     assert!(!names.iter().any(|n| n.ends_with(".db") || n == "store"), "{names:?}");
     let _ = fs::remove_dir_all(&dir);
 }

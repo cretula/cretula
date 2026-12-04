@@ -648,7 +648,7 @@ impl StagedStore {
         }
         let parent = parent_of(out).ok_or_else(|| Error::invalid("the output has no parent directory"))?;
         let stage = parent.join(format!(".ddpub-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        private_dir(&stage)?;
+        crate::fsperm::create_private_dir(&stage)?;
         let read = match self.fill_stage(&stage, body) {
             Ok(read) => read,
             Err(e) => return Err(discard_stage(&stage, e)),
@@ -678,7 +678,7 @@ impl StagedStore {
         use std::io::Write as _;
         fs::hard_link(self.0.0.join(format!("{STORE_NAME}.vlog")), stage.join(format!("{STORE_NAME}.vlog")))?;
         let at = stage.join(BODY_FILE);
-        let mut file = private_file(&at)?;
+        let mut file = crate::fsperm::create_private_file(&at)?;
         file.write_all(body)?;
         file.sync_all()?;
         drop(file);
@@ -807,7 +807,7 @@ pub fn compare_root(req: &CompareRequest<'_>) -> CompareOutcome {
         Ok(None) => return compare_done(CompareStatus::MissingStore, None, None, None, None),
         Err(_) => return compare_done(CompareStatus::Fault, None, None, None, None),
     };
-    let Ok(copy) = scratch_vlog(&bytes) else {
+    let Ok(copy) = scratch_vlog(req.store, &bytes) else {
         return compare_done(CompareStatus::Fault, None, None, None, None);
     };
     let Ok(snap) = open_snapshot(OsVfs, &copy.0, STORE_NAME, backend_config(req.genesis)) else {
@@ -837,7 +837,7 @@ pub fn compare_root_source(src: &mut dyn Source, oid: &[u8], store: &Path, opts:
         Ok(None) => return compare_done(CompareStatus::MissingStore, None, None, None, None),
         Err(_) => return compare_done(CompareStatus::Fault, None, None, None, None),
     };
-    let Ok(copy) = scratch_vlog(&bytes) else {
+    let Ok(copy) = scratch_vlog(store, &bytes) else {
         return compare_done(CompareStatus::Fault, None, None, None, None);
     };
     let Ok(snap) = open_snapshot(OsVfs, &copy.0, STORE_NAME, backend_config(genesis)) else {
@@ -1349,7 +1349,7 @@ fn build_store(repo: &Path, oid: &Oid, out: &Path, now_ms: i64, genesis: Hash) -
         return Err(RefreshError::Publish);
     }
     let tmp = parent.join(format!(".j1ci-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    private_dir(&tmp).map_err(|_| RefreshError::Publish)?;
+    crate::fsperm::create_private_dir(&tmp).map_err(|_| RefreshError::Publish)?;
     let guard = Rm(tmp);
     let mut git = Git::open(repo).map_err(|_| RefreshError::Replay)?;
     {
@@ -1451,51 +1451,26 @@ impl Drop for Rm {
     }
 }
 
-/// Makes the directory `path`. Anything already there, a symbolic link
-/// included, is an error (`AlreadyExists`). On Unix only the owner may use
-/// it (0700).
-fn private_dir(path: &Path) -> io::Result<()> {
-    let b = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(b, 0o700);
-    b.create(path)
+/// The scratch directory of a compare of the store file `store`: beside it,
+/// in the store's own directory, `.<file name>.compare-<process id>`.
+fn scratch_dir_of(store: &Path) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(store.file_name()?);
+    name.push(format!(".compare-{}", std::process::id()));
+    Some(store.with_file_name(name))
 }
 
-/// Creates the file `path` for writing. Anything already there, a symbolic
-/// link included, is an error (`AlreadyExists`). On Unix only the owner may
-/// read or write it (0600).
-fn private_file(path: &Path) -> io::Result<fs::File> {
-    let o = &mut fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
-    o.open(path)
-}
-
-/// The name of a scratch directory in the system temporary directory, which
-/// on Unix other accounts share: 16 bytes of the operating system's random
-/// source, so no other account can make it first.
-#[cfg(unix)]
-fn scratch_name() -> io::Result<String> {
-    let tag = crate::record::os_nonce().map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(format!("j1ci-{}", hex(&tag)))
-}
-
-/// Elsewhere the temporary directory is the user's own and the engine reads
-/// no random source: the process and a counter.
-#[cfg(not(unix))]
-fn scratch_name() -> io::Result<String> {
-    Ok(format!("j1ci-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
-}
-
-/// A private copy of a store file in a new scratch directory, removed when
-/// the result drops.
-fn scratch_vlog(bytes: &[u8]) -> io::Result<Rm> {
+/// A private copy of the store file `store` (its `bytes`) in a new scratch
+/// directory beside it ([`scratch_dir_of`]), removed when the result drops.
+/// Anything already at that path (a directory, a file, a symbolic link, or
+/// the scratch of a compare of the same file still running in this
+/// process) is `AlreadyExists`: nothing is written anywhere else.
+fn scratch_vlog(store: &Path, bytes: &[u8]) -> io::Result<Rm> {
     use std::io::Write as _;
-    let path = std::env::temp_dir().join(scratch_name()?);
-    private_dir(&path)?;
+    let path = scratch_dir_of(store).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the store path has no file name"))?;
+    crate::fsperm::create_private_dir(&path)?;
     let dir = Rm(path);
-    let mut file = private_file(&dir.0.join(format!("{STORE_NAME}.vlog")))?;
+    let mut file = crate::fsperm::create_private_file(&dir.0.join(format!("{STORE_NAME}.vlog")))?;
     file.write_all(bytes)?;
     Ok(dir)
 }
@@ -1556,48 +1531,32 @@ mod scratch_tests {
         fs::metadata(p).expect("metadata").permissions().mode() & 0o777
     }
 
-    /// The scratch copy of a store is the owner's alone, under a name no
-    /// other account can guess, and goes when dropped.
+    /// While a compare runs, its copy of the store sits beside the store,
+    /// the owner's alone, and goes when dropped; a directory or a symbolic
+    /// link already at that path is refused and left as it was.
     #[test]
-    fn a_scratch_copy_is_private_unpredictable_and_removed() {
-        let a = scratch_vlog(b"store bytes").expect("scratch");
-        let b = scratch_vlog(b"other").expect("scratch");
+    fn a_scratch_copy_is_private_beside_the_store_and_removed() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("cretula-scratch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let store = dir.join("s.vlog");
+        let a = scratch_vlog(&store, b"store bytes").expect("scratch");
+        assert_eq!(a.0.parent(), Some(dir.as_path()));
         let file = a.0.join(format!("{STORE_NAME}.vlog"));
         assert_eq!(fs::read(&file).expect("copy"), b"store bytes");
         assert_eq!(mode(&a.0), 0o700);
         assert_eq!(mode(&file), 0o600);
-        for d in [&a.0, &b.0] {
-            let name = d.file_name().expect("name").to_string_lossy().into_owned();
-            let tag = name.strip_prefix("j1ci-").expect("prefix");
-            assert!(tag.len() == 32 && tag.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "{name}");
-        }
-        assert_ne!(a.0, b.0);
+        assert_eq!(scratch_vlog(&store, b"again").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
         let gone = a.0.clone();
         drop(a);
         assert!(!gone.exists());
-    }
-
-    /// A private directory or file never takes over what is already at its
-    /// path: not a directory, not a symbolic link to a file or a directory.
-    #[test]
-    fn a_private_path_never_reuses_what_is_there() {
-        use std::os::unix::fs::symlink;
-        let base = std::env::temp_dir().join(format!("cretula-private-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        private_dir(&base).expect("dir");
-        assert_eq!(mode(&base), 0o700);
-        assert_eq!(private_dir(&base).expect_err("again").kind(), io::ErrorKind::AlreadyExists);
-        let target = base.join("target");
-        fs::write(&target, b"someone else's").expect("target");
-        symlink(&target, base.join("to-file")).expect("link");
-        symlink(&base, base.join("to-dir")).expect("link");
-        assert_eq!(private_file(&base.join("to-file")).expect_err("file link").kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(private_file(&target).expect_err("file").kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(private_dir(&base.join("to-dir")).expect_err("dir link").kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&target).expect("kept"), b"someone else's");
-        drop(private_file(&base.join("new")).expect("new"));
-        assert_eq!(mode(&base.join("new")), 0o600);
-        let _ = fs::remove_dir_all(&base);
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("elsewhere");
+        symlink(&elsewhere, &gone).expect("link");
+        assert_eq!(scratch_vlog(&store, b"x").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read_dir(&elsewhere).expect("elsewhere").count(), 0, "nothing written through the link");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

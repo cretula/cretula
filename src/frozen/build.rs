@@ -2412,7 +2412,7 @@ mod formal {
         if j1_ci::injected(j1_ci::LandFault::FloorWriteFails) {
             return Err(Error::Io(std::io::Error::other("injected floor write failure")));
         }
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let file = crate::fsperm::create_private_file(&tmp)?;
         if let Err(e) = fill_floor(file, &tmp, path, &encode_floor(floor, line_hash)) {
             #[cfg(feature = "fault-injection")]
             let removed =
@@ -2456,7 +2456,7 @@ mod formal {
             let mut lock_name = name.to_os_string();
             lock_name.push(".lock");
             let at = floor.with_file_name(lock_name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&at) {
+            match crate::fsperm::create_private_file(&at) {
                 Ok(mut file) => {
                     let lock = FloorLock(at);
                     if let Err(e) = writeln!(file, "pid {}", std::process::id()).and_then(|()| file.sync_all()) {
@@ -2623,7 +2623,7 @@ mod formal {
         tmp_name.push(name);
         tmp_name.push(format!(".tmp-{}-{}", std::process::id(), FLOOR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let tmp = path.with_file_name(tmp_name);
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = crate::fsperm::create_private_file(&tmp)?;
         let put = (|| -> std::io::Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;

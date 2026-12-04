@@ -264,6 +264,11 @@ path = "tests/e6b_verify.rs"
 required-features = ["raw"]
 
 [[test]]
+name = "verify_cli_pack"
+path = "tests/verify_cli_pack.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
 name = "e6b5_state"
 path = "tests/e6b5_state.rs"
 required-features = ["raw"]
@@ -472,3 +477,8 @@ required-features = ["raw", "admin"]
 name = "replay_reveal_regressions"
 path = "tests/replay_reveal_regressions.rs"
 required-features = ["raw", "admin"]
+
+[[test]]
+name = "robust_parsers"
+path = "tests/robust_parsers.rs"
+required-features = ["raw"]
