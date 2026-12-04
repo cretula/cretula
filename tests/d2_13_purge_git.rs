@@ -1477,6 +1477,60 @@ fn kl_ta_both_renames_check_the_ref_after_index_removal() {
 }
 
 #[test]
+fn kl_ta_pending_swap_during_index_removal_stops_before_rename() {
+    require_git();
+    for adopt in [false, true] {
+        let c = Case::new(if adopt { "swap-vidx-adopt" } else { "swap-vidx-new" });
+        let mut git = c.repo.open();
+        let gp = c.preview_of(&mut git, &c.req);
+        let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+        let vidx = c.dir.0.join(format!("{}.vidx", pf::NAME));
+        let vfs = Drift::default();
+        if adopt {
+            vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+            let r = apply_git(&c, vfs.clone(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+            assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+            c.repo.point_at(&c.pin);
+        }
+        let main_before = Arc::new(Mutex::new(None));
+        let swapped_bytes = Arc::new(Mutex::new(None));
+        let main_before_cb = main_before.clone();
+        let swapped_cb = swapped_bytes.clone();
+        let main_cb = main.clone();
+        let cand_cb = c.git_pending();
+        fs::write(&vidx, b"old index").expect("index");
+        vfs.set(|p| {
+            p.before_vidx_remove = Some(Box::new(move || {
+                *main_before_cb.lock().expect("main") = Some(fs::read(&main_cb).expect("read main"));
+                let mut bytes = fs::read(&cand_cb).expect("read candidate");
+                // Same-length byte flip to ensure the pre-rename check verifies
+                // the full hash, not only file length.
+                let last = bytes.last_mut().expect("non-empty candidate");
+                *last ^= 0xFF;
+                fs::write(&cand_cb, &bytes).expect("swap candidate");
+                *swapped_cb.lock().expect("swapped") = Some(bytes);
+            }));
+        });
+        let opts = PurgeOptions::new(pf::NOW);
+        let r = if adopt {
+            trash::purge_resume_git_on(vfs, &c.path(), None, gp.plan().binding(), &mut git, &opts)
+        } else {
+            apply_git(&c, vfs, &mut git, &gp, &opts)
+        };
+        assert!(!r.call.renamed, "adopt={adopt}: tampered candidate must be caught before rename: {r:?}");
+        if adopt {
+            assert!(r.result.is_err(), "adopt=true: {r:?}");
+        } else {
+            assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "adopt=false: {r:?}");
+        }
+        let before = main_before.lock().expect("main").take().expect("hook ran");
+        let swapped = swapped_bytes.lock().expect("swapped").take().expect("swapped");
+        assert_eq!(fs::read(&main).expect("main unchanged"), before, "adopt={adopt}: .vlog must never be overwritten");
+        assert_eq!(c.pending().as_deref(), Some(swapped.as_slice()), "adopt={adopt}: swapped candidate stays on disk");
+    }
+}
+
+#[test]
 fn kl_ta_preplaced_git_candidate_stops_p1_before_any_write() {
     require_git();
     let c = Case::new("preplaced");

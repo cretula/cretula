@@ -685,35 +685,83 @@ pub fn finished_purge(local: &LocalState) -> Option<(Hash, (u64, u64))> {
     (v.len() == 48).then(|| (Hash(id), (u64::from_be_bytes(generation), u64::from_be_bytes(txn))))
 }
 
-fn check_disk_mark_table<V: Vfs>(sh: &Shared<V>, f: &V::File, ix: &Index) -> Result<()> {
-    // A legacy application value can have the same length as the marker.
-    // Require it to already be in the file's first checkpoint, backed by the
-    // purge rewrite's publish step from the recorded source (whether this file
-    // is that purge's generation or a later compact of it).
-    let marker = finished_purge(&ix.local);
-    let mut proven = None;
-    if let Some((_, source @ (generation, txn))) = marker
-        && let Some(purge_gen) = generation.checked_add(1)
-        && let Some(purge_txn) = txn.checked_add(1)
-        && purge_gen <= ix.generation
-        && ix.source.is_some()
-        && let Some(checkpoint) = logfmt::first_checkpoint(f, sh.hasher(), ix.log_len)?
-        && checkpoint.commit.txn >= purge_txn
-        && (purge_gen < ix.generation || (ix.source == Some(source) && checkpoint.commit.txn == purge_txn))
-        && let Some(local) = checkpoint.local
-        && local.rewrite == RewriteState::None
-    {
-        let mut steps = checkpoint.log.iter().filter(|r| r.id.txn == purge_txn);
-        if let Some(pub_rec) = steps.next()
-            && steps.next().is_none()
-            && pub_rec.id.index == 0
-            && pub_rec.kind == StepKind::Publish
-            && pub_rec.digest == TxnDigest::new(purge_txn).finish(&pub_rec.head, &pub_rec.local_hash)
-            && (purge_gen < ix.generation || pub_rec.local_hash == checkpoint.commit.local_hash)
-        {
-            proven = finished_purge(&local);
-        }
+struct ProvenPurgeMark {
+    marker: (Hash, (u64, u64)),
+    publish_local: Hash,
+}
+
+/// If `ix.local` carries a `0x0E5E/purge-done` marker proven to have been
+/// written by an engine purge rewrite (either this generation's own first
+/// checkpoint or a prior purge generation's `LocalState` carried forward by
+/// `Compact`), returns the marker and its publish `LocalState` hash.
+fn proven_purge_mark<V: Vfs>(
+    sh: &Shared<V>,
+    f: &V::File,
+    ix: &Index,
+) -> Result<Option<ProvenPurgeMark>> {
+    let Some(marker @ (_, source @ (generation, txn))) = finished_purge(&ix.local) else {
+        return Ok(None);
+    };
+    let (Some(purge_gen), Some(purge_txn)) = (generation.checked_add(1), txn.checked_add(1)) else {
+        return Ok(None);
+    };
+    if purge_gen > ix.generation || ix.source.is_none() {
+        return Ok(None);
     }
+    let Some(checkpoint) = logfmt::first_checkpoint(f, sh.hasher(), ix.log_len)? else {
+        return Ok(None);
+    };
+    if checkpoint.commit.txn < purge_txn {
+        return Ok(None);
+    }
+    let mut steps = checkpoint.log.iter().filter(|r| r.id.txn == purge_txn);
+    let Some(pub_rec) = steps.next() else {
+        return Ok(None);
+    };
+    if steps.next().is_some()
+        || pub_rec.id.index != 0
+        || pub_rec.kind != StepKind::Publish
+        || pub_rec.digest != TxnDigest::new(purge_txn).finish(&pub_rec.head, &pub_rec.local_hash)
+    {
+        return Ok(None);
+    }
+    let pub_local = if purge_gen == ix.generation {
+        if ix.source != Some(source)
+            || checkpoint.commit.txn != purge_txn
+            || pub_rec.local_hash != checkpoint.commit.local_hash
+        {
+            return Ok(None);
+        }
+        let Some(local) = checkpoint.local else {
+            return Ok(None);
+        };
+        local
+    } else {
+        // After a later Compact, verify the marker against the exact LocalState
+        // object bound by `pub_rec.local_hash`, never against Compact's own
+        // checkpoint.local.
+        let Some(loc) = ix.objects.get(&pub_rec.local_hash) else {
+            return Ok(None);
+        };
+        if loc.kind != ObjKind::LOCAL_STATE || loc.repr != Repr::Full {
+            return Ok(None);
+        }
+        let bytes = read_object(f, loc, &pub_rec.local_hash, sh.hasher())?;
+        Arc::new(LocalState::decode(&bytes)?)
+    };
+    if pub_local.rewrite != RewriteState::None {
+        return Ok(None);
+    }
+    Ok(finished_purge(&pub_local)
+        .filter(|m| *m == marker)
+        .map(|m| ProvenPurgeMark {
+            marker: m,
+            publish_local: pub_rec.local_hash,
+        }))
+}
+
+fn check_disk_mark_table<V: Vfs>(sh: &Shared<V>, f: &V::File, ix: &Index) -> Result<()> {
+    let proven = proven_purge_mark(sh, f, ix)?.map(|p| p.marker);
     super::check_mark_table(&sh.cfg, &ix.local, proven)
 }
 
@@ -1578,6 +1626,9 @@ impl<V: Vfs> LogBackend<V> {
         };
         let prepared = (|| {
             check_disk_mark_table(sh, &cur.file, &cur.index)?;
+            if pf.len()? != p.log_len {
+                return Err(corrupt("the pending purge has bytes outside its committed log"));
+            }
             // The bytes may only be in the cache of a process that died
             // before its sync. Make them durable before publishing them.
             pf.sync()?;
@@ -1595,8 +1646,8 @@ impl<V: Vfs> LogBackend<V> {
                 return Err(e);
             }
         };
-        // Re-check the Git source immediately before the rename; a drift
-        // keeps the synced file as it is.
+        // Re-check the Git source before the final image check and rename; a
+        // drift keeps the synced file as it is.
         if let Some(gate) = gate
             && let Err(e) = gate()
         {
@@ -1604,6 +1655,20 @@ impl<V: Vfs> LogBackend<V> {
             return Err(e);
         }
         drop(pf);
+        // Re-verify the candidate at its path immediately before rename so an
+        // external replacement during index removal or `gate` cannot overwrite
+        // `.vlog`.
+        let final_check = (|| {
+            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
+            if f.len()? != image.0 || hash_copy(&f, None)? != image {
+                return Err(corrupt("the rewrite on disk is not the one verified"));
+            }
+            Ok(())
+        })();
+        if let Err(e) = final_check {
+            *slot = Some(cur);
+            return Err(e);
+        }
         drop(cur);
         if sh.vfs.rename(&pending, &sh.path(VLOG)).is_err() {
             *slot = Some(sh.load(sh.open_main()?)?);
@@ -1860,6 +1925,9 @@ impl<V: Vfs> LogBackend<V> {
             (ix.txn + 1, l, h, Some(b))
         } else {
             keep.insert(ix.local_hash);
+            if let Some(proven) = proven_purge_mark(sh, &file, &ix)? {
+                keep.insert(proven.publish_local);
+            }
             (ix.txn, (*ix.local).clone(), ix.local_hash, None)
         };
         let new_head = Head { txn: new_txn, ..ix.head };
@@ -1950,12 +2018,6 @@ impl<V: Vfs> LogBackend<V> {
             let _ = sh.vfs.remove(&pending);
             return Err(Error::Stale);
         }
-        if let Some(image) = p.image {
-            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
-            if hash_copy(&f, None)? != image {
-                return Err(corrupt("the rewrite on disk is not the one written"));
-            }
-        }
         // The old generation's index must not outlive a purge: remove it
         // (and any temporary) before the new file is published.
         if let Err(e) = sh.clear_rewrite_index(step, p.image.is_some()) {
@@ -1964,9 +2026,17 @@ impl<V: Vfs> LogBackend<V> {
             }
             return Err(e);
         }
-        // Check the Git source last, immediately before the rename.
+        // Check the Git source before the final image check and rename.
         if let Some(gate) = gate {
             gate()?;
+        }
+        // Final check immediately before rename so an external replacement
+        // during index removal or `gate` cannot overwrite `.vlog`.
+        if let Some(image) = p.image {
+            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
+            if f.len()? != image.0 || hash_copy(&f, None)? != image {
+                return Err(corrupt("the rewrite on disk is not the one written"));
+            }
         }
         *g = None;
         step(Published::RenameTried);
@@ -2647,8 +2717,17 @@ impl<V: Vfs> LockedStore<V> {
         };
         let g = self.be.live();
         let cur = g.as_ref().ok_or_else(closed)?;
-        match sh.load_as(pf, false) {
-            Ok(p) => Ok(judge_pending(&cur.index, &p.index, sh.hasher())),
+        match sh.load_as(pf.clone(), false) {
+            Ok(p) => {
+                let kind = judge_pending(&cur.index, &p.index, sh.hasher());
+                if pf.len()? != p.index.log_len {
+                    return match kind {
+                        PendingFile::Purge { .. } => Err(corrupt("the pending purge has bytes outside its committed log")),
+                        _ => Ok(PendingFile::Unreadable),
+                    };
+                }
+                Ok(kind)
+            }
             Err(e) if undecided(&e) => Err(e),
             Err(_) => Ok(PendingFile::Unreadable),
         }

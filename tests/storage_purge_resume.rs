@@ -473,7 +473,10 @@ impl Drop for Dir {
 }
 
 fn fresh_dir(tag: &str) -> Dir {
-    let d = std::env::temp_dir().join(format!("storage-purge-resume-{tag}-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("storage-purge-resume-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
     Dir(d)
@@ -1238,7 +1241,11 @@ fn the_completion_mark_never_overwrites_custom_authoritative_data() {
 #[test]
 fn kl_ta_repair_keeps_a_git_candidate_with_an_unrecognized_p1() {
     use cretula::storage::LocalChange;
-    for (tag, kind) in [("absent", None), ("wrong-kind", Some(ObjKind::PENDING)), ("wrong-layout", Some(ObjKind::BLOB))] {
+    for (tag, kind) in [
+        ("kl-ta-p1-absent", None),
+        ("kl-ta-p1-wrong-kind", Some(ObjKind::PENDING)),
+        ("kl-ta-p1-wrong-layout", Some(ObjKind::BLOB)),
+    ] {
         let d = fresh_dir(tag);
         let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
         let mut m = b.maintain().expect("maintain");
@@ -1324,6 +1331,117 @@ fn kl_ta_local_recovery_refuses_a_candidate_with_a_tail() {
     assert!(out.is_err(), "local recovery must refuse candidate with trailing bytes");
     assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
     assert_eq!(std::fs::read(main).expect("main"), old);
+}
+
+#[test]
+fn kl_ta_locked_store_pending_checks_trailing_bytes() {
+    use cretula::storage::log::LockedStore;
+    let d = fresh_dir("locked-store-pending-tail");
+    let (_, mut candidate) = interrupted(&d.0, Left::Valid);
+    candidate.extend_from_slice(b"tail");
+    std::fs::write(pending_of(&d), &candidate).expect("append tail");
+    let mut locked = LockedStore::lock(OsVfs, &d.0, NAME, cfg()).expect("lock");
+    let err = locked.pending().expect_err("LockedStore::pending must refuse a purge candidate with trailing bytes");
+    assert!(err.to_string().contains("bytes outside its committed log"), "{err}");
+    let err = locked.discard_pending().expect_err("discard_pending must keep a tampered purge candidate");
+    assert!(err.to_string().contains("bytes outside its committed log"), "{err}");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+}
+
+#[test]
+fn kl_ta_compact_does_not_launder_0e5e_application_data() {
+    use cretula::storage::{LocalChange, UpperKind, UpperTable};
+    let mark = cretula::storage::log::PURGE_DONE_UPPER_ID;
+    let compact = |b: &mut LogBackend<OsVfs>| {
+        let generation = b.meta().generation;
+        let mut m = b.maintain().expect("maintain");
+        let plan = {
+            let s = m.snapshot().expect("snapshot");
+            RewritePlan {
+                purpose: RewritePurpose::Compact,
+                base: StoreIdentity { store_uuid: UUID, generation, txn: s.head().txn },
+                base_head: s.head(),
+                base_local: s.local_hash().expect("local hash"),
+                keep: reachable(&*s, &replay::WALKER).expect("reachable"),
+            }
+        };
+        m.rewrite(&plan, &replay::WALKER).expect("compact");
+    };
+
+    // Attack path: Purge 1 -> app overwrites (0x0E5E, "purge-done") with a
+    // 48-byte value sharing Purge 1's source suffix -> Compact -> reopen
+    // without declaring 0x0E5E -> Purge 2 must refuse and keep app data.
+    {
+        let d = fresh_dir("compact-0e5e-launder");
+        let z2 = rec("t", "z2", vec![("name", s("second-secret-launder")), ("tag", s("delta"))]);
+        let source_1 = {
+            let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+            let z = seeded(&mut b);
+            raw(&mut b, "second", &[("t", "z2", Some(&z2))]);
+            with_judge(|j| {
+                let req = request(&b, &z);
+                let pv = trash::preview_purge(&b, &req, j).expect("preview 1");
+                let claim = purge_claim(&req, pv.plan_hash);
+                let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+                assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 1 })), "{out:?}");
+            });
+            let (_, src) = cretula::storage::log::finished_purge(b.snapshot().expect("s").local()).expect("purge 1 mark");
+            src
+        };
+        let mut forged = vec![0xAAu8; 32];
+        forged.extend_from_slice(&source_1.0.to_be_bytes());
+        forged.extend_from_slice(&source_1.1.to_be_bytes());
+        assert_eq!(forged.len(), 48);
+        {
+            let mut declared = cfg();
+            declared.upper.push(UpperTable { id: mark, name: "app", kind: UpperKind::Authoritative });
+            let mut b = LogBackend::open(OsVfs, &d.0, NAME, declared).expect("open declared");
+            let mut t = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 20)).expect("begin");
+            t.set_local(LocalChange::PutUpper { table: mark, key: b"purge-done".to_vec(), value: forged.clone() }).expect("put");
+            let hd = t.head();
+            t.commit(hd, Durability::Full).expect("commit");
+            compact(&mut b);
+            assert_eq!(b.meta().generation, 2);
+        }
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open omitting 0x0E5E");
+        with_judge(|j| {
+            let req = request(&b, &z2);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 2");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(
+                matches!(&out, Ok(PurgeOutcome::MaskedPendingRewrite { reason: PendingReason::Rewrite(r) }) if r.contains("purge-mark-table-in-use")),
+                "Compact must not launder app 0x0E5E data: {out:?}"
+            );
+        });
+        assert_eq!(b.snapshot().expect("snapshot").local().upper.get(&(mark, b"purge-done".to_vec())), Some(&forged));
+    }
+
+    // Legitimate path: Purge 1 -> normal commit -> Compact -> Purge 2 succeeds.
+    {
+        let d = fresh_dir("compact-0e5e-legit");
+        let z2 = rec("t", "z2", vec![("name", s("second-secret-legit")), ("tag", s("delta"))]);
+        let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+        let z = seeded(&mut b);
+        raw(&mut b, "second", &[("t", "z2", Some(&z2))]);
+        with_judge(|j| {
+            let req = request(&b, &z);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 1");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 1 })), "{out:?}");
+        });
+        raw(&mut b, "after-p1", &[]);
+        compact(&mut b);
+        assert_eq!(b.meta().generation, 2);
+        with_judge(|j| {
+            let req = request(&b, &z2);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 2");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 3 })), "legitimate Purge->Compact->Purge must succeed: {out:?}");
+        });
+    }
 }
 
 /// A resume whose directory sync under its locks fails again
