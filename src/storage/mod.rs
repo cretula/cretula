@@ -105,6 +105,8 @@ raw_pub! { pub mod crash; }
 mod local;
 raw_pub! { pub mod log; }
 mod logfmt;
+#[cfg(test)]
+mod robust_read;
 mod ordered;
 raw_pub! { pub mod mem; }
 /// Work counters for storage regression tests.
