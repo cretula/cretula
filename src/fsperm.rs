@@ -7,7 +7,9 @@
 //! `tests/write_sites_allow.txt` (`tests/stage0_write_sites.rs` checks it).
 //! On Unix a file made here is 0600 and a directory 0700; the umask can
 //! only take bits away. Elsewhere they create the file or directory and
-//! promise nothing about its permissions.
+//! promise nothing about its permissions. [`open_regular`] opens a file
+//! someone else may have replaced for reading without following a link or
+//! waiting on a pipe.
 
 #![cfg_attr(not(feature = "build"), allow(dead_code))]
 
@@ -132,6 +134,85 @@ pub(crate) fn own_dir(path: &Path) -> io::Result<()> {
         dir.set_permissions(fs::Permissions::from_mode(mode & 0o7755)).map_err(refuse)?;
     }
     Ok(())
+}
+
+/// Opens the existing file `path` for reading only when it is a regular
+/// file, never following a symbolic link and never waiting on a named pipe
+/// or a device. `Ok(None)` when nothing is at the path; anything else that
+/// is not a regular file is `InvalidInput`. The path is looked at without
+/// following a link, then opened once (non-blocking where the flag's value
+/// is confirmed, as in `cretula-verify`, so a pipe swapped in after that
+/// look does not hold the open). The handle must be a regular file and, on
+/// Unix, the very file looked at (same device and inode), so a link
+/// swapped in meanwhile is not followed either.
+pub(crate) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    let seen = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display()));
+    if !seen.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let file = open_nonblocking(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(io::Error::other("the file changed while it was opened"));
+        }
+    }
+    Ok(Some(file))
+}
+
+/// `O_NONBLOCK`: opening a FIFO with no writer returns at once instead of
+/// waiting; a regular file reads the same either way. Set only where its
+/// value is confirmed, as in `cretula-verify`: Linux and Android on x86,
+/// x86-64, ARM, AArch64, and RISC-V (`0o4000`), macOS and the BSDs
+/// (`0x0004`). Elsewhere the open is the plain one, after the look of
+/// [`open_regular`].
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+const O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
+}
+
+#[cfg(not(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    File::open(path)
 }
 
 #[cfg(all(test, unix))]

@@ -36,7 +36,7 @@ use cretula::frozen::offline::{self, PackFault, PackInputs};
 use cretula::frozen::pack::Candidate;
 use cretula::frozen_profile::{ReleaseProfile, Skeleton};
 use cretula::proof::{Anchor, Tree};
-use ci_common::{Line, OWN, insert_step, sig_over};
+use ci_common::{Line, OWN, STRANGER, insert_step, sig_over};
 use e6b_support::*;
 use replay_common::T0;
 
@@ -362,6 +362,40 @@ fn a_withdrawn_body_signed_again_later_is_refused() {
     assert_eq!(untrusted_code(&err), "release-withdrawn");
     let device = on_device(&file, &trust, &fx.profile);
     assert!(device.as_ref().is_err_and(|why| why.contains("release-withdrawn")), "{device:?}");
+}
+
+/// Attack round 0.2 (pack), ATK-2: a trust file of the real public anchors
+/// and release-shaped seals signed by a key the anchor chain never named,
+/// handed in with an honest pack, is refused offline and on a device in a
+/// small part of the time checking those seals' signatures takes: no
+/// signature of such a seal is checked.
+#[test]
+fn a_trust_file_of_stranger_seals_costs_no_signature_check_each() {
+    use std::time::{Duration, Instant};
+
+    let fx = db_pack();
+    let mut seals: Vec<Seal> = Vec::new();
+    for seq in 1..=2000u64 {
+        let mut root = [0xa5u8; 32];
+        root[..8].copy_from_slice(&seq.to_le_bytes());
+        let seal = Seal { root: Hash(root), seq, prev: seals.last().map(sid), ..builtin_seal() };
+        seals.push(sign_seal(seal, STRANGER));
+    }
+    let trust = frame(&[s0(), s1()], &seals);
+    let start = Instant::now();
+    assert!(seals.iter().all(|seal| seal.verify_sig().is_ok()));
+    let checks = start.elapsed();
+
+    let start = Instant::now();
+    let offline = verify_offline(&fx.file, &trust, &fx.profile);
+    let offline_time = start.elapsed();
+    let start = Instant::now();
+    let device = on_device(&fx.file, &trust, &fx.profile);
+    let device_time = start.elapsed();
+    assert!(offline.is_err() && device.is_err(), "a stranger's trust file passed");
+    let bound = checks / 4 + Duration::from_millis(5);
+    assert!(offline_time < bound, "offline: {offline_time:?}, the signatures alone {checks:?}");
+    assert!(device_time < bound, "device: {device_time:?}, the signatures alone {checks:?}");
 }
 
 struct Out {
