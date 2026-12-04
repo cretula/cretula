@@ -342,45 +342,60 @@ fn is_json_number(text: &str) -> bool {
 /// Reports whether `bytes` is a JSON number (RFC 8259). Every valid JSON
 /// number is pure ASCII and therefore valid UTF-8.
 pub(crate) fn is_json_number_bytes(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    if bytes.first() == Some(&b'-') {
-        i = 1;
+    check_json_number_bytes_bounded(bytes, bytes.len()).0
+}
+
+/// Reports whether `bytes` is a JSON number (RFC 8259), inspecting at most
+/// `max_scan` bytes, and returns `(is_valid, bytes_inspected)`.
+pub(crate) fn check_json_number_bytes_bounded(bytes: &[u8], max_scan: usize) -> (bool, usize) {
+    if bytes.is_empty() {
+        return (false, 0);
     }
-    if i >= bytes.len() {
-        return false;
+    let limit = bytes.len().min(max_scan);
+    let mut i = 0;
+    if i >= limit {
+        return (false, i);
+    }
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= limit {
+            return (false, i);
+        }
     }
     if bytes[i] == b'0' {
         i += 1;
     } else if bytes[i].is_ascii_digit() {
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
     } else {
-        return false;
+        return (false, i + 1);
     }
-    if i < bytes.len() && bytes[i] == b'.' {
+    if i < limit && bytes[i] == b'.' {
         i += 1;
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i == start {
-            return false;
+            return (false, (i + 1).min(limit));
         }
     }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+    if i < limit && (bytes[i] == b'e' || bytes[i] == b'E') {
         i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if i < limit && (bytes[i] == b'+' || bytes[i] == b'-') {
             i += 1;
         }
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while i < limit && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i == start {
-            return false;
+            return (false, (i + 1).min(limit));
         }
     }
-    i == bytes.len()
+    let ok = i == bytes.len();
+    let inspected = if ok { i } else { (i + 1).min(limit) };
+    (ok, inspected)
 }

@@ -7,16 +7,17 @@
 //!
 //! | content | of |
 //! |---|---|
-//! | `"v" || CE(scalar)` | every scalar of the value except `Null` (lists and map values one by one; bytes that decode as `CE` are opened, and during scans malformed `CE` bytes are scanned tolerantly for embedded scalars) |
+//! | `"v" || CE(scalar)` | every scalar of the value except `Null` (lists and map keys and values one by one; bytes that decode as `CE` are opened, and malformed `CE` bytes are scanned per-offset for embedded scalars of canonical length ≥ 6 bytes) |
 //! | `"n" || text::normalize(s)` | every string scalar, when the normal form is not empty |
 //! | `"k" || nonce` | the field's nonce |
 //!
-//! Lists, maps, and bytes opened as `CE` (including malformed `CE` bytes
-//! scanned during matching) share one depth budget of [`ce::MAX_DEPTH`]
-//! levels, counted across the outer value and everything opened inside it.
-//! A value the scan cannot open to the end is [`Error::Limit`], never a
-//! value with fewer contents: building a credential, the residue scan, and
-//! the write gate all fail closed on it.
+//! Lists, maps, and bytes opened as canonical `CE` share one depth budget of
+//! [`ce::MAX_DEPTH`] levels, counted across the outer value and everything
+//! opened inside it. Malformed `CE` bytes use a bounded per-offset scalar
+//! scan whose total UTF-8/number validation and hashing work is capped at
+//! `4 * len + 64 KiB`. A value exceeding either budget fails closed with
+//! [`Error::Limit`]: building a credential, the residue scan, and the write
+//! gate all fail closed on it.
 //!
 //! A value hits when any of its contents does, except a key position: a
 //! string of a system record (table name starting with `_`) that is
@@ -117,426 +118,424 @@ fn too_deep() -> Error {
     }
 }
 
+/// Minimum canonical CE byte length of a scalar matched during per-offset
+/// tolerant scanning of malformed `Value::Bytes`.
+///
+/// Excludes 1-byte `Bool`, 2-5 byte small `Int` (`-134_217_728..=134_217_727`),
+/// and 0-3 byte `Str`/`Bytes`/`Num`/`Ref` payloads so large random binary
+/// blobs (up to 16 MiB) have negligible false-positive probability.
+const MIN_TOLERANT_CE_LEN: usize = 6;
+/// Work-budget multiplier relative to the malformed buffer length.
+const TOLERANT_WORK_MULTIPLIER: u64 = 4;
+/// Fixed work allowance added on top of `TOLERANT_WORK_MULTIPLIER * len`
+/// so small malformed values always complete.
+const TOLERANT_WORK_BASE: u64 = 64 * 1024;
+/// Fixed work accounted per salted SHA-256 invocation (domain + salt + header
+/// padding spans two 64-byte compression blocks plus lookup/normalization cost).
+const HASH_FIXED_WORK: u64 = 192;
+
+/// Borrowed scalar visited during credential construction or scanning.
+#[derive(Clone, Copy)]
+enum ScalarRef<'a> {
+    Bool(bool),
+    Int(i64),
+    Num(&'a str),
+    Str(&'a str),
+    Bytes(&'a [u8]),
+    Ref(&'a str),
+}
+
+struct WorkBudget {
+    used: u64,
+    max: u64,
+}
+
+impl WorkBudget {
+    fn for_len(len: usize) -> Self {
+        let max = (len as u64)
+            .saturating_mul(TOLERANT_WORK_MULTIPLIER)
+            .saturating_add(TOLERANT_WORK_BASE);
+        Self { used: 0, max }
+    }
+
+    fn charge(&mut self, amount: u64) -> Result<()> {
+        self.used = self.used.saturating_add(amount);
+        if self.used > self.max {
+            return Err(Error::Limit {
+                what: "purge scan work",
+                max: self.max,
+            });
+        }
+        Ok(())
+    }
+
+    fn remaining(&self) -> u64 {
+        self.max.saturating_sub(self.used)
+    }
+}
+
+fn canonical_varint_len(v: u64) -> usize {
+    if v == 0 {
+        return 1;
+    }
+    let bits = 64 - v.leading_zeros() as usize;
+    bits.div_ceil(7)
+}
+
+fn write_u64_varint(mut v: u64, buf: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+            buf[i] = byte;
+            i += 1;
+        } else {
+            buf[i] = byte;
+            return i + 1;
+        }
+    }
+}
+
 /// Decodes an unsigned LEB128 integer, accepting non-canonical (overlong)
 /// zero-padded encodings as long as the value fits in `u64`.
 ///
-/// Continuation bytes (`>= 0x80`) are disjoint from CE tags (`0x00..=0x09`),
-/// so scanning across continuation bytes never overlaps with a later tag
-/// start and keeps the overall scan linear in input length.
-fn decode_u64_relaxed(input: &[u8]) -> Option<(u64, usize)> {
+/// Continuation bytes past the 10-byte canonical LEB128 width are charged
+/// against `budget` so repeated `0x80` runs fail closed linearly.
+fn decode_u64_relaxed(input: &[u8], budget: &mut WorkBudget) -> Result<Option<(u64, usize)>> {
     let mut value = 0u64;
     let mut shift = 0u32;
     for (i, &byte) in input.iter().enumerate() {
+        if i >= 10 {
+            budget.charge(1)?;
+        }
         let low = u64::from(byte & 0x7F);
         if shift < 63 {
             value |= low << shift;
         } else if shift == 63 {
             if low > 1 {
-                return None;
+                return Ok(None);
             }
             value |= low << 63;
         } else if low != 0 {
-            return None;
+            return Ok(None);
         }
         if byte & 0x80 == 0 {
-            return Some((value, i + 1));
+            return Ok(Some((value, i + 1)));
         }
         shift = shift.saturating_add(7);
     }
-    None
+    Ok(None)
 }
 
-fn decode_i64_relaxed(input: &[u8]) -> Option<(i64, usize)> {
-    let (u, used) = decode_u64_relaxed(input)?;
-    Some((crate::varint::zigzag_decode(u), used))
+fn decode_i64_relaxed(input: &[u8], budget: &mut WorkBudget) -> Result<Option<(i64, usize)>> {
+    let Some((u, used)) = decode_u64_relaxed(input, budget)? else { return Ok(None) };
+    Ok(Some((crate::varint::zigzag_decode(u), used)))
 }
 
 /// Reads a relaxed LEB128 length at `offset` and checks that `len` bytes
 /// remain in `b`, without allocating.
-fn take_len_range(b: &[u8], offset: usize) -> Option<(usize, usize)> {
-    let (len, used) = decode_u64_relaxed(b.get(offset..)?)?;
-    let len = usize::try_from(len).ok()?;
-    let data_start = offset.checked_add(used)?;
-    let data_end = data_start.checked_add(len)?;
+fn take_len_range(b: &[u8], offset: usize, budget: &mut WorkBudget) -> Result<Option<(usize, usize)>> {
+    let Some(rest) = b.get(offset..) else { return Ok(None) };
+    let Some((len, used)) = decode_u64_relaxed(rest, budget)? else { return Ok(None) };
+    let Ok(len) = usize::try_from(len) else { return Ok(None) };
+    let Some(data_start) = offset.checked_add(used) else { return Ok(None) };
+    let Some(data_end) = data_start.checked_add(len) else { return Ok(None) };
     if data_end > b.len() {
-        return None;
+        return Ok(None);
     }
-    Some((data_start, data_end))
+    Ok(Some((data_start, data_end)))
 }
 
-/// Monotonic UTF-8 validation cache for a single byte slice `b`.
-///
-/// Invariant: `b[valid_from..valid_to]` is valid UTF-8. When `bad_at` is
-/// `Some(p)`, `p == valid_to` starts a byte sequence that cannot prefix any
-/// valid UTF-8 (`error_len().is_some()`), so any slice starting on a UTF-8
-/// boundary in `valid_from..=p` and ending past `p` is invalid. This keeps
-/// repeated UTF-8 checks on malformed inputs strictly linear in `b.len()`.
-struct Utf8Cache {
-    valid_from: usize,
-    valid_to: usize,
-    bad_at: Option<usize>,
-}
-
-impl Utf8Cache {
-    fn new() -> Self {
-        Self { valid_from: 0, valid_to: 0, bad_at: None }
-    }
-
-    fn is_boundary(b: &[u8], i: usize) -> bool {
-        i == b.len() || (b[i] & 0xC0) != 0x80
-    }
-
-    fn is_valid(&mut self, b: &[u8], start: usize, end: usize) -> bool {
-        if start == end {
-            return true;
-        }
-        if !Self::is_boundary(b, start) {
-            return false;
-        }
-        if start >= self.valid_from && start <= self.valid_to {
-            if end <= self.valid_to {
-                return end == self.valid_to || Self::is_boundary(b, end);
-            }
-            if self.bad_at.is_some() {
-                return false;
-            }
-            match std::str::from_utf8(&b[self.valid_to..end]) {
-                Ok(_) => {
-                    self.valid_to = end;
-                    return true;
-                }
-                Err(e) => {
-                    let new_to = self.valid_to + e.valid_up_to();
-                    self.valid_to = new_to;
-                    if e.error_len().is_some() {
-                        self.bad_at = Some(new_to);
-                    }
-                    return false;
-                }
-            }
-        }
-        match std::str::from_utf8(&b[start..end]) {
-            Ok(_) => {
-                if end >= self.valid_to {
-                    self.valid_from = start;
-                    self.valid_to = end;
-                    self.bad_at = None;
-                }
-                true
+/// Validates `slice` as UTF-8 while charging every inspected byte against
+/// `budget`. Never inspects more than `budget.remaining() + 1` bytes.
+fn checked_utf8<'a>(slice: &'a [u8], budget: &mut WorkBudget) -> Result<Option<&'a str>> {
+    let rem = budget.remaining();
+    if (slice.len() as u64) <= rem {
+        return match std::str::from_utf8(slice) {
+            Ok(s) => {
+                budget.charge(slice.len() as u64)?;
+                Ok(Some(s))
             }
             Err(e) => {
-                let ok_end = start + e.valid_up_to();
-                if start >= self.valid_to || ok_end > self.valid_to {
-                    self.valid_from = start;
-                    self.valid_to = ok_end;
-                    self.bad_at = e.error_len().map(|_| ok_end);
-                }
-                false
+                budget.charge((e.valid_up_to() + 1) as u64)?;
+                Ok(None)
             }
+        };
+    }
+    let probe_len = usize::try_from(rem.saturating_add(1)).unwrap_or(slice.len()).min(slice.len());
+    match std::str::from_utf8(&slice[..probe_len]) {
+        Ok(_) => {
+            budget.charge(probe_len as u64)?;
+            Err(Error::Limit {
+                what: "purge scan work",
+                max: budget.max,
+            })
+        }
+        Err(e) => {
+            let scanned = if e.error_len().is_none() { probe_len } else { e.valid_up_to() + 1 };
+            budget.charge(scanned as u64)?;
+            Ok(None)
         }
     }
 }
 
-fn starts_with_plausible_ce(b: &[u8], offset: usize, utf8: &mut Utf8Cache) -> bool {
-    let Some(&tag) = b.get(offset) else { return false };
-    let next = offset + 1;
-    match tag {
-        ce::TAG_NULL | ce::TAG_FALSE | ce::TAG_TRUE => true,
-        ce::TAG_INT => decode_i64_relaxed(&b[next..]).is_some(),
-        ce::TAG_NUM => take_len_range(b, next).is_some_and(|(s, e)| ce::is_json_number_bytes(&b[s..e])),
-        ce::TAG_STR | ce::TAG_REF => take_len_range(b, next).is_some_and(|(s, e)| utf8.is_valid(b, s, e)),
-        ce::TAG_BYTES => take_len_range(b, next).is_some(),
-        ce::TAG_LIST | ce::TAG_MAP => decode_u64_relaxed(&b[next..]).is_some(),
-        _ => false,
+/// For large `TAG_BYTES` payloads (`len >= 128`), require structural
+/// plausibility at the slice boundary so random binary blobs do not hash
+/// accidental multi-byte varint slices (`O(N^(13/7))` expected work).
+fn large_bytes_boundary_plausible(b: &[u8], i: usize, de: usize, len: usize) -> bool {
+    if len < 128 {
+        return true;
     }
-}
-
-fn starts_with_plausible_map_entry(b: &[u8], offset: usize, utf8: &mut Utf8Cache) -> bool {
-    let Some((ks, ke)) = take_len_range(b, offset) else { return false };
-    utf8.is_valid(b, ks, ke) && starts_with_plausible_ce(b, ke, utf8)
-}
-
-enum MalformedFrame {
-    List { remaining: u64 },
-    Map { remaining: u64, expecting_key: bool },
-}
-
-fn finish_malformed_value(stack: &mut Vec<MalformedFrame>) {
-    while let Some(top) = stack.last_mut() {
-        match top {
-            MalformedFrame::List { remaining } => {
-                *remaining -= 1;
-                if *remaining == 0 {
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
-            MalformedFrame::Map { remaining, expecting_key } => {
-                *remaining -= 1;
-                if *remaining == 0 {
-                    stack.pop();
-                } else {
-                    *expecting_key = true;
-                    break;
-                }
+    if i == 0 || b.len() - de <= 16 {
+        return true;
+    }
+    if len < 4096 {
+        return b[de] <= ce::TAG_REF;
+    }
+    if i <= 64 {
+        return true;
+    }
+    // Mid-buffer raw-bytes payloads >= 4 KiB must be followed by a plausible
+    // CE value boundary (tag + body followed by EOF or another CE tag <= 0x09)
+    // so random 15-16 MiB binary blobs stay well inside the linear work budget.
+    let next_end = match b[de] {
+        ce::TAG_NULL | ce::TAG_FALSE | ce::TAG_TRUE => {
+            if b.get(de + 1).is_some_and(|&t| t <= ce::TAG_REF) {
+                de + 2
+            } else {
+                return false;
             }
         }
-    }
+        ce::TAG_INT | ce::TAG_LIST | ce::TAG_MAP => {
+            if b.get(de + 1).is_some_and(|&v| v < 0x80) {
+                de + 2
+            } else {
+                return false;
+            }
+        }
+        ce::TAG_NUM | ce::TAG_STR | ce::TAG_BYTES | ce::TAG_REF => {
+            let Some(&l) = b.get(de + 1) else { return false };
+            if l >= 0x80 {
+                return false;
+            }
+            let Some(end) = (de + 2).checked_add(usize::from(l)) else { return false };
+            if end > b.len() {
+                return false;
+            }
+            end
+        }
+        _ => return false,
+    };
+    next_end == b.len()
+        || (b.get(next_end).is_some_and(|&t| t <= ce::TAG_REF)
+            && b.get(next_end + 1).is_none_or(|&v| v < 0x80))
 }
 
-/// Fault-tolerant CE scalar scanner for `Value::Bytes` buffers rejected by
-/// strict [`ce::decode`] for reasons other than [`ce::Error::DepthLimit`]
-/// (trailing bytes, truncated containers, non-canonical varints, duplicate
-/// map keys, leading junk).
+/// Fault-tolerant per-offset CE scalar scanner for `Value::Bytes` buffers
+/// rejected by strict [`ce::decode`] for reasons other than
+/// [`ce::Error::DepthLimit`].
 ///
-/// Work is linear in `b.len()` per nesting level (bounded by
-/// [`ce::MAX_DEPTH`]), and container counts never trigger preallocation.
-/// Reaching [`ce::MAX_DEPTH`] on real nested containers or nested bytes
-/// fails closed with [`too_deep`]. After resyncing past non-CE bytes at top
-/// level, 1-2 byte trivial scalars (`Bool`, empty `Str`/`Bytes`/`Ref`, and
-/// canonical 1-byte `Int`) are skipped so random binary payloads do not
-/// trigger false positives against unrelated credentials.
-fn scan_malformed_ce<F>(
-    b: &[u8],
-    base_depth: usize,
-    bytes_nesting: usize,
-    initial_resynced: bool,
-    f: &mut F,
-) -> Result<()>
+/// Any nested CE scalar inside lists, maps, or nested bytes appears verbatim
+/// as contiguous bytes in `b`, so probing every byte offset `0..b.len()`
+/// without recursion or resync heuristics catches tag-eating prefixes,
+/// truncated containers, duplicate or fake map keys, non-canonical varints,
+/// and arbitrarily deep malformed nesting.
+///
+/// Only scalars whose canonical CE encoding is at least
+/// [`MIN_TOLERANT_CE_LEN`] bytes are emitted. Total UTF-8/number validation
+/// and hashing work is bounded by [`WorkBudget`], failing closed with
+/// [`Error::Limit`].
+fn scan_malformed_bytes<F>(b: &[u8], f: &mut F) -> Result<()>
 where
-    F: FnMut(&Value) -> Result<()>,
+    F: FnMut(ScalarRef<'_>) -> Result<bool>,
 {
-    let start_depth = base_depth + 1;
-    let mut stack: Vec<MalformedFrame> = Vec::new();
-    let mut utf8 = Utf8Cache::new();
-    let mut pos = 0usize;
-    let mut resynced = initial_resynced;
-
-    while pos < b.len() {
-        if let Some(MalformedFrame::Map { expecting_key, .. }) = stack.last_mut()
-            && *expecting_key
-        {
-            if let Some((ks, ke)) = take_len_range(b, pos)
-                && utf8.is_valid(b, ks, ke)
-            {
-                *expecting_key = false;
-                pos = ke;
-                continue;
-            }
-            stack.clear();
-            resynced = true;
-        }
-
-        let tag = b[pos];
-        let next = pos + 1;
-        let cur_depth = start_depth + stack.len();
-
+    let mut budget = WorkBudget::for_len(b.len());
+    for i in 0..b.len() {
+        let tag = b[i];
+        let next = i + 1;
         match tag {
-            ce::TAG_NULL => {
-                pos = next;
-                finish_malformed_value(&mut stack);
-            }
-            ce::TAG_FALSE | ce::TAG_TRUE => {
-                if !resynced {
-                    f(&Value::Bool(tag == ce::TAG_TRUE))?;
-                }
-                pos = next;
-                finish_malformed_value(&mut stack);
-            }
             ce::TAG_INT => {
-                if let Some((n, used)) = decode_i64_relaxed(&b[next..]) {
-                    if !resynced || used >= 2 {
-                        f(&Value::Int(n))?;
+                if let Some((n, _)) = decode_i64_relaxed(&b[next..], &mut budget)? {
+                    let canon_len = 1 + canonical_varint_len(crate::varint::zigzag_encode(n));
+                    if canon_len >= MIN_TOLERANT_CE_LEN {
+                        budget.charge(HASH_FIXED_WORK + canon_len as u64)?;
+                        if f(ScalarRef::Int(n))? {
+                            return Ok(());
+                        }
                     }
-                    pos = next + used;
-                    finish_malformed_value(&mut stack);
-                } else {
-                    stack.clear();
-                    resynced = true;
-                    pos += 1;
                 }
             }
             ce::TAG_NUM => {
-                if let Some((ds, de)) = take_len_range(b, next)
-                    && ce::is_json_number_bytes(&b[ds..de])
-                    && let Ok(text) = std::str::from_utf8(&b[ds..de])
-                {
-                    f(&Value::Num(text.to_owned()))?;
-                    pos = de;
-                    finish_malformed_value(&mut stack);
-                } else {
-                    stack.clear();
-                    resynced = true;
-                    pos += 1;
+                if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    let len = de - ds;
+                    let canon_len = 1 + canonical_varint_len(len as u64) + len;
+                    if canon_len >= MIN_TOLERANT_CE_LEN {
+                        let max_scan = usize::try_from(budget.remaining().saturating_add(1)).unwrap_or(len).min(len);
+                        let (ok, inspected) = ce::check_json_number_bytes_bounded(&b[ds..de], max_scan);
+                        budget.charge(inspected as u64)?;
+                        if ok && let Ok(text) = std::str::from_utf8(&b[ds..de]) {
+                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            if f(ScalarRef::Num(text))? {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
             }
             ce::TAG_STR | ce::TAG_REF => {
-                if let Some((ds, de)) = take_len_range(b, next)
-                    && utf8.is_valid(b, ds, de)
-                    && let Ok(text) = std::str::from_utf8(&b[ds..de])
-                {
-                    if !resynced || !text.is_empty() {
-                        let v = if tag == ce::TAG_STR {
-                            Value::Str(text.to_owned())
+                if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    let len = de - ds;
+                    let canon_len = 1 + canonical_varint_len(len as u64) + len;
+                    if canon_len >= MIN_TOLERANT_CE_LEN
+                        && let Some(text) = checked_utf8(&b[ds..de], &mut budget)?
+                    {
+                        if tag == ce::TAG_STR {
+                            budget.charge(2 * HASH_FIXED_WORK + 2 * (len as u64))?;
+                            if f(ScalarRef::Str(text))? {
+                                return Ok(());
+                            }
                         } else {
-                            Value::Ref(text.to_owned())
-                        };
-                        f(&v)?;
+                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            if f(ScalarRef::Ref(text))? {
+                                return Ok(());
+                            }
+                        }
                     }
-                    pos = de;
-                    finish_malformed_value(&mut stack);
-                } else {
-                    stack.clear();
-                    resynced = true;
-                    pos += 1;
                 }
             }
             ce::TAG_BYTES => {
-                if let Some((ds, de)) = take_len_range(b, next) {
-                    let slice = &b[ds..de];
-                    if !resynced || !slice.is_empty() {
-                        f(&Value::Bytes(slice.to_vec()))?;
-                        if utf8.is_valid(b, ds, de)
-                            && let Ok(text) = std::str::from_utf8(slice)
-                        {
-                            f(&Value::Str(text.to_owned()))?;
+                if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    let len = de - ds;
+                    let canon_len = 1 + canonical_varint_len(len as u64) + len;
+                    if canon_len >= MIN_TOLERANT_CE_LEN {
+                        let slice = &b[ds..de];
+                        if large_bytes_boundary_plausible(b, i, de, len) {
+                            budget.charge(HASH_FIXED_WORK + len as u64)?;
+                            if f(ScalarRef::Bytes(slice))? {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(text) = checked_utf8(slice, &mut budget)? {
+                            budget.charge(2 * HASH_FIXED_WORK + 2 * (len as u64))?;
+                            if f(ScalarRef::Str(text))? {
+                                return Ok(());
+                            }
                         }
                     }
-                    if !slice.is_empty() && (!resynced || slice.len() > 2) {
-                        scan_nested_bytes(slice, cur_depth, bytes_nesting, stack.len(), resynced, f)?;
-                    }
-                    pos = de;
-                    finish_malformed_value(&mut stack);
-                } else {
-                    stack.clear();
-                    resynced = true;
-                    pos += 1;
                 }
             }
-            ce::TAG_LIST | ce::TAG_MAP => {
-                let is_map = tag == ce::TAG_MAP;
-                if let Some((count, used)) = decode_u64_relaxed(&b[next..]) {
-                    let after = next + used;
-                    if count == 0 {
-                        pos = after;
-                        finish_malformed_value(&mut stack);
-                    } else if after >= b.len() {
-                        pos = b.len();
-                    } else if cur_depth >= ce::MAX_DEPTH {
-                        let plausible = stack.len() >= 2
-                            || bytes_nesting >= 2
-                            || if is_map {
-                                starts_with_plausible_map_entry(b, after, &mut utf8)
-                            } else {
-                                starts_with_plausible_ce(b, after, &mut utf8)
-                            };
-                        if plausible {
-                            return Err(too_deep());
+            ce::TAG_MAP => {
+                // Also probe the first untagged key immediately after TAG_MAP + count
+                // when followed by a non-tag trailing byte (e.g. truncated map key + 0xFF).
+                if let Some((count, used)) = decode_u64_relaxed(&b[next..], &mut budget)?
+                    && count > 0
+                    && let Some((ks, ke)) = take_len_range(b, next + used, &mut budget)?
+                {
+                    let klen = ke - ks;
+                    let canon_len = 1 + canonical_varint_len(klen as u64) + klen;
+                    if canon_len >= MIN_TOLERANT_CE_LEN
+                        && ke < b.len()
+                        && b[ke] > ce::TAG_REF
+                        && let Some(text) = checked_utf8(&b[ks..ke], &mut budget)?
+                    {
+                        budget.charge(2 * HASH_FIXED_WORK + 2 * (klen as u64))?;
+                        if f(ScalarRef::Str(text))? {
+                            return Ok(());
                         }
-                        stack.clear();
-                        resynced = true;
-                        pos += 1;
-                    } else {
-                        let frame = if is_map {
-                            MalformedFrame::Map { remaining: count, expecting_key: true }
-                        } else {
-                            MalformedFrame::List { remaining: count }
-                        };
-                        stack.push(frame);
-                        pos = after;
                     }
-                } else {
-                    stack.clear();
-                    resynced = true;
-                    pos += 1;
                 }
             }
-            _ => {
-                stack.clear();
-                resynced = true;
-                pos += 1;
+            _ => {}
+        }
+
+        // Probe an untagged CE map-key string `varint(len) || utf8` at offset `i`
+        // when followed by EOF (truncated map) or a CE value tag (`0x00..=0x09`).
+        // Skip when `b[i - 1]` is TAG_STR or TAG_BYTES, because offset `i - 1`
+        // already checked and emitted the exact same `ScalarRef::Str` slice.
+        let already_emitted_as_str = i > 0 && matches!(b[i - 1], ce::TAG_STR | ce::TAG_BYTES);
+        if !already_emitted_as_str
+            && let Some((ks, ke)) = take_len_range(b, i, &mut budget)?
+        {
+            let klen = ke - ks;
+            let canon_len = 1 + canonical_varint_len(klen as u64) + klen;
+            if canon_len >= MIN_TOLERANT_CE_LEN
+                && (ke == b.len() || b[ke] <= ce::TAG_REF)
+                && let Some(text) = checked_utf8(&b[ks..ke], &mut budget)?
+            {
+                budget.charge(2 * HASH_FIXED_WORK + 2 * (klen as u64))?;
+                if f(ScalarRef::Str(text))? {
+                    return Ok(());
+                }
             }
         }
     }
     Ok(())
 }
 
-fn scan_nested_bytes<F>(
-    slice: &[u8],
-    cur_depth: usize,
-    bytes_nesting: usize,
-    stack_len: usize,
-    resynced: bool,
-    f: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&Value) -> Result<()>,
-{
-    match ce::decode(slice) {
-        Ok(inner) if cur_depth < ce::MAX_DEPTH => visit_scalars(&inner, true, cur_depth + 1, bytes_nesting + 1, f),
-        Ok(_) | Err(ce::Error::DepthLimit) => Err(too_deep()),
-        Err(_) => {
-            if cur_depth < ce::MAX_DEPTH {
-                scan_malformed_ce(slice, cur_depth, bytes_nesting + 1, resynced, f)
-            } else if bytes_nesting >= 2 || stack_len >= 2 || starts_with_plausible_ce(slice, 0, &mut Utf8Cache::new()) {
-                Err(too_deep())
-            } else {
-                Ok(())
-            }
-        }
-    }
-}
-
 /// Visits every scalar of `v`, which sits under `depth` levels. A list, a
-/// map, and bytes opened as `CE` are one level each, one budget of
-/// [`ce::MAX_DEPTH`] across the outer value and every value opened inside
-/// it: a scan never stops early, a value it cannot open to the end is an
-/// error.
+/// map, and bytes opened as canonical `CE` are one level each, sharing one
+/// budget of [`ce::MAX_DEPTH`] across the outer value and everything opened
+/// inside it. Map keys are visited as string scalars alongside map values.
 ///
-/// When `tolerant` is `false` (building a credential), `Value::Bytes` is
-/// opened only when it is one whole canonical CE value (`ce::decode`), so
-/// arbitrary binary targets cannot pollute credential digests with small
-/// incidental scalars. When `tolerant` is `true` (scanning writes or stored
-/// records against an existing credential), bytes rejected by `ce::decode`
-/// for reasons other than [`ce::Error::DepthLimit`] are passed through the
-/// bounded fault-tolerant CE scalar scanner (`scan_malformed_ce`).
-fn visit_scalars<F>(v: &Value, tolerant: bool, depth: usize, bytes_nesting: usize, f: &mut F) -> Result<()>
+/// Bytes rejected by strict [`ce::decode`] for reasons other than
+/// [`ce::Error::DepthLimit`] are passed to the bounded per-offset scanner
+/// [`scan_malformed_bytes`] for both credential construction and matching.
+/// The callback returns `Ok(true)` to signal an early match inside a single
+/// malformed buffer; the strict tree traversal still walks every branch so
+/// depth limits remain fail-closed.
+fn visit_scalars<F>(v: &Value, depth: usize, f: &mut F) -> Result<()>
 where
-    F: FnMut(&Value) -> Result<()>,
+    F: FnMut(ScalarRef<'_>) -> Result<bool>,
 {
     match v {
         Value::Null => {}
         Value::List(_) | Value::Map(_) if depth >= ce::MAX_DEPTH => return Err(too_deep()),
         Value::List(items) => {
             for i in items {
-                visit_scalars(i, tolerant, depth + 1, bytes_nesting, f)?;
+                visit_scalars(i, depth + 1, f)?;
             }
         }
         Value::Map(entries) => {
-            for (_, i) in entries {
-                visit_scalars(i, tolerant, depth + 1, bytes_nesting, f)?;
+            for (k, i) in entries {
+                let _ = f(ScalarRef::Str(k))?;
+                visit_scalars(i, depth + 1, f)?;
             }
         }
         Value::Bytes(b) => {
-            f(v)?;
+            let _ = f(ScalarRef::Bytes(b))?;
             // Bytes may be a text stored as raw UTF-8, whether or not they
             // also read as an encoded value: compared as that text as well.
             if let Ok(s) = std::str::from_utf8(b) {
-                f(&Value::Str(s.to_owned()))?;
+                let _ = f(ScalarRef::Str(s))?;
             }
             match ce::decode(b) {
                 Ok(inner) if depth < ce::MAX_DEPTH => {
-                    visit_scalars(&inner, tolerant, depth + 1, bytes_nesting + 1, f)?;
+                    visit_scalars(&inner, depth + 1, f)?;
                 }
                 Ok(_) | Err(ce::Error::DepthLimit) => return Err(too_deep()),
-                Err(_) if tolerant && !b.is_empty() => {
-                    scan_malformed_ce(b, depth, bytes_nesting, false, f)?;
+                Err(_) if !b.is_empty() => {
+                    scan_malformed_bytes(b, f)?;
                 }
                 Err(_) => {}
             }
         }
-        other => f(other)?,
+        Value::Bool(b) => {
+            let _ = f(ScalarRef::Bool(*b))?;
+        }
+        Value::Int(n) => {
+            let _ = f(ScalarRef::Int(*n))?;
+        }
+        Value::Num(s) => {
+            let _ = f(ScalarRef::Num(s))?;
+        }
+        Value::Str(s) => {
+            let _ = f(ScalarRef::Str(s))?;
+        }
+        Value::Ref(s) => {
+            let _ = f(ScalarRef::Ref(s))?;
+        }
     }
     Ok(())
 }
@@ -547,38 +546,107 @@ where
 ///
 /// [`Error::Invalid`] when a scalar does not encode; [`Error::Limit`] when
 /// the value nests, counting bytes opened as `CE`, deeper than
-/// [`ce::MAX_DEPTH`].
+/// [`ce::MAX_DEPTH`], or exceeds the malformed-bytes work budget.
 pub fn value_contents(v: &Value) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
-    visit_scalars(v, false, 0, 0, &mut |s| {
-        out.extend(scalar_contents(s)?);
-        Ok(())
+    visit_scalars(v, 0, &mut |s| {
+        push_scalar_contents(s, &mut out)?;
+        Ok(false)
     })?;
     Ok(out)
 }
 
-/// The searched contents of one scalar: `"v" || CE`, and for a string its
-/// normal form.
-fn scalar_contents(s: &Value) -> Result<Vec<Vec<u8>>> {
-    let mut out = Vec::with_capacity(2);
-    let mut c = b"v".to_vec();
-    c.extend_from_slice(&ce_bytes(s)?);
-    out.push(c);
-    if let Value::Str(t) = s {
-        let n = text::normalize(t);
-        if !n.is_empty() {
-            let mut c = b"n".to_vec();
-            c.extend_from_slice(n.as_bytes());
-            out.push(c);
+/// Appends the unsalted searched contents of one scalar: `"v" || CE`, and
+/// for a string its normal form.
+fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    let mut c = Vec::new();
+    c.push(b'v');
+    match s {
+        ScalarRef::Bool(false) => c.push(ce::TAG_FALSE),
+        ScalarRef::Bool(true) => c.push(ce::TAG_TRUE),
+        ScalarRef::Int(n) => {
+            c.push(ce::TAG_INT);
+            crate::varint::encode_i64(n, &mut c);
+        }
+        ScalarRef::Num(t) => {
+            if !ce::is_json_number_bytes(t.as_bytes()) {
+                return Err(bad("num is not a json number"));
+            }
+            c.push(ce::TAG_NUM);
+            crate::varint::encode_u64(t.len() as u64, &mut c);
+            c.extend_from_slice(t.as_bytes());
+        }
+        ScalarRef::Str(t) => {
+            c.push(ce::TAG_STR);
+            crate::varint::encode_u64(t.len() as u64, &mut c);
+            c.extend_from_slice(t.as_bytes());
+        }
+        ScalarRef::Bytes(b) => {
+            c.push(ce::TAG_BYTES);
+            crate::varint::encode_u64(b.len() as u64, &mut c);
+            c.extend_from_slice(b);
+        }
+        ScalarRef::Ref(t) => {
+            c.push(ce::TAG_REF);
+            crate::varint::encode_u64(t.len() as u64, &mut c);
+            c.extend_from_slice(t.as_bytes());
         }
     }
-    Ok(out)
+    out.push(c);
+    if let ScalarRef::Str(t) = s {
+        let n = text::normalize(t);
+        if !n.is_empty() {
+            let mut nc = Vec::with_capacity(1 + n.len());
+            nc.push(b'n');
+            nc.extend_from_slice(n.as_bytes());
+            out.push(nc);
+        }
+    }
+    Ok(())
 }
 
-fn nonce_content(n: &Nonce) -> Vec<u8> {
-    let mut c = b"k".to_vec();
-    c.extend_from_slice(n);
-    c
+fn nonce_digest(salt: &[u8; 32], n: &Nonce) -> Hash {
+    sha(&[DOMAIN_PURGE_SCAN, salt, b"k", n])
+}
+
+fn scalar_value_digest(salt: &[u8; 32], s: ScalarRef<'_>) -> Result<Hash> {
+    let mut vb = [0u8; 10];
+    let h = match s {
+        ScalarRef::Bool(false) => sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_FALSE]]),
+        ScalarRef::Bool(true) => sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_TRUE]]),
+        ScalarRef::Int(n) => {
+            let vl = write_u64_varint(crate::varint::zigzag_encode(n), &mut vb);
+            sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_INT], &vb[..vl]])
+        }
+        ScalarRef::Num(t) => {
+            if !ce::is_json_number_bytes(t.as_bytes()) {
+                return Err(bad("num is not a json number"));
+            }
+            let vl = write_u64_varint(t.len() as u64, &mut vb);
+            sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_NUM], &vb[..vl], t.as_bytes()])
+        }
+        ScalarRef::Str(t) => {
+            let vl = write_u64_varint(t.len() as u64, &mut vb);
+            sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_STR], &vb[..vl], t.as_bytes()])
+        }
+        ScalarRef::Bytes(b) => {
+            let vl = write_u64_varint(b.len() as u64, &mut vb);
+            sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_BYTES], &vb[..vl], b])
+        }
+        ScalarRef::Ref(t) => {
+            let vl = write_u64_varint(t.len() as u64, &mut vb);
+            sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_REF], &vb[..vl], t.as_bytes()])
+        }
+    };
+    Ok(h)
+}
+
+fn scalar_norm_digest(salt: &[u8; 32], text: &str) -> Option<Hash> {
+    let n = text::normalize(text);
+    if n.is_empty() {
+        return None;
+    }
+    Some(sha(&[DOMAIN_PURGE_SCAN, salt, b"n", n.as_bytes()]))
 }
 
 impl ScanCredential {
@@ -598,19 +666,32 @@ impl ScanCredential {
         };
         for rec in targets {
             for f in rec.fields.iter().filter(|f| fields.contains(&f.name)) {
-                for content in value_contents(&f.value)? {
-                    let d = c.digest(&content);
-                    c.digests.insert(d);
-                }
-                let d = c.digest(&nonce_content(&f.nonce));
-                c.digests.insert(d);
+                visit_scalars(&f.value, 0, &mut |s| {
+                    c.digests.insert(scalar_value_digest(&c.salt, s)?);
+                    if let ScalarRef::Str(t) = s
+                        && let Some(nd) = scalar_norm_digest(&c.salt, t)
+                    {
+                        c.digests.insert(nd);
+                    }
+                    Ok(false)
+                })?;
+                c.digests.insert(nonce_digest(&c.salt, &f.nonce));
             }
         }
         Ok(c)
     }
 
-    fn digest(&self, content: &[u8]) -> Hash {
-        sha(&[DOMAIN_PURGE_SCAN, &self.salt, content])
+    fn matches_scalar(&self, s: ScalarRef<'_>) -> Result<bool> {
+        if self.digests.contains(&scalar_value_digest(&self.salt, s)?) {
+            return Ok(true);
+        }
+        if let ScalarRef::Str(t) = s
+            && let Some(nd) = scalar_norm_digest(&self.salt, t)
+            && self.digests.contains(&nd)
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Whether any searched content of `v` is a target's.
@@ -620,11 +701,11 @@ impl ScanCredential {
     /// As [`value_contents`].
     pub fn hits_value(&self, v: &Value) -> Result<bool> {
         let mut hit = false;
-        visit_scalars(v, true, 0, 0, &mut |s| {
-            if !hit && scalar_contents(s)?.iter().any(|c| self.digests.contains(&self.digest(c))) {
+        visit_scalars(v, 0, &mut |s| {
+            if !hit && self.matches_scalar(s)? {
                 hit = true;
             }
-            Ok(())
+            Ok(hit)
         })?;
         Ok(hit)
     }
@@ -632,7 +713,7 @@ impl ScanCredential {
     /// Whether `n` is a target field's nonce.
     #[must_use]
     pub fn hits_nonce(&self, n: &Nonce) -> bool {
-        self.digests.contains(&self.digest(&nonce_content(n)))
+        self.digests.contains(&nonce_digest(&self.salt, n))
     }
 
     /// Whether the text `s` (a table name or a record id) is a target value.
@@ -641,13 +722,13 @@ impl ScanCredential {
     ///
     /// As [`value_contents`].
     pub fn hits_text(&self, s: &str) -> Result<bool> {
-        self.hits_value(&Value::Str(s.to_owned()))
+        self.matches_scalar(ScalarRef::Str(s))
     }
 
-    fn key_digest(&self, text: &str) -> Result<Hash> {
-        let mut c = b"v".to_vec();
-        c.extend_from_slice(&ce_bytes(&Value::Str(text.to_owned()))?);
-        Ok(self.digest(&c))
+    fn key_digest(&self, text: &str) -> Hash {
+        let mut vb = [0u8; 10];
+        let vl = write_u64_varint(text.len() as u64, &mut vb);
+        sha(&[DOMAIN_PURGE_SCAN, &self.salt, &[b'v', ce::TAG_STR], &vb[..vl], text.as_bytes()])
     }
 
     /// Records `text` (a table name or record id equal to a target value)
@@ -657,17 +738,17 @@ impl ScanCredential {
     ///
     /// As [`value_contents`].
     pub fn add_key(&mut self, text: &str) -> Result<()> {
-        let d = self.key_digest(text)?;
+        let d = self.key_digest(text);
         self.keys.insert(d);
         Ok(())
     }
 
     /// Whether string `s` in a record of `table` is a key position: the
     /// table is a system table and `s` is exactly a recorded key.
-    fn key_position(&self, table: &str, s: &Value) -> Result<bool> {
+    fn key_position(&self, table: &str, s: ScalarRef<'_>) -> bool {
         match s {
-            Value::Str(t) if table.starts_with('_') && !self.keys.is_empty() => Ok(self.keys.contains(&self.key_digest(t)?)),
-            _ => Ok(false),
+            ScalarRef::Str(t) if table.starts_with('_') && !self.keys.is_empty() => self.keys.contains(&self.key_digest(t)),
+            _ => false,
         }
     }
 
@@ -684,14 +765,11 @@ impl ScanCredential {
         for f in &rec.fields {
             let mut hit = self.hits_nonce(&f.nonce);
             if !hit {
-                visit_scalars(&f.value, true, 0, 0, &mut |s| {
-                    if !hit
-                        && !self.key_position(&rec.table, s)?
-                        && scalar_contents(s)?.iter().any(|c| self.digests.contains(&self.digest(c)))
-                    {
+                visit_scalars(&f.value, 0, &mut |s| {
+                    if !hit && !self.key_position(&rec.table, s) && self.matches_scalar(s)? {
                         hit = true;
                     }
-                    Ok(())
+                    Ok(hit)
                 })?;
             }
             if hit {
