@@ -1647,8 +1647,10 @@ impl<'a> StepRule<'a> {
     /// under, and a hold that a retraction in doubt may still release
     /// (versions under keys of different standing, a mark that cannot be
     /// read, or a valid retraction another open hold still hides) stays
-    /// open and keeps its targets from every other mask; a store judged
-    /// under `e8-step-10` is rebuilt cold.
+    /// open and keeps its targets from every other mask; a revealed claim
+    /// of any kind more than an hour after the step opens `claim-future`
+    /// (20) as one arriving in the open does; a store judged under
+    /// `e8-step-10` is rebuilt cold.
     /// Every other adoption and revert is still `rule-undecided` (an
     /// adoption case is not wired: fail closed; wiring it needs a later id;
     /// `j1_wiring_ci` locks the pair).
@@ -4555,9 +4557,9 @@ fn formal_purges(
 /// wrote that hash under that key and the stored record decodes as it, so
 /// the same hash named under another key first does not use it up. Every
 /// retraction read here, stamped or not and whether or not the hold it
-/// names is open yet, joins `reveal`. Returns `None` when nothing is
-/// revealed; else the step core's outcome and the row keys of the `purge`
-/// claims it read as arriving.
+/// names is open yet, joins `reveal`. A revealed claim of any kind more
+/// than an hour after the step is listed for `claim-future`. Returns
+/// `None` when nothing is revealed.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn judge_revealed(
     txn: &mut dyn BackendTxn,
@@ -4569,7 +4571,7 @@ fn judge_revealed(
     session: Hash,
     now: i64,
     reveal: &mut Reveal,
-) -> Result<Option<(j1_step::StepOutcome, BTreeMap<Hash, Key>)>> {
+) -> Result<Option<Revealed>> {
     let held = plan_held(&*txn, live)?;
     let leaves: BTreeMap<Hash, j1_state::HoldLeaf> = j1_state::hold_leaves(&*txn, &live.gate)?.into_iter().collect();
     let open: BTreeSet<Hash> = leaves
@@ -4587,6 +4589,9 @@ fn judge_revealed(
     // take no new stamp, but the holds they name are judged again with them.
     let mut stamped: Vec<(Hash, Hash, Hash, Record)> = Vec::new();
     let mut retracts: Vec<Record> = Vec::new();
+    // Revealed claims of any kind more than an hour after the step
+    // (`claim-future`), by `claim_id` and row id.
+    let mut future: Vec<(Hash, String)> = Vec::new();
     let mut seals = false;
     {
         let r: &dyn BackendRead = &*txn;
@@ -4619,12 +4624,16 @@ fn judge_revealed(
             found.push((seq, *h, t, i, object, rec));
         }
         found.sort_by_key(|f| (f.0, f.1));
+        let horizon = claim_future_horizon(now)?;
         for (_, h, t, i, object, rec) in found {
-            let retract = if t == systables::CLAIMS_TABLE {
-                SignedClaim::from_record(&rec).ok().and_then(|c| c.claim.retract_target().map(|target| (c, target)))
-            } else {
-                None
-            };
+            let claim = if t == systables::CLAIMS_TABLE { SignedClaim::from_record(&rec).ok() } else { None };
+            if let Some(c) = &claim
+                && c.claim.valid_ms > horizon
+                && let Ok(cid) = c.claim.id()
+            {
+                future.push((cid, i.clone()));
+            }
+            let retract = claim.and_then(|c| c.claim.retract_target().map(|target| (c, target)));
             if retract.is_some() {
                 retracts.push(rec.clone());
             }
@@ -4659,7 +4668,7 @@ fn judge_revealed(
             arriving.insert(c.claim.id()?, (row.table.clone(), row.id.clone()));
         }
     }
-    if rows.is_empty() && retracts.is_empty() {
+    if rows.is_empty() && retracts.is_empty() && future.is_empty() {
         return Ok(None);
     }
     // The step core reads a stamped retraction (one per claim) when the
@@ -4718,7 +4727,56 @@ fn judge_revealed(
     if !outcome.edits.is_empty() {
         live.gate = outcome.edits.write(txn, &live.gate)?;
     }
-    Ok(Some((outcome, arriving)))
+    Ok(Some(Revealed { outcome, arriving, future }))
+}
+
+/// What one reveal round ([`judge_revealed`]) judged.
+struct Revealed {
+    /// The step core's outcome on the revealed rows.
+    outcome: j1_step::StepOutcome,
+    /// Row keys of the `purge` claims it read as arriving.
+    arriving: BTreeMap<Hash, Key>,
+    /// Revealed claims more than an hour after the step, by `claim_id` and
+    /// row id.
+    future: Vec<(Hash, String)>,
+}
+
+/// `claim-future` (20) for each claim in `future` that a reveal round read
+/// in full, as [`e8_judge`] opens it for a claim arriving in the open, under
+/// the step's `session`, unless a `claim-future` 20 of that row is open
+/// already. It closes as such a 20 does ([`e8_settle`]): when the claim is
+/// gone or the time has caught up.
+fn raise_revealed_future(txn: &mut dyn BackendTxn, live: &mut Live, ed: &mut Edits, session: Hash, future: &[(Hash, String)], now: i64) -> Result<()> {
+    for (cid, row) in future {
+        let mut open = false;
+        for p in live.open.values().filter(|p| p.kind == PendingKind::GuardRejected) {
+            if claim_future_target(p)?.as_deref() == Some(row.as_str()) {
+                open = true;
+                break;
+            }
+        }
+        if open {
+            continue;
+        }
+        let reason = guard::ReasonInstance::new("claim-future", Some(systables::CLAIMS_TABLE), None, Some(row.as_str()))?;
+        let reason_key = reason.key()?;
+        let record = EventRecord {
+            report: Hash::ZERO,
+            event: guard::authorization::Event {
+                subject: *cid,
+                verdict: guard::Verdict::Reject,
+                reasons: vec![(reason, guard::Severity::Reject)],
+                impacts: Vec::new(),
+                signers: guard::authorization::StepSigners::default(),
+                anchor_extension: false,
+            },
+            header: None,
+            before: Vec::new(),
+            levels: None,
+        };
+        live.raise_j1(txn, ed, j1_pending::Object::GuardRejected { session, reason_key }, vec![record.encode()?], now)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the J1 step
@@ -7116,10 +7174,11 @@ fn replay_commit(
             if rounds > MAX_REVEAL_ROUNDS {
                 return Err(corrupt("released purge holds keep revealing one another"));
             }
-            let Some((outcome, arriving)) = judge_revealed(txn, live, &view, &new_db, &released, policy, session, now, &mut reveal)? else { break };
-            raise_bad_signatures(txn, live, &mut ed, &outcome, now)?;
-            let arrived: Vec<OpenHold> = outcome.evidence.holds().values().cloned().collect();
-            released = formal_purges(txn, live, &mut ed, &mut step, &arrived, &arriving, &reveal, PurgePhase::Plan, now)?;
+            let Some(round) = judge_revealed(txn, live, &view, &new_db, &released, policy, session, now, &mut reveal)? else { break };
+            raise_bad_signatures(txn, live, &mut ed, &round.outcome, now)?;
+            raise_revealed_future(txn, live, &mut ed, session, &round.future, now)?;
+            let arrived: Vec<OpenHold> = round.outcome.evidence.holds().values().cloned().collect();
+            released = formal_purges(txn, live, &mut ed, &mut step, &arrived, &round.arriving, &reveal, PurgePhase::Plan, now)?;
         }
         formal_purges(txn, live, &mut ed, &mut step, &[], &BTreeMap::new(), &reveal, PurgePhase::Apply, now)?;
     } else if let Some(recognize) = opts.purge {

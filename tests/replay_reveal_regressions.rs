@@ -788,6 +788,97 @@ fn a_purge_whose_valid_retraction_is_still_hidden_masks_nothing() {
     assert_eq!(why.iter().filter(|w| **w == "retract-in-doubt").count(), 2, "{why:?}");
 }
 
+// ---------------------------------------------------------------- a revert marker that cannot be read
+
+/// A `_reverts` marker in force is masked by the owner's purge, so the
+/// sessions it reverts cannot be read. The owner's retraction of a later
+/// purge, in a session of its own, then arrives with the purge's target:
+/// the purge is neither released nor masked, it stays open.
+#[cfg(unix)]
+#[test]
+fn a_masked_revert_marker_leaves_a_retracted_purge_open() {
+    let x = secret();
+    let p = owner_purge(&x, "mm-p");
+    let rp = retract_of(id(&p), "mm-rp");
+    let bad = ci_common::record("notes", "x", vec![("body", Value::Str("a\u{fffd}b".to_owned()))]);
+    let good = ci_common::record("notes", "x", vec![("body", Value::Str("ab".to_owned()))]);
+    let mut work = hdr("ann", "mm-w", &[("notes".to_owned(), "x".to_owned())], &[], None);
+    work.scope = None;
+    let w = work.id().expect("id");
+    let base = || {
+        let mut line = Line::new(&[edit(at("notes", "x", std::slice::from_ref(&bad)))]);
+        line.push_confirmed("A", "G", T0 + 1, &[edit(header_file(&work)), edit(at("notes", "x", std::slice::from_ref(&good)))], 8);
+        line
+    };
+    let (edits, marker) = {
+        let plain = base();
+        let mut local = MemBackend::new(replay::engine_config(UUID, genesis())).expect("backend");
+        let mut src = plain.g.clone();
+        replay::load_git(&mut local, &mut src, &plain.fake_hex("A"), &replay::formal_options(1)).expect("replay");
+        let (p, edits) = landed_as_git(&mut local, w);
+        let m = Revert { session: w, by_session: p.report.session, reason: "mistake".to_owned() };
+        (edits, record_at(&local, &(systables::REVERTS_TABLE.to_owned(), m.id().expect("id").to_hex())))
+    };
+    let mask = purge_of(&[(systables::REVERTS_TABLE, marker.id.as_str(), hash_of(&marker))], "owner", Some(OWN), "mm-m");
+    let mut line = base();
+    line.push("R", "A", T0 + 300, &edits);
+    claims_step(&mut line, "M", "R", T0 + 310, &[&mask], 300);
+    claims_step(&mut line, "P", "M", T0 + 320, &[&p], 310);
+    claims_and_notes(&mut line, "RX", "P", T0 + 330, &[&rp], "n", std::slice::from_ref(&x), 320);
+    let mut b = mem();
+    to(&mut b, &line, "P");
+    assert_eq!(repr_in(&b, &hash_of(&marker)), Some(Repr::Masked), "the marker is masked");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open));
+    let rep = to(&mut b, &line, "RX");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open), "neither released nor masked");
+    assert!(rep.steps[0].held.iter().any(|(_, why)| why == "retract-in-doubt"), "{:?}", rep.steps[0].held);
+}
+
+// ---------------------------------------------------------------- claim-future revealed
+
+/// A claim by the owner whose `valid_ms` is a day after the step, signed.
+fn future_claim(kind: &str, tag: &str) -> SignedClaim {
+    let retract = kind == "retract";
+    let target = Hash(sha256(format!("fc-target/{tag}").as_bytes()));
+    ci_common::signed_claim(
+        Claim {
+            kind: kind.to_owned(),
+            subject: if retract { Subject::Claim(target) } else { Subject::Change(target) },
+            actor: "owner".to_owned(),
+            valid_ms: (T0 + 86_400) * 1000,
+            body: vec![("reason".to_owned(), Value::Str("wrong".into()))],
+            session: session_of(tag),
+            supersedes: retract.then_some(target),
+        },
+        OWN,
+    )
+}
+
+/// Claims more than an hour in the future that arrive hidden by an outer
+/// hold (a stamped kind and one without a stamp) open `claim-future` (20)
+/// in the step that reveals them, as they would have on arriving in the
+/// open.
+#[test]
+fn a_revealed_claim_from_the_future_opens_claim_future() {
+    let stamped = future_claim("retract", "fc-r");
+    let plain = future_claim("review", "fc-v");
+    let (row_s, row_p) = (claim_record(&stamped), claim_record(&plain));
+    let o = purge_of(&[("_claims", row_s.id.as_str(), hash_of(&row_s)), ("_claims", row_p.id.as_str(), hash_of(&row_p))], "owner", None, "fc-o");
+    let mut line = Line::new(&[]);
+    claims_step(&mut line, "O", "G", T0 + 10, &[&o], 1100);
+    claims_step(&mut line, "F", "O", T0 + 20, &[&stamped, &plain], 1105);
+    claims_step(&mut line, "RO", "F", T0 + 30, &[&retract_of(id(&o), "fc-ro")], 1110);
+    let rejected = PendingKind::GuardRejected;
+    let mut b = mem();
+    to(&mut b, &line, "F");
+    let count = |b: &MemBackend| replay::open_pending(&*b.snapshot().expect("s")).expect("open").iter().filter(|p| p.kind == rejected).count();
+    assert_eq!(count(&b), 0, "hidden on arrival: nothing judged");
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(count(&b), 2, "one claim-future each");
+}
+
 // ---------------------------------------------------------------- erase scan of raw text bytes
 
 /// A string erase target is also found in a field that stores the same text
