@@ -1,0 +1,3 @@
+test-only fixture. no production key.
+genesis 9aa765dccb19105dac53a142b97f93c48382be54adcc21175b13ca5e2ef43bb0
+min-anchor 1:cc0eff76b15539e797551187b70b955deec833ce8fa02f9750142631ba8451f9

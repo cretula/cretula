@@ -22,6 +22,7 @@ include = [
     "/CONTRIBUTING.md",
     "/CHANGELOG.md",
     "/VERIFYING.md",
+    "/docs/EVALUATION.md",
     "/docs/security/**",
 ]
 
