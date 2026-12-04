@@ -736,22 +736,47 @@ fn read_bounded(path: &str, max: usize) -> Result<Vec<u8>, ReadError> {
 
 /// `O_NONBLOCK`: opening a FIFO with no writer returns at once instead of
 /// waiting. A regular file reads the same either way. The value differs
-/// between systems and between Linux architectures, so it is set only where
-/// it is confirmed: macOS (`0x0004`) and Linux on x86-64 and AArch64, which
-/// use the generic `0o4000`. Elsewhere the open is the plain one, after the
-/// path check of [`read_bounded`].
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+/// between systems and between Linux architectures (on SPARC Linux `0o4000`
+/// is `O_EXCL`), so it is set only where it is confirmed: Linux on x86,
+/// x86-64, ARM, AArch64, and RISC-V, which use the generic `0o4000`, and
+/// macOS and the BSDs (`0x0004`). Elsewhere the flag is not set and the
+/// open is the plain one, after the path check of [`read_bounded`]: a FIFO
+/// put at the path between that check and the open can still hold it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+))]
 const O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+const O_NONBLOCK: i32 = 0x0004;
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+    ),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
 fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }

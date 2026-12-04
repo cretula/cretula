@@ -6,7 +6,7 @@ The byte format is not yet frozen. This page is evaluation only. Do not store pr
 
 `cretula-verify` can check one formal data pack offline. The check does not open a database, call Git, or use the network. You obtain the trust bundle, the genesis id, the lowest anchor, the release profile, and the required list from the publisher, apart from the pack. When those come from the same place as the pack, a pass only says the pack agrees with that place.
 
-The lowest anchor is required. Offline verification knows only the revocations in the trust bundle it was given. Compare the printed anchor head, release seal id, and pack hash with what the publisher currently announces; the release sequence alone does not tell two seals of one sequence apart. `release-head` is the newest release in the trust bundle, and `superseded: yes` says the pack is older than it.
+The lowest anchor is required. Offline verification knows only the revocations in the trust bundle it was given. Compare the printed anchor head, release seal id, and pack hash with what the publisher currently announces.
 
 The first time you accept a publisher's keys, that step is trust on first use. After that, rely on key continuity.
 
