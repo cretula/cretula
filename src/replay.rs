@@ -1223,6 +1223,14 @@ pub trait PurgeFacts {
     fn retracts(&self, r: &dyn BackendRead, purge: &Hash) -> Vec<RetractFact>;
     /// Sessions `_reverts` names at the end of the step.
     fn reverted(&self, r: &dyn BackendRead) -> BTreeSet<Hash>;
+    /// `Some` when a `_reverts` mark in force cannot be read: the sessions
+    /// the readable marks revert. A `purge` that a retraction may still
+    /// release then is kept open, not masked
+    /// ([`crate::evidence::retract_in_doubt`]). `None` by default.
+    fn reverts_unknown(&self, r: &dyn BackendRead) -> Option<BTreeSet<Hash>> {
+        let _ = r;
+        None
+    }
     /// This step's gate view.
     fn view(&self) -> &TrustView;
 }
@@ -1298,11 +1306,12 @@ impl MaskDecision for StepDecision<'_> {
         let arrived: Vec<OpenHold> = if before.is_empty() { vec![hold.clone()] } else { Vec::new() };
         let closed_ids: BTreeSet<Hash> = self.closed.borrow().keys().copied().collect();
         let failed = std::cell::Cell::new(false);
+        let retracts = self.facts.retracts(r, &hold.purge);
         let step = purge_step(
             &before,
             &arrived,
             &closed_ids,
-            &self.facts.retracts(r, &hold.purge),
+            &retracts,
             &self.facts.reverted(r),
             self.facts.view(),
             |h| {
@@ -1319,6 +1328,17 @@ impl MaskDecision for StepDecision<'_> {
             };
         };
         let keep = before.into_iter().next().unwrap_or(hold);
+        // A mark in force that cannot be read leaves a retraction's session
+        // in doubt: the purge it may release stays open, never masked.
+        if matches!(out.action, PurgeAction::Mask(_))
+            && let Some(known) = self.facts.reverts_unknown(r)
+            && crate::evidence::retract_in_doubt(&keep, &retracts, &known, self.facts.view())
+        {
+            self.open.borrow_mut().insert(out.purge, keep);
+            return MaskVerdict::Hold {
+                reason: RETRACT_IN_DOUBT.to_owned(),
+            };
+        }
         let verdict = match out.action {
             PurgeAction::Release { by, .. } => {
                 self.closed.borrow_mut().insert(out.purge, by);
@@ -4253,35 +4273,59 @@ fn plan_held(r: &dyn BackendRead, live: &Live) -> Result<Held> {
     Ok(held)
 }
 
+/// The histories of row keys read in one pass, by key.
+type Histories = BTreeMap<Key, Vec<history::Version>>;
+
+/// The earliest sequence number at which main's chain wrote `h` under
+/// `(table, id)`.
+fn earliest(r: &dyn BackendRead, histories: &mut Histories, table: &str, id: &str, h: &Hash) -> Result<Option<u64>> {
+    let versions = match histories.entry((table.to_owned(), id.to_owned())) {
+        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::btree_map::Entry::Vacant(e) => e.insert(history::history(r, table, id)?),
+    };
+    Ok(versions.iter().filter(|v| v.version == Some(*h)).map(|v| v.seq).min())
+}
+
+/// The full record a hold names by `h`, with the earliest sequence number
+/// at which main's chain wrote it under its own table and id. A hold hides
+/// by hash, so the record counts under its own key whatever key the hold
+/// gives (`claimed`); a version main never wrote under its own key is not
+/// part of the replay. A stored version that does not decode is damage
+/// when main wrote it under `claimed`, and skipped otherwise.
+fn main_version(r: &dyn BackendRead, histories: &mut Histories, claimed: (&str, &str), h: &Hash) -> Result<Option<(u64, Record)>> {
+    let rec = match r.object(h)? {
+        Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => match Record::decode(&o.bytes) {
+            Ok(rec) => rec,
+            Err(_) if earliest(r, histories, claimed.0, claimed.1, h)?.is_some() => {
+                return Err(corrupt("a released hold names a record that does not decode"));
+            }
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(earliest(r, histories, &rec.table, &rec.id, h)?.map(|seq| (seq, rec)))
+}
+
 /// The open holds that a retraction still hidden by an open hold may
-/// release: a version main's chain wrote under the target's own key that
-/// decodes as the owner's retraction of an open hold, verifies under a key
-/// that may sign for the owner in the step-before view, is in a session
-/// not known reverted, and has no failed first stamp.
+/// release: a version main's chain wrote under its own key (whatever key
+/// the hiding hold gives) that decodes as the owner's retraction of an
+/// open hold, verifies under a key that may sign for the owner in the
+/// step-before view, is in a session not known reverted, and has no
+/// failed first stamp.
 fn hidden_retractions(r: &dyn BackendRead, gate: &Hash, leaves: &BTreeMap<Hash, j1_state::HoldLeaf>, reveal: &Reveal) -> Result<BTreeSet<Hash>> {
     let mut out = BTreeSet::new();
     let Some(view) = &reveal.view else { return Ok(out) };
     let open = |p: &Hash| leaves.get(p).is_some_and(|l| l.state == j1_state::HoldState::Open);
-    let mut histories: BTreeMap<(String, String), Vec<history::Version>> = BTreeMap::new();
+    let mut histories: Histories = BTreeMap::new();
     for leaf in leaves.values().filter(|l| l.state == j1_state::HoldState::Open) {
-        for (t, i, h) in &leaf.targets {
-            if t != systables::CLAIMS_TABLE {
-                continue;
-            }
-            let versions = match histories.entry((t.clone(), i.clone())) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(history::history(r, t, i)?),
-            };
-            if !versions.iter().any(|v| v.version == Some(*h)) {
-                continue;
-            }
+        for (_, _, h) in &leaf.targets {
             let Some(rec) = (match r.object(h)? {
                 Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => Record::decode(&o.bytes).ok(),
                 _ => None,
             }) else {
                 continue;
             };
-            if rec.table != *t || rec.id != *i {
+            if rec.table != systables::CLAIMS_TABLE || earliest(r, &mut histories, &rec.table, &rec.id, h)?.is_none() {
                 continue;
             }
             let Ok(c) = SignedClaim::from_record(&rec) else { continue };
@@ -4371,7 +4415,10 @@ fn formal_purges(
             let (retracts, unsure) = reveal.judge(&*txn, &live.gate, &ids)?;
             doubt = unsure;
             let r: &dyn BackendRead = &*txn;
-            Some(purge_step(&open, &arrived, &closed, &retracts, &reveal.reverted, view, |h| {
+            // `retracts` are the ones `reveal` judged to count, reverted
+            // sessions left out there: one place decides.
+            let none = BTreeSet::new();
+            Some(purge_step(&open, &arrived, &closed, &retracts, &none, view, |h| {
                 target_state(r, h).unwrap_or_else(|_| {
                     unreadable.borrow_mut().insert(*h);
                     TargetState::Other
@@ -4553,9 +4600,10 @@ fn formal_purges(
 /// on the head. The version a released hold names is judged whether or
 /// not the head still holds it, so a later deletion or replacement never
 /// drops it, and no step ends with a released hold whose targets wait to
-/// be judged. A named `(table, id, hash)` counts only once main's chain
-/// wrote that hash under that key and the stored record decodes as it, so
-/// the same hash named under another key first does not use it up. Every
+/// be judged. Holds hide by hash, so a named hash is judged under the key
+/// of the record it stores, whatever key the hold gives, and only once
+/// main's chain wrote it under that key ([`main_version`]); a hash is used
+/// up only then. Every
 /// retraction read here, stamped or not and whether or not the hold it
 /// names is open yet, joins `reveal`. A revealed claim of any kind more
 /// than an hour after the step is listed for `claim-future`. Returns
@@ -4597,31 +4645,19 @@ fn judge_revealed(
         let r: &dyn BackendRead = &*txn;
         // Only versions main's chain wrote are revealed, oldest first: a
         // stored object no commit of main names is not part of the replay.
-        let mut named: BTreeSet<(&String, &String, Hash)> = BTreeSet::new();
-        let mut histories: BTreeMap<(&String, &String), Vec<history::Version>> = BTreeMap::new();
-        let mut found: Vec<(u64, Hash, &String, &String, ObjectCode, Record)> = Vec::new();
+        let mut named: BTreeSet<Hash> = BTreeSet::new();
+        let mut histories: Histories = BTreeMap::new();
+        let mut found: Vec<(u64, Hash, String, String, ObjectCode, Record)> = Vec::new();
         for (t, i, h) in released {
-            let Some(object) = j1_step::object_of_table(t) else { continue };
-            if j1_step::MARK_TABLES.contains(&t.as_str()) || held.contains(h) || reveal.verified.contains(h) || !named.insert((t, i, *h)) {
+            if held.contains(h) || reveal.verified.contains(h) || !named.insert(*h) {
                 continue;
             }
-            let versions = match histories.entry((t, i)) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(history::history(r, t, i)?),
-            };
-            let Some(seq) = versions.iter().filter(|v| v.version == Some(*h)).map(|v| v.seq).min() else {
-                continue;
-            };
-            let rec = match r.object(h)? {
-                Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => {
-                    Record::decode(&o.bytes).map_err(|_| corrupt("a released hold names a record that does not decode"))?
-                }
-                _ => continue,
-            };
-            if rec.table != *t || rec.id != *i || !reveal.verified.insert(*h) {
+            let Some((seq, rec)) = main_version(r, &mut histories, (t.as_str(), i.as_str()), h)? else { continue };
+            let Some(object) = j1_step::object_of_table(&rec.table) else { continue };
+            if j1_step::MARK_TABLES.contains(&rec.table.as_str()) || !reveal.verified.insert(*h) {
                 continue;
             }
-            found.push((seq, *h, t, i, object, rec));
+            found.push((seq, *h, rec.table.clone(), rec.id.clone(), object, rec));
         }
         found.sort_by_key(|f| (f.0, f.1));
         let horizon = claim_future_horizon(now)?;
@@ -4652,8 +4688,8 @@ fn judge_revealed(
             seals |= t == systables::SEALS_TABLE;
             carried.insert(h);
             rows.push(guard::Row {
-                table: t.clone(),
-                id: i.clone(),
+                table: t,
+                id: i,
                 before: None,
                 after: Some(guard::Version::Full(rec)),
             });

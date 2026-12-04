@@ -941,6 +941,58 @@ fn masking_and_adoption_read_one_evidence() {
     assert_eq!(out.evidence.stamp(ObjectCode::Adopt, &id), s2.stamp(ObjectCode::Adopt, &id).as_ref());
 }
 
+/// The owner's purge of a stored target and its retraction arrive in one
+/// step. With every `_reverts` mark readable the retraction releases the
+/// purge. With a mark in force that is masked (its sessions unknown), the
+/// step's evidence says so and the decision keeps the purge open: it
+/// neither releases nor masks.
+#[test]
+fn an_unreadable_revert_mark_keeps_a_retracted_purge_open() {
+    let target = plain("notes", "n1", "secret", 81);
+    let th = target.hash().expect("hash");
+    let p = signed(purge(&[("notes", "n1", th)]), OWN);
+    let (prec, pr) = claim_row(&p, 82);
+    let mut c = claim("retract", Subject::Claim(cid(&p)), "owner", vec![kv("reason", Value::Str("wrong".into()))]);
+    c.supersedes = Some(cid(&p));
+    let (_, rr) = claim_row(&signed(c, OWN), 83);
+    let marker = rec_of(
+        &Revert {
+            session: h(0x91),
+            by_session: h(0x92),
+            reason: "mistake".into(),
+        },
+        84,
+    );
+    for masked_mark in [false, true] {
+        let mut s = store();
+        if masked_mark {
+            let mh = marker.hash().expect("hash");
+            let mut txn = s.b.begin(WriteClass::Normal, budget()).expect("begin");
+            let full = marker.encode().expect("encode");
+            txn.put_object(ObjKind::RECORD, &full).expect("put");
+            txn.mask_object(&mh, &cretula::record::mask_bytes(&full).expect("mask")).expect("masked");
+            let mut edits = j1_step::GateEdits::default();
+            edits.keep_mark("_reverts", &marker.id, &mh).expect("mark");
+            s.gate = edits.write(&mut *txn, &s.gate).expect("write");
+            let head = txn.head();
+            txn.commit(head, Durability::Full).expect("commit");
+            assert!(matches!(s.view().marks().values().next(), Some(Version::Masked(_))), "the mark in force reads as masked");
+        }
+        let out = s.run(&Step {
+            rows: vec![row(&target), pr.clone(), rr.clone()],
+            policy: Some(&Approve),
+            ..Step::default()
+        });
+        let facts = out.evidence.purge_facts().expect("trust");
+        let snap = s.b.snapshot().expect("snapshot");
+        match (masked_mark, StepDecision::new(&facts).decide_in(&*snap, &prec, &[th])) {
+            (false, MaskVerdict::Release { .. }) => {}
+            (true, MaskVerdict::Hold { reason }) => assert_eq!(reason, "retract-in-doubt"),
+            (m, v) => panic!("masked mark {m}: {v:?}"),
+        }
+    }
+}
+
 #[test]
 fn without_a_trust_view_nothing_counts_and_purges_hold() {
     let mut s = store();
