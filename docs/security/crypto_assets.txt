@@ -1,0 +1,15 @@
+# Machine-readable cryptographic inventory.
+# scripts/cbom.sh and docs/security/CRYPTO.md follow this file.
+# Fields are separated by |. Do not put | inside a field.
+# code is a signature-registry code, or - when the row is not one.
+# functions is one of verify, digest, other, or empty.
+# quantum_weak is yes or no. state is implemented or reserved.
+# Columns:
+# code|name|primitive|parameter_set|curve|padding|functions|purpose|location|quantum_weak|state|oid
+1|Ed25519|signature|Ed25519|Ed25519||verify|record and seal verification|src/evidence/sig.rs src/ed25519.rs|yes|implemented|1.3.101.112
+2|RSA-4096|signature|RSA-4096||pkcs1v15|verify|record and seal verification|src/evidence/sig.rs src/rsa.rs|yes|implemented|1.2.840.113549.1.1.13
+3|Ed25519 + ML-DSA composite|signature|reserved||||reserved composite signature|src/evidence/sig.rs|no|reserved|
+4|RSA-4096 + ML-DSA composite|signature|reserved||||reserved composite signature|src/evidence/sig.rs|no|reserved|
+-|SHA-256|hash|256|||digest|content addresses, commitments, and identifiers|src/hash/sha256.rs src/hashing.rs|no|implemented|2.16.840.1.101.3.4.2.1
+-|SHA-512|hash|512|||digest|RSA signature hash|src/hash/sha512.rs|no|implemented|2.16.840.1.101.3.4.2.3
+-|field-nonce|other|16-byte|||other|per-field commitment nonce|src/record.rs src/hashing.rs|no|implemented|
