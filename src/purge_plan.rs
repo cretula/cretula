@@ -1583,11 +1583,17 @@ pub(crate) fn nonce_leaks(hay: &[u8], nonce: &[u8; 16]) -> bool {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 15)];
     }
-    contains_bytes(hay, nonce) || contains_bytes(hay, &text)
+    contains_bytes(hay, nonce) || contains_ascii_case_insensitive(hay, &text)
 }
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ascii_case_insensitive(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && hay.len() >= needle.len()
+        && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn key_has(key: &Option<TargetKey>, needle: &[u8]) -> bool {

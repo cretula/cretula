@@ -1146,7 +1146,12 @@ mod cold {
         Ok(hit)
     }
 
-    fn verify_one(git: &mut Git, chain: &BTreeSet<Vec<u8>>, e: &TargetEdit) -> Result<Verified> {
+    fn verify_one(
+        git: &mut Git,
+        chain: &BTreeSet<Vec<u8>>,
+        e: &TargetEdit,
+        mut observed: Option<(&PreviewRequest, &mut ObservedOriginals)>,
+    ) -> Result<Verified> {
         let (commit, path) = match &e.replacement {
             Replacement::Block { commit, path, .. } | Replacement::BadFile { commit, path } => (commit, path),
         };
@@ -1176,6 +1181,10 @@ mod cold {
                 let parsed = dump::classify(text, &original).map_err(|_| invalid("a replaced block is not in a usable dump"))?;
                 let full = matching_full(&parsed.dump, &e.target)?
                     .ok_or_else(|| invalid("the file holds no live record of that version"))?;
+                let origs = originals(&full)?;
+                if let Some((req, obs)) = observed.as_mut() {
+                    obs.record_for(req, &e.target, &origs);
+                }
                 let masked_full = full.mask()?;
                 if masked_full.hash() != *record_hash {
                     return Err(invalid("a masked hash differs from its version"));
@@ -1201,7 +1210,7 @@ mod cold {
                     inserted: inserted.as_bytes().to_vec(),
                     removed,
                     masked_fields: Some(masked_full.fields),
-                    originals: originals(&full)?,
+                    originals: origs,
                     bad: false,
                 })
             }
@@ -1219,7 +1228,13 @@ mod cold {
                     Err(_) => None,
                 };
                 let (masked_fields, originals) = match full {
-                    Some(full) => (Some(full.mask()?.fields), originals(&full)?),
+                    Some(full) => {
+                        let origs = originals(&full)?;
+                        if let Some((req, obs)) = observed.as_mut() {
+                            obs.record_for(req, &e.target, &origs);
+                        }
+                        (Some(full.mask()?.fields), origs)
+                    }
                     None => (None, Vec::new()),
                 };
                 Ok(Verified {
@@ -1260,10 +1275,19 @@ mod cold {
     }
 
     fn verify(git: &mut Git, raw_chain: &[RawCommit], edits: &[TargetEdit]) -> Result<Vec<Verified>> {
+        verify_with(git, raw_chain, edits, None)
+    }
+
+    fn verify_with(
+        git: &mut Git,
+        raw_chain: &[RawCommit],
+        edits: &[TargetEdit],
+        mut observed: Option<(&PreviewRequest, &mut ObservedOriginals)>,
+    ) -> Result<Vec<Verified>> {
         let chain: BTreeSet<Vec<u8>> = raw_chain.iter().map(|c| c.oid.as_bytes().to_vec()).collect();
         let mut out = Vec::with_capacity(edits.len());
         for e in edits {
-            out.push(verify_one(git, &chain, e)?);
+            out.push(verify_one(git, &chain, e, observed.as_mut().map(|(r, o)| (*r, &mut **o)))?);
         }
         out.sort_by(|a, b| (a.commit.as_bytes(), &a.path, a.start).cmp(&(b.commit.as_bytes(), &b.path, b.start)));
         let mut files: BTreeMap<(Vec<u8>, Vec<u8>), Vec<&Verified>> = BTreeMap::new();
@@ -1738,7 +1762,7 @@ mod cold {
         req: &PreviewRequest,
         keeps: &BTreeSet<KeepLocation>,
     ) -> Result<CoveredGitPreview> {
-        let (verified, _) = covered(git, fixed, req, keeps)?;
+        let (verified, _) = covered(git, fixed, req, keeps, None)?;
         Ok(CoveredGitPreview { verified, keeps: keeps.clone() })
     }
 
@@ -1747,10 +1771,11 @@ mod cold {
         fixed: &FixedSource,
         req: &PreviewRequest,
         keeps: &BTreeSet<KeepLocation>,
+        observed: Option<&mut ObservedOriginals>,
     ) -> Result<(GitPreview, Vec<PurgeTarget>)> {
         let name = fixed.ref_name().ok_or(Error::Stale)?;
         fixed.check_ref(git, name)?;
-        let built = build_preview(git, fixed, req, Some(keeps))?;
+        let built = build_preview(git, fixed, req, Some(keeps), observed)?;
         fixed.check_ref(git, name)?;
         Ok(built)
     }
@@ -1910,11 +1935,15 @@ mod cold {
     /// value or nonce in any output; whatever [`locate`] returns. No plan
     /// and no replacement material come out of an error.
     pub fn preview(git: &mut Git, fixed: &FixedSource, req: &PreviewRequest) -> Result<GitPreview> {
-        build_preview(git, fixed, req, None).map(|(preview, _)| preview)
+        build_preview(git, fixed, req, None, None).map(|(preview, _)| preview)
     }
 
     fn build_preview(
-        git: &mut Git, fixed: &FixedSource, req: &PreviewRequest, keeps: Option<&BTreeSet<KeepLocation>>,
+        git: &mut Git,
+        fixed: &FixedSource,
+        req: &PreviewRequest,
+        keeps: Option<&BTreeSet<KeepLocation>>,
+        observed: Option<&mut ObservedOriginals>,
     ) -> Result<(GitPreview, Vec<PurgeTarget>)> {
         if req.targets.is_empty() {
             return Err(invalid("purge plan has no target"));
@@ -1942,7 +1971,7 @@ mod cold {
             return Err(invalid("a target has no replacement"));
         }
         let chain = pinned_chain(git, fixed)?;
-        let verified = verify(git, &chain, &req.edits)?;
+        let verified = verify_with(git, &chain, &req.edits, observed.map(|o| (req, o)))?;
         for v in &verified {
             let target = shape.targets.iter_mut().find(|t| same_key(&v.target, t))
                 .ok_or_else(|| invalid("a replacement names no target"))?;
@@ -2507,7 +2536,16 @@ mod cold {
         snapshot: &OsSnapshot, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>,
         req: &PurgeRequest,
     ) -> Result<GitPurgePreview> {
-        preview_git_at(snapshot, git, fixed, request, keeps, req, crate::guard::gate::local_clock()?).map_err(|e| withhold(e, request))
+        let now_ms = match crate::guard::gate::local_clock() {
+            Ok(now) => now,
+            Err(e) => {
+                let mut observed = ObservedOriginals::from_request(request);
+                observed.try_expand_from_git(git, fixed, request);
+                observed.try_expand_from_store(snapshot, request);
+                return Err(withhold(e, &observed));
+            }
+        };
+        preview_git_at(snapshot, git, fixed, request, keeps, req, now_ms)
     }
 
     raw_pub! {
@@ -2521,7 +2559,7 @@ mod cold {
         b: &dyn crate::storage::ReadStore, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>,
         req: &PurgeRequest, now_ms: i64,
     ) -> Result<GitPurgePreview> {
-        preview_git_at(b, git, fixed, request, keeps, req, now_ms).map_err(|e| withhold(e, request))
+        preview_git_at(b, git, fixed, request, keeps, req, now_ms)
     }
     }
 
@@ -2529,24 +2567,42 @@ mod cold {
         b: &dyn crate::storage::ReadStore, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>,
         req: &PurgeRequest, now_ms: i64,
     ) -> Result<GitPurgePreview> {
-        let mut bound = None;
-        let local = crate::trash::preview_local_bound(
-            b,
-            req,
-            now_ms,
-            Some(&mut |r: &dyn BackendRead, local_hash: Hash| {
-                if r.genesis_anchor() != Some(fixed.genesis()) {
-                    return Err(Error::Stale);
-                }
-                let store_uuid = r.store_uuid().ok_or(Error::Stale)?;
-                let plan = bound_preview(git, fixed, request, keeps, BoundLocal { store_uuid, plan_hash: local_hash, request: req })?;
-                let out = (plan.binding.plan_hash()?, plan.binding.encode()?.len());
-                bound = Some(plan);
-                Ok(out)
-            }),
-        )?;
-        let plan = bound.ok_or(Error::Stale)?;
-        Ok(GitPurgePreview { local, plan })
+        let mut observed = ObservedOriginals::from_request(request);
+        let result = (|| -> Result<GitPurgePreview> {
+            let mut bound = None;
+            let local = crate::trash::preview_local_bound(
+                b,
+                req,
+                now_ms,
+                Some(&mut |r: &dyn BackendRead, local_hash: Hash| {
+                    if r.genesis_anchor() != Some(fixed.genesis()) {
+                        return Err(Error::Stale);
+                    }
+                    let store_uuid = r.store_uuid().ok_or(Error::Stale)?;
+                    let plan = bound_preview(
+                        git,
+                        fixed,
+                        request,
+                        keeps,
+                        BoundLocal { store_uuid, plan_hash: local_hash, request: req },
+                        &mut observed,
+                    )?;
+                    let out = (plan.binding.plan_hash()?, plan.binding.encode()?.len());
+                    bound = Some(plan);
+                    Ok(out)
+                }),
+            )?;
+            let plan = bound.ok_or(Error::Stale)?;
+            Ok(GitPurgePreview { local, plan })
+        })();
+        match result {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                observed.try_expand_from_git(git, fixed, request);
+                observed.try_expand_from_store(b, request);
+                Err(withhold(e, &observed))
+            }
+        }
     }
 
     raw_pub! {
@@ -2563,30 +2619,233 @@ mod cold {
     pub fn preview_bound(
         git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>, local: BoundLocal<'_>,
     ) -> Result<BoundGitPlan> {
-        bound_preview(git, fixed, request, keeps, local).map_err(|e| withhold(e, request))
+        let mut observed = ObservedOriginals::from_request(request);
+        match bound_preview(git, fixed, request, keeps, local, &mut observed) {
+            Ok(plan) => Ok(plan),
+            Err(e) => {
+                observed.try_expand_from_git(git, fixed, request);
+                Err(withhold(e, &observed))
+            }
+        }
     }
     }
 
-    const WITHHELD: [&str; 2] = ["git-diagnostic-withheld: the diagnostic would echo a masked value or nonce", "withheld"];
+    struct ObservedOriginals {
+        fields: Vec<OriginalField>,
+        covered_targets: Vec<bool>,
+    }
+
+    impl ObservedOriginals {
+        fn from_request(request: &PreviewRequest) -> Self {
+            let mut fields = Vec::new();
+            let mut covered_targets = Vec::with_capacity(request.targets.len());
+            for t in &request.targets {
+                fields.extend(t.original.iter().cloned());
+                covered_targets.push(!t.original.is_empty());
+            }
+            Self { fields, covered_targets }
+        }
+
+        fn record_for(&mut self, request: &PreviewRequest, key: &TargetKey, origs: &[OriginalField]) {
+            self.fields.extend(origs.iter().cloned());
+            for (idx, t) in request.targets.iter().enumerate() {
+                if same_key(key, t) {
+                    self.covered_targets[idx] = true;
+                }
+            }
+        }
+
+        fn all_known(&self) -> bool {
+            self.covered_targets.iter().all(|&ok| ok)
+        }
+
+        fn try_expand_from_git(&mut self, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest) {
+            if self.all_known() {
+                return;
+            }
+            let Ok(raw_chain) = pinned_chain(git, fixed) else { return };
+            let chain: BTreeSet<Vec<u8>> = raw_chain.iter().map(|c| c.oid.as_bytes().to_vec()).collect();
+            for e in &request.edits {
+                let Some(idx) = request.targets.iter().position(|t| same_key(&e.target, t)) else { continue };
+                if self.covered_targets[idx] {
+                    continue;
+                }
+                let (commit, path, is_block) = match &e.replacement {
+                    Replacement::Block { commit, path, .. } => (commit, path, true),
+                    Replacement::BadFile { commit, path } => (commit, path, false),
+                };
+                if !chain.contains(commit.as_bytes()) {
+                    continue;
+                }
+                let Some(text) = std::str::from_utf8(path).ok().filter(|t| t.starts_with("db/") && !t.ends_with('/')) else {
+                    continue;
+                };
+                let Ok(Some(entry)) = git.path_entry(commit, text) else { continue };
+                let Ok(BlobRead::Bytes(bytes)) = git.read_blob(entry.mode, &entry.oid) else { continue };
+                let full = if is_block {
+                    dump::classify(text, &bytes).ok().and_then(|p| matching_full(&p.dump, &e.target).ok().flatten())
+                } else {
+                    vtx::parse_loose_bytes(&bytes).ok().and_then(|d| matching_full(&d, &e.target).ok().flatten())
+                };
+                if let Some(full) = full
+                    && let Ok(origs) = originals(&full)
+                {
+                    self.record_for(request, &e.target, &origs);
+                }
+            }
+        }
+
+        fn try_expand_from_store(&mut self, b: &dyn crate::storage::ReadStore, request: &PreviewRequest) {
+            if self.all_known() {
+                return;
+            }
+            let Ok(snap) = b.snapshot() else { return };
+            for (idx, t) in request.targets.iter().enumerate() {
+                if self.covered_targets[idx] {
+                    continue;
+                }
+                let Ok(Some(obj)) = snap.object(&t.record_hash) else { continue };
+                if obj.kind != crate::storage::ObjKind::RECORD {
+                    continue;
+                }
+                let Ok(full) = crate::record::Record::decode(&obj.bytes) else { continue };
+                if full.table == t.table
+                    && full.id == t.id
+                    && full.hash().ok() == Some(t.record_hash)
+                    && let Ok(origs) = originals(&full)
+                {
+                    self.fields.extend(origs);
+                    self.covered_targets[idx] = true;
+                }
+            }
+        }
+    }
+
+    const WITHHELD: [&str; 6] = [
+        "git-diagnostic-withheld: the diagnostic would echo a masked value or nonce",
+        "withheld",
+        "E0",
+        "E1",
+        "#",
+        "",
+    ];
+
+    /// Structured codes carrying no English prose words, used when a preview
+    /// fails before every target's originals could be expanded.
+    const STRUCTURED_SAFE: [&str; 4] = ["E0", "E1", "#", ""];
+
+    fn leaks_any(text: &str, fields: &[OriginalField]) -> bool {
+        fields.iter().any(|f| {
+            purge_plan::nonce_leaks(text.as_bytes(), &f.nonce) || contains_bytes(text.as_bytes(), &f.value)
+        })
+    }
+
+    fn same_class_safe(e: &Error, allow_prose: bool, fields: &[OriginalField]) -> Option<Error> {
+        let codes: &[&str] = if allow_prose { &WITHHELD } else { &STRUCTURED_SAFE };
+        let ok = |cand: Error| (!leaks_any(&cand.to_string(), fields)).then_some(cand);
+        match e {
+            Error::Invalid { .. } => codes.iter().find_map(|w| ok(invalid(w))),
+            Error::Io(io_e) => {
+                if allow_prose {
+                    ok(Error::Io(std::io::Error::from(io_e.kind())))
+                        .or_else(|| ok(Error::Io(std::io::Error::other(""))))
+                } else {
+                    ok(Error::Io(std::io::Error::other("")))
+                }
+            }
+            Error::Corrupt { .. } => {
+                let first = if allow_prose { ok(Error::Corrupt { page: None, what: "withheld" }) } else { None };
+                first.or_else(|| ok(Error::Corrupt { page: None, what: "" }))
+            }
+            Error::Tampered { .. } => {
+                let first = if allow_prose { ok(Error::Tampered { what: "withheld" }) } else { None };
+                first.or_else(|| ok(Error::Tampered { what: "" }))
+            }
+            Error::Busy { .. } => {
+                let first = if allow_prose { ok(Error::Busy { what: "withheld" }) } else { None };
+                first.or_else(|| ok(Error::Busy { what: "" }))
+            }
+            Error::NotRecoverable { .. } => {
+                let first = if allow_prose { ok(Error::NotRecoverable { reason: "withheld" }) } else { None };
+                first.or_else(|| ok(Error::NotRecoverable { reason: "" }))
+            }
+            Error::Limit { max, .. } => {
+                let first = if allow_prose { ok(Error::Limit { what: "withheld", max: *max }) } else { None };
+                first.or_else(|| ok(Error::Limit { what: "", max: 0 }))
+            }
+            Error::Parse { .. } => ok(Error::Parse { file: None, line: 0, msg: String::new() }),
+            _ => None,
+        }
+    }
+
+    fn fallback_safe(fields: &[OriginalField], codes: &[&str]) -> Error {
+        let ok = |cand: Error| (!leaks_any(&cand.to_string(), fields)).then_some(cand);
+        if let Some(found) = codes.iter().find_map(|w| ok(invalid(w))) {
+            return found;
+        }
+        for cand in [
+            Error::NotFound,
+            Error::Corrupt { page: None, what: "" },
+            Error::Tampered { what: "" },
+            Error::Busy { what: "" },
+            Error::Purged,
+            Error::Locked,
+            Error::Truncated,
+            Error::Limit { what: "", max: 0 },
+            Error::Io(std::io::Error::other("")),
+            Error::Parse { file: None, line: 0, msg: String::new() },
+            Error::Stale,
+        ] {
+            if let Some(found) = ok(cand) {
+                return found;
+            }
+        }
+        invalid("")
+    }
 
     /// An error of a Git purge preview whose text holds a target's
-    /// original value or nonce (in any of its verified forms) is replaced
-    /// by a fixed code that holds neither; a code that would itself match
-    /// gives way to the next. Every public preview entry returns through it.
-    fn withhold(e: Error, request: &PreviewRequest) -> Error {
-        let leaks = |text: &str| {
-            request.targets.iter().flat_map(|t| &t.original).any(|f| {
-                purge_plan::nonce_leaks(text.as_bytes(), &f.nonce) || contains_bytes(text.as_bytes(), &f.value)
-            })
-        };
-        if !leaks(&e.to_string()) {
-            return e;
+    /// original value or nonce (supplied by the caller or expanded from a
+    /// verified record) is replaced by a safe code of the same error class
+    /// that holds neither; every fallback candidate is re-checked against
+    /// the full set. When a preview fails before every target's originals
+    /// can be expanded, dynamic prose is withheld into a structured safe
+    /// code while preserving the error class.
+    fn withhold(e: Error, observed: &ObservedOriginals) -> Error {
+        if observed.all_known() {
+            if !leaks_any(&e.to_string(), &observed.fields) {
+                return e;
+            }
+            same_class_safe(&e, true, &observed.fields)
+                .unwrap_or_else(|| fallback_safe(&observed.fields, &WITHHELD))
+        } else {
+            if let Some(safe) = same_class_safe(&e, false, &observed.fields) {
+                return safe;
+            }
+            let has_dynamic_text = matches!(
+                e,
+                Error::Invalid { .. }
+                    | Error::Io(_)
+                    | Error::Corrupt { .. }
+                    | Error::Tampered { .. }
+                    | Error::Busy { .. }
+                    | Error::NotRecoverable { .. }
+                    | Error::Limit { .. }
+                    | Error::Parse { .. }
+            );
+            if !has_dynamic_text && !leaks_any(&e.to_string(), &observed.fields) {
+                return e;
+            }
+            fallback_safe(&observed.fields, &STRUCTURED_SAFE)
         }
-        WITHHELD.iter().find(|w| !leaks(&invalid(w).to_string())).map_or(Error::Stale, |w| invalid(w))
     }
 
     fn bound_preview(
-        git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>, local: BoundLocal<'_>,
+        git: &mut Git,
+        fixed: &FixedSource,
+        request: &PreviewRequest,
+        keeps: &BTreeSet<KeepLocation>,
+        local: BoundLocal<'_>,
+        observed: &mut ObservedOriginals,
     ) -> Result<BoundGitPlan> {
         stable_repo_identity()?;
         let ref_name = fixed.ref_name().ok_or(Error::Stale)?;
@@ -2601,7 +2860,7 @@ mod cold {
             return Err(invalid("the local and Git plans name different targets"));
         }
         let session = crate::session::Session::from_record(&local.request.header).and_then(|s| s.id()).map_err(safe_error)?;
-        let (verified, witnesses) = covered(git, fixed, request, keeps).map_err(safe_error)?;
+        let (verified, witnesses) = covered(git, fixed, request, keeps, Some(observed)).map_err(safe_error)?;
         let located = verified.located();
         let diagnostic = GitDiagnostic {
             class: located.class, cancelled: located.cancelled,

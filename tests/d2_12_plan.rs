@@ -1201,6 +1201,54 @@ fn a_vtx_hex_nonce_is_refused_in_each_published_comparison_field() {
 }
 
 #[test]
+fn an_uppercase_or_mixed_case_hex_nonce_is_refused_in_each_published_comparison_field() {
+    let lower: String = NONCE.iter().map(|b| format!("{b:02x}")).collect();
+    let upper: String = NONCE.iter().map(|b| format!("{b:02X}")).collect();
+    let mut flip = false;
+    let mixed: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                flip = !flip;
+                if flip { c.to_ascii_uppercase() } else { c }
+            } else {
+                c
+            }
+        })
+        .collect();
+    assert_ne!(upper, lower);
+    assert_ne!(mixed, lower);
+    assert_ne!(mixed, upper);
+
+    for (label, variant) in [("upper", upper.as_str()), ("mixed", mixed.as_str())] {
+        for (name, plant, both) in copies_out() {
+            let mut live = chain(1);
+            if both {
+                plant(&mut live[0], variant.as_bytes());
+            }
+            let mut rewritten = live.clone();
+            plant(&mut rewritten[0], variant.as_bytes());
+            let err = compare(&input(live, rewritten)).expect_err(&format!("{label} {name}"));
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(display.contains("echoed a masked nonce"), "{label} {name}: {display}");
+            assert!(!display.contains(variant), "{label} {name}: leaked in display");
+            assert!(!debug.contains(variant), "{label} {name}: leaked in debug");
+            assert!(!display.contains(&lower), "{label} {name}: leaked lower in display");
+        }
+
+        let mut inp = input(chain(1), chain(1));
+        inp.targets[0].id = variant.into();
+        let err = compare(&inp).expect_err(&format!("{label} target.id"));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("echoed a masked nonce"), "{label} id: {display}");
+        assert!(!display.contains(variant), "{label} id: leaked in display");
+        assert!(!debug.contains(variant), "{label} id: leaked in debug");
+    }
+}
+
+#[test]
 fn a_short_original_does_not_hit_fixed_fields_or_unemitted_text() {
     for byte in [0x0a_u8, 0x01, 0xff, 0x0b, 0x28] {
         let mut inp = input(chain(2), chain(2));

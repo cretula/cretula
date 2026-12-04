@@ -1423,3 +1423,325 @@ fn a_diagnostic_holding_a_target_value_is_withheld() {
     assert!(!e.to_string().contains(text), "{e}");
     assert!(e.to_string().contains("withheld"), "{e}");
 }
+
+/// When the caller omits `PreviewRequest.targets[].original`, the preview
+/// expands originals from the verified record; diagnostics returned after
+/// expansion (or before expansion when originals are still unknown) must
+/// never echo those record values and must keep the error classification.
+#[test]
+fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() {
+    require_git();
+
+    // Case 1: failure inside `covered` after `check_target` expands originals;
+    // `safe_error` turns it into "... trusted source could not be verified".
+    {
+        let secret = "trusted source";
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
+        let path = "db/note/a.vtx";
+        let copy_path = "db/note/b.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-covered");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        files.insert(copy_path.into(), b"unparsed copy containing trusted source\n".to_vec());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("uncovered copy must fail");
+        };
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {debug}");
+        assert!(!display.contains(secret), "leaked record original in display: {display}");
+        assert!(!debug.contains(secret), "leaked record original in debug: {debug}");
+    }
+
+    // Case 2: failure in `bound_preview` after `covered` succeeds
+    // (`OFFLINE_FILENAME` collides and another field holds "output name").
+    {
+        let secret = "output name";
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("file", NONCE_X, Value::Str(OFFLINE_FILENAME.to_owned())),
+                ("note", NONCE_Y, Value::Str(secret.to_owned())),
+            ],
+        );
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-output-name");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("output name collision must fail");
+        };
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {debug}");
+        assert!(!display.contains(secret), "leaked expanded original in display: {display}");
+        assert!(!debug.contains(secret), "leaked expanded original in debug: {debug}");
+        assert!(!display.contains(OFFLINE_FILENAME), "leaked filename in display: {display}");
+    }
+
+    // Case 3: failure before `covered` (mismatched local/Git targets) with
+    // empty `original`, both when the record is reachable and when edits are
+    // absent so originals remain unknown.
+    {
+        let secret = "different targets";
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-pre-expand");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let local = local_request(&ry);
+
+        for (label, edits) in [
+            ("reachable-record", vec![block_edit(&pin, path, &file, &rx)]),
+            ("unknown-originals", Vec::new()),
+        ] {
+            let preview = PreviewRequest {
+                targets: vec![target_of(&rx, Vec::new())],
+                interactions: vec![],
+                edits,
+                max_replays: 8,
+            };
+            let Err(err) = preview_bound(
+                &mut git,
+                &fixed,
+                &preview,
+                &BTreeSet::new(),
+                BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+            ) else {
+                panic!("{label}: expected error");
+            };
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(matches!(err, Error::Invalid { .. }), "{label} classification changed: {debug}");
+            assert!(!display.contains(secret), "{label} leaked in display: {display}");
+            assert!(!debug.contains(secret), "{label} leaked in debug: {debug}");
+        }
+    }
+
+    // Case 4: formal fixture entry (`preview_purge_git_fixture`) with empty
+    // `original` also withholds record-expanded values on error.
+    {
+        let c = Case::new("empty-orig-formal");
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        let mut preview = c.preview.clone();
+        preview.targets[0].original.clear();
+        // Force a target mismatch against a different local request.
+        let other_req = pf::request(&snap, &git_other(), "purger", "other");
+        let Err(err) = preview_purge_git_fixture(&snap, &mut git, &c.fixed, &preview, &BTreeSet::new(), &other_req, pf::NOW) else {
+            panic!("target mismatch must fail");
+        };
+        let display = err.to_string();
+        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {err:?}");
+        assert!(!display.contains(pf::SECRET), "leaked secret: {display}");
+    }
+}
+
+/// When every default placeholder text collides with target values (e.g.
+/// "the", "withheld", "base"), `withhold` must neither leak any target value
+/// nor blindly fall back to `Error::Stale`.
+#[test]
+fn colliding_withheld_placeholders_never_leak_or_fall_back_to_stale() {
+    require_git();
+    let nonce_a: [u8; 16] = *b"nonce-a-collide1";
+    let nonce_b: [u8; 16] = *b"nonce-b-collide2";
+    let words = ["the", "withheld", "base", "different targets"];
+
+    let rx = rec_with_nonce(
+        "note",
+        "x",
+        vec![
+            ("f1", NONCE_X, Value::Str(words[0].to_owned())),
+            ("f2", NONCE_Y, Value::Str(words[1].to_owned())),
+            ("f3", nonce_a, Value::Str(words[2].to_owned())),
+            ("f4", nonce_b, Value::Str(words[3].to_owned())),
+        ],
+    );
+    let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+    let path = "db/note/a.vtx";
+    let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+    let repo = TempRepo::new("placeholder-collide");
+    let mut files = BTreeMap::new();
+    files.insert("trust/anchor.vtx".into(), anchor_bytes());
+    files.insert(path.into(), file.clone());
+    let pin = repo.commit_tree(&[], &files, T0, "c0");
+    let mut git = repo.open();
+    let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+    let local = local_request(&ry);
+
+    let explicit = vec![
+        OriginalField { name: "f1".into(), value: words[0].as_bytes().to_vec(), nonce: NONCE_X },
+        OriginalField { name: "f2".into(), value: words[1].as_bytes().to_vec(), nonce: NONCE_Y },
+        OriginalField { name: "f3".into(), value: words[2].as_bytes().to_vec(), nonce: nonce_a },
+        OriginalField { name: "f4".into(), value: words[3].as_bytes().to_vec(), nonce: nonce_b },
+    ];
+
+    for (label, orig) in [("explicit", explicit), ("expanded", Vec::new())] {
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, orig)],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("{label}: expected error");
+        };
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(matches!(err, Error::Invalid { .. }), "{label}: fell back to wrong variant {debug}");
+        for w in words {
+            assert!(!display.contains(w), "{label}: leaked {w:?} in display: {display}");
+            assert!(!debug.contains(w), "{label}: leaked {w:?} in debug: {debug}");
+        }
+    }
+
+    // Even when a target value also collides with the "invalid" display prefix,
+    // every fallback candidate must be re-checked and must not leak any value.
+    let nonce_c: [u8; 16] = *b"nonce-c-collide3";
+    let all_words = ["the", "withheld", "base", "different targets", "invalid"];
+    let rx2 = rec_with_nonce(
+        "note",
+        "x2",
+        vec![
+            ("f1", NONCE_X, Value::Str(all_words[0].to_owned())),
+            ("f2", NONCE_Y, Value::Str(all_words[1].to_owned())),
+            ("f3", nonce_a, Value::Str(all_words[2].to_owned())),
+            ("f4", nonce_b, Value::Str(all_words[3].to_owned())),
+            ("f5", nonce_c, Value::Str(all_words[4].to_owned())),
+        ],
+    );
+    let file2 = dump_bytes("note", "a", std::slice::from_ref(&rx2));
+    let mut files2 = BTreeMap::new();
+    files2.insert("trust/anchor.vtx".into(), anchor_bytes());
+    files2.insert(path.into(), file2.clone());
+    let pin2 = repo.commit_tree(&[], &files2, T0 + 1, "c1");
+    let fixed2 = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 101) * 1000).expect("pin2");
+    let preview2 = PreviewRequest {
+        targets: vec![target_of(&rx2, Vec::new())],
+        interactions: vec![],
+        edits: vec![block_edit(&pin2, path, &file2, &rx2)],
+        max_replays: 8,
+    };
+    let Err(err2) = preview_bound(
+        &mut git,
+        &fixed2,
+        &preview2,
+        &BTreeSet::new(),
+        BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+    ) else {
+        panic!("all-prefix-collision: expected error");
+    };
+    let display2 = err2.to_string();
+    for w in all_words {
+        assert!(!display2.contains(w), "all-prefix-collision: leaked {w:?} in display: {display2}");
+    }
+}
+
+/// Uppercase and mixed-case hex encodings of a target field nonce must be
+/// treated as nonce leaks in Git previews and never echoed in diagnostics.
+#[test]
+fn an_uppercase_or_mixed_hex_nonce_in_git_preview_is_refused_and_withheld() {
+    require_git();
+    let lower: String = NONCE_X.iter().map(|b| format!("{b:02x}")).collect();
+    let upper: String = NONCE_X.iter().map(|b| format!("{b:02X}")).collect();
+    let mut flip = false;
+    let mixed: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                flip = !flip;
+                if flip { c.to_ascii_uppercase() } else { c }
+            } else {
+                c
+            }
+        })
+        .collect();
+    assert_ne!(upper, lower);
+    assert_ne!(mixed, lower);
+    assert_ne!(mixed, upper);
+
+    for (label, variant) in [("upper", upper.as_str()), ("mixed", mixed.as_str())] {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str("clean value".to_owned()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new(&format!("nonce-hex-{label}"));
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let ref_name = format!("refs/heads/tag-{variant}");
+        repo.git(&["update-ref", &ref_name, &pin.to_hex()]);
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, &ref_name, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("{label} hex nonce in ref must be refused");
+        };
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains(variant), "{label}: leaked in display: {display}");
+        assert!(!debug.contains(variant), "{label}: leaked in debug: {debug}");
+        assert!(!display.contains(&lower), "{label}: leaked lower in display: {display}");
+    }
+}
