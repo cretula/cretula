@@ -858,25 +858,29 @@ fn a_store_of_e8_step_9_is_rebuilt_from_git() {
         pre.extend_from_slice(rule);
         Hash(sha256(&pre))
     };
-    assert_eq!(digest(b"e8-step-10"), replay::formal_config_digest(), "the digest of the rule in force");
-    let old = digest(b"e8-step-9");
-    assert_ne!(old, replay::formal_config_digest());
+    assert_eq!(digest(b"e8-step-11"), replay::formal_config_digest(), "the digest of the rule in force");
     let mut line = Line::new(&[]);
     line.push("A", "G", T0 + 10, &insert_step("ada", "a", 1));
-    let mut b = mem();
-    to(&mut b, &line, "G");
-    {
-        let mut txn = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 24)).expect("txn");
-        let mut st = replay::state(&*txn).expect("state").expect("replayed");
-        st.config = old;
-        let sh = txn.put_object(ObjKind::PENDING, &st.encode().expect("state")).expect("state");
-        replay::set_state_keeping_roots(&mut *txn, sh).expect("pending");
-        let hd = txn.head();
-        txn.commit(hd, Durability::Full).expect("commit");
+    // `e8-step-10` judged reveals before its masks were settled: its
+    // stores are rebuilt too.
+    for rule in [&b"e8-step-9"[..], b"e8-step-10"] {
+        let old = digest(rule);
+        assert_ne!(old, replay::formal_config_digest());
+        let mut b = mem();
+        to(&mut b, &line, "G");
+        {
+            let mut txn = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 24)).expect("txn");
+            let mut st = replay::state(&*txn).expect("state").expect("replayed");
+            st.config = old;
+            let sh = txn.put_object(ObjKind::PENDING, &st.encode().expect("state")).expect("state");
+            replay::set_state_keeping_roots(&mut *txn, sh).expect("pending");
+            let hd = txn.head();
+            txn.commit(hd, Durability::Full).expect("commit");
+        }
+        let mut src = line.g.clone();
+        let got = replay::load_git(&mut b, &mut src, &line.fake_hex("A"), &replay::formal_options(1));
+        assert!(got.as_ref().is_err_and(j1_state::is_rebuild_from_git), "{got:?}");
     }
-    let mut src = line.g.clone();
-    let got = replay::load_git(&mut b, &mut src, &line.fake_hex("A"), &replay::formal_options(1));
-    assert!(got.as_ref().is_err_and(j1_state::is_rebuild_from_git), "{got:?}");
 }
 
 // ---------------------------------------------------------------- a store built from Git alone
