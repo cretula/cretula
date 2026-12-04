@@ -2034,6 +2034,7 @@ mod cold {
     const BIND_DOMAIN: &[u8] = b"cretula/v1/git-purge-bound-plan\0";
     const MANIFEST_DOMAIN: &[u8] = b"cretula/v1/git-purge-offline-manifest\0";
     const OWNER_DOMAIN: &[u8] = b"cretula/v1/git-purge-owner-scope\0";
+    const RELEASE_DOMAIN: &[u8] = b"cretula/v1/git-purge-release\0";
     const BIND_VERSION: i64 = 1;
     const MAX_BINDING_BYTES: usize = 8192;
     const MANIFEST_VERSION: u8 = 1;
@@ -2223,8 +2224,38 @@ mod cold {
         ///
         /// As for [`Self::verify_owner`].
         pub(crate) fn verify_owner_in(&self, view: &dyn BackendRead, owner: &SignedClaim) -> Result<()> {
+            self.verify_owner_over(view, owner, self.plan_hash()?)
+        }
+
+        /// What the owner signs to release this binding's Git promise
+        /// ([`crate::trash::purge_release_git_os`]): `SHA256(domain ‖ plan
+        /// hash)`, the subject (`Change`) of a `purge` claim with the same
+        /// session, reason, and targets as the claim P1 accepted. It is never
+        /// a plan hash, so a release is never a P1 authorization and the
+        /// claim P1 accepted is never a release.
+        ///
+        /// # Errors
+        ///
+        /// As for [Self::encode].
+        pub fn release_subject(&self) -> Result<Hash> {
+            Ok(sha(&[RELEASE_DOMAIN, &self.plan_hash()?.0]))
+        }
+
+        /// Verifies the owner's release of this binding ([`Self::release_subject`])
+        /// in the trust view of `view`, as [`Self::verify_owner`] does the
+        /// purge claim. Reads no Git.
+        ///
+        /// # Errors
+        ///
+        /// As for [`Self::verify_owner`].
+        #[cfg(feature = "admin")]
+        pub(crate) fn verify_release_in(&self, view: &dyn BackendRead, release: &SignedClaim) -> Result<()> {
+            self.verify_owner_over(view, release, self.release_subject()?)
+        }
+
+        fn verify_owner_over(&self, view: &dyn BackendRead, owner: &SignedClaim, subject: Hash) -> Result<()> {
             self.check_store(view)?;
-            let key = verify_owner_claim(self, owner)?;
+            let key = verify_owner_claim(self, owner, subject)?;
             let (_, trust_view) = crate::guard::gate::trusted_view(view).map_err(safe_error)?;
             if !trust_view.trust.is_some_and(|trust| trust.anchor().may_sign(Role::Owner, key)) {
                 return Err(invalid("the purge signer is not an effective owner"));
@@ -2267,7 +2298,7 @@ mod cold {
         sha(&[OWNER_DOMAIN, &bytes])
     }
 
-    fn verify_owner_claim<'a>(binding: &GitBinding, owner: &'a SignedClaim) -> Result<&'a crate::evidence::PublicKey> {
+    fn verify_owner_claim<'a>(binding: &GitBinding, owner: &'a SignedClaim, subject: Hash) -> Result<&'a crate::evidence::PublicKey> {
         let bad = || invalid("the owner purge authorization does not match this Git plan");
         let c = &owner.claim;
         // The purpose first, on its own: an ordinary confirmation, an
@@ -2278,7 +2309,7 @@ mod cold {
         }
         if binding.class == purge_plan::PlanClass::Refuse
             || owner.malformed().is_some() || c.actor != Role::Owner.as_str()
-            || c.subject != Subject::Change(binding.plan_hash()?)
+            || c.subject != Subject::Change(subject)
         {
             return Err(bad());
         }
@@ -2515,7 +2546,10 @@ mod cold {
         req: &PurgeRequest,
     ) -> Result<GitPurgePreview> {
         let now_ms = crate::guard::gate::local_clock().map_err(sanitize_preview_error)?;
-        preview_git_at(snapshot, git, fixed, request, keeps, req, now_ms).map_err(sanitize_preview_error)
+        let mut gp = preview_git_at(snapshot, git, fixed, request, keeps, req, now_ms).map_err(sanitize_preview_error)?;
+        let (dir, name) = snapshot.location();
+        gp.local.engine_copies = crate::trash::engine_copies(dir, name).map_err(sanitize_preview_error)?;
+        Ok(gp)
     }
 
     raw_pub! {

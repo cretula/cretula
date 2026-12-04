@@ -2288,3 +2288,95 @@ fn a_git_candidate_kept_when_index_removal_fails_was_written() {
     let vlog = fs::read(c.dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
     assert!(vlog != pending, "the store file was not replaced by the candidate");
 }
+
+// ---------------------------------------------------------------- Mythos 0.2 C-2
+
+/// The owner's release of `c`'s Git promise, signed with `key` as `actor`.
+fn release_by(c: &Case, binding: &GitBinding, actor: &str, kind: &str, key: u8) -> SignedClaim {
+    pf::claim_by(&c.req, binding.release_subject().expect("release subject"), pf::NOW - 5_000, actor, kind, key)
+}
+
+fn release(c: &Case, claim: &SignedClaim) -> PurgeReceipt<GitPurgeStop> {
+    trash::purge_release_git_on(OsVfs, &c.path(), None, claim, &PurgeOptions::new(pf::NOW))
+}
+
+/// Mythos C-2: the repository moves after P1 with the new file kept. The
+/// Git resume stays Stale even with the pin restored there, and no other
+/// entry may finish the purge. A release by a maintainer, one that names
+/// the owner but is signed with a key the trust view does not let sign for
+/// the owner, the claim P1 accepted, or a claim of another purpose is
+/// refused with nothing
+/// written; the owner's release finishes the purge once without reading
+/// Git, and the receipt says the Git side was not handled.
+#[test]
+fn mythos_c2_a_moved_repository_is_released_by_the_owner_only() {
+    require_git();
+    let c = Case::new("release");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let binding = gp.plan().binding().clone();
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    let p1_head = r.call.head.expect("the Rewriting commit's head").commit;
+    let left = c.pending().expect("the synced new file is kept");
+    drop(git);
+    let moved = c.repo.dir.with_extension("moved");
+    fs::rename(&c.repo.dir, &moved).expect("move");
+    run_git(&moved, &["update-ref", REF, &c.pin.to_hex()]);
+    let mut git = Git::open(&moved).expect("open the moved repository");
+    let r = resume_git(&c, &mut git, &binding, None);
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "a moved repository never checks out: {:?}", r.result);
+    assert!(c.pending().as_deref() == Some(left.as_slice()), "kept");
+    drop(git);
+    for (claim, what) in [
+        (release_by(&c, &binding, "maintainer", "purge", ci_common::MNT), "a maintainer"),
+        // Every field says owner; only the trust view refuses the key.
+        (release_by(&c, &binding, "owner", "purge", ci_common::MNT), "the owner's name on a maintainer key"),
+        (claim_of(&c, &gp), "the claim P1 accepted"),
+        (release_by(&c, &binding, "owner", "confirm", ci_common::OWN), "another purpose"),
+    ] {
+        let r = release(&c, &claim);
+        assert!(
+            matches!(r.result, Err(GitPurgeStop::Purge(PurgeStop::Refused(PurgeRefusal::Authorization(_))))),
+            "{what}: {:?}",
+            r.result
+        );
+        assert_eq!(r.call, trash::PurgeCall::default(), "{what}");
+        assert!(c.pending().as_deref() == Some(left.as_slice()), "{what}: the pending file is kept");
+    }
+    let done = release(&c, &release_by(&c, &binding, "owner", "purge", ci_common::OWN));
+    assert!(matches!(done.result, Ok(PurgeProgress::Done { generation: 1, wrote: true, .. })), "{:?}", done.result);
+    assert!(done.call.git_released && done.call.renamed, "{:?}", done.call);
+    fs::rename(&moved, &c.repo.dir).expect("move back");
+    let mut git = c.repo.open();
+    finished_once(&c, &mut git, &binding, p1_head, "release");
+}
+
+/// Mythos C-2: a purge left `Masked` by a drift before its new file is
+/// finished by the owner's release from its credential; the repository is
+/// neither read nor changed (its ref stays where the drift left it).
+#[test]
+fn mythos_c2_a_release_finishes_a_masked_purge_from_its_credential() {
+    require_git();
+    let c = Case::new("release-masked");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let binding = gp.plan().binding().clone();
+    let (dir, other_hex) = (c.repo.dir.clone(), c.other.to_hex());
+    let after_p1 = move |p: PurgePoint| {
+        if p == PurgePoint::AfterP1 {
+            run_git(&dir, &["update-ref", REF, &other_hex]);
+        }
+        Ok(())
+    };
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions { fail_at: Some(&after_p1), ..PurgeOptions::new(pf::NOW) });
+    assert!(source_stale(&r.result, PendingPhase::Masked), "{:?}", r.result);
+    let p1_head = c.head();
+    let done = release(&c, &release_by(&c, &binding, "owner", "purge", ci_common::OWN));
+    assert!(matches!(done.result, Ok(PurgeProgress::Done { generation: 1, .. })), "{:?}", done.result);
+    assert!(done.call.git_released && done.call.rewritten && done.call.renamed, "{:?}", done.call);
+    assert_eq!(c.repo.git_text(&["rev-parse", REF], None, None), c.other.to_hex(), "the ref is where the drift left it");
+    finished_once(&c, &mut git, &binding, p1_head, "release-masked");
+}
