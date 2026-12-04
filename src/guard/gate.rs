@@ -347,14 +347,21 @@ fn trusted_extras(
     let mut levels = Some(Levels::new());
     if existing.clone().next().is_some() {
         let head = r.head();
-        match grade::read_stamp(r)? {
-            Some(stamp) if stamp.db_root == head.db_root && stamp.as_of_ms == head.time_ms => {
-                match stamp.status {
+        let fresh = |s: &grade::Stamp| s.db_root == head.db_root && s.as_of_ms == head.time_ms;
+        // A stamp the file holds is taken only as checked in this process
+        // (`check_stamp`): a regrade replaces a table that differs.
+        let checked = match grade::read_stamp(r)? {
+            Some(stamp) if fresh(&stamp) => Some(grade::store::check_stamp(r, stamp)?),
+            _ => None,
+        };
+        match checked {
+            Some(g) if fresh(g.stamp()) => {
+                match g.stamp().status {
                     Status::Off => {}
                     Status::Ready => {
                         for row in existing {
                             let old = row.before.as_ref().map(Version::hash).transpose()?;
-                            let before = match grade::store::stored_row(r, &row.table, &row.id)? {
+                            let before = match g.row(r, &row.table, &row.id)? {
                                 Some(RowGrade::Graded { hash, level, .. }) if Some(hash) == old => level,
                                 Some(RowGrade::Unreadable { hash }) if Some(hash) == old => 0,
                                 _ => {

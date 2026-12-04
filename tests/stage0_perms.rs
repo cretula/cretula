@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 h4lo-void
+//! W2-0 (1)(2)(5)(6)(7): on Unix the files the engine makes are its
+//! owner's alone (0600, directories 0700) whatever the umask lets through
+//! (run under umask 022), a rewrite keeps them so, a writable open narrows
+//! an older store's log and index while a read-only open changes nothing,
+//! the device's pack-state directory is private, and the copy of a store a
+//! compare makes sits beside the store, never takes over a path that is
+//! already there, and is gone afterwards. The publish output is checked by
+//! `e6b_v10`, the dump files by `e5b_dump`, a scratch copy while a compare
+//! runs by the unit tests of `j1_ci`. Writing a store draws nonces from the
+//! operating system: Unix only.
+
+#![cfg(all(feature = "raw", feature = "admin"))]
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+mod ci_common;
+mod e4_common;
+mod replay_common;
+mod stage0_common;
+
+use std::fs;
+use std::path::Path;
+
+use cretula::replay;
+use cretula::storage::vfs::OsVfs;
+use cretula::storage::{Backend, ReadStore, RewritePlan, RewritePurpose, StoreIdentity, open_snapshot, reachable};
+use stage0_common as s0;
+
+#[cfg(unix)]
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+}
+
+/// Every entry of `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(dir).expect("dir").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+fn all_private(dir: &Path) {
+    for n in names(dir) {
+        let p = dir.join(&n);
+        assert!(p.is_file(), "{n} is a file");
+        assert_eq!(mode(&p), 0o600, "{n}");
+    }
+}
+
+/// (1) A new store's log, index, and lock files.
+#[cfg(unix)]
+#[test]
+fn perms_1_new_store_files_are_owner_only() {
+    let dir = s0::scratch("p1");
+    s0::build(&dir, false);
+    let got = names(&dir);
+    assert!(got.contains(&format!("{}.vlog", s0::NAME)), "{got:?}");
+    assert!(got.len() >= 3, "{got:?}");
+    all_private(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// (2) A rewrite renames a new log over the old one: it is private too.
+#[cfg(unix)]
+#[test]
+fn perms_2_a_rewrite_keeps_the_files_owner_only() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = s0::scratch("p2");
+    s0::build(&dir, false);
+    let vlog = dir.join(format!("{}.vlog", s0::NAME));
+    let before = fs::metadata(&vlog).expect("metadata").ino();
+    {
+        let mut b = s0::open(&dir);
+        let plan = {
+            let s = b.snapshot().expect("snapshot");
+            let m = b.meta();
+            RewritePlan {
+                purpose: RewritePurpose::Compact,
+                base: StoreIdentity { store_uuid: m.store_uuid, generation: m.generation, txn: s.head().txn },
+                base_head: s.head(),
+                base_local: s.local_hash().expect("local hash"),
+                keep: reachable(&*s, &replay::WALKER).expect("closure"),
+            }
+        };
+        b.maintain().expect("maintain").rewrite(&plan, &replay::WALKER).expect("compact");
+    }
+    assert_ne!(fs::metadata(&vlog).expect("metadata").ino(), before, "the log was replaced by a rename");
+    all_private(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// (5) A store whose log and index are 0644 (made by 0.1.0): a read-only
+/// open leaves them; a writable open narrows them to 0600.
+#[cfg(unix)]
+#[test]
+fn perms_5_a_writable_open_narrows_an_older_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = s0::scratch("p5");
+    s0::build(&dir, false);
+    let files: Vec<_> = ["vlog", "vidx"].iter().map(|x| dir.join(format!("{}.{x}", s0::NAME))).filter(|p| p.exists()).collect();
+    assert!(!files.is_empty());
+    for p in &files {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    assert!(open_snapshot(OsVfs, &dir, s0::NAME, s0::config()).is_ok(), "read-only open");
+    for p in &files {
+        assert_eq!(mode(p), 0o644, "a read-only open changes nothing: {}", p.display());
+    }
+    drop(s0::open(&dir));
+    for p in &files {
+        assert_eq!(mode(p), 0o600, "a writable open narrows {}", p.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// (6) The device's pack-state directory: every directory the open makes
+/// is 0700; the state file, an installed pack, and the lock are 0600.
+#[cfg(unix)]
+#[test]
+fn perms_6_the_device_state_directory_is_owner_only() {
+    use cretula::frozen::install::{FsDir, LOCK_NAME};
+    use cretula::frozen_state::{Cut, Durable, STATE_TEMP};
+    let base = s0::scratch("p6");
+    let root = base.join("a").join("b");
+    let mut dir = FsDir::open(&root).expect("open");
+    for made in [&base, &base.join("a"), &root] {
+        assert_eq!(mode(made), 0o700, "{}", made.display());
+    }
+    let pack = format!("{}-{}", "a".repeat(64), "b".repeat(64));
+    dir.write_sync(STATE_TEMP, b"state", Cut::StateTempSync).expect("state");
+    dir.write_sync(&pack, b"pack", Cut::PackSync).expect("pack");
+    dir.lock().expect("lock");
+    for name in [STATE_TEMP, pack.as_str(), LOCK_NAME] {
+        assert_eq!(mode(&root.join(name)), 0o600, "{name}");
+    }
+    dir.unlock();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// (7) `compare-root` copies the store file into a new directory beside
+/// it, never into the shared temporary directory: a directory or a symbolic
+/// link already at that predictable path makes the compare fail and stays
+/// as it was, and a compare leaves nothing behind.
+#[cfg(unix)]
+#[test]
+fn perms_7_a_compare_copy_sits_beside_the_store_and_never_reuses_a_path() {
+    use cretula::gitsrc::Oid;
+    use cretula::j1_ci::{self, CompareRequest, CompareStatus};
+    let repo = ci_common::Line::new(&[]).materialize();
+    let oid = Oid::from_hex(&repo.hex("G")).expect("oid");
+    let dir = s0::scratch("p7");
+    fs::create_dir_all(&dir).expect("dir");
+    let store = dir.join("s.vlog");
+    fs::write(&store, b"not a store").expect("store");
+    let compare = || {
+        j1_ci::compare_root(&CompareRequest { repo: &repo.dir, oid: &oid, store: &store, now_ms: 1, genesis: ci_common::genesis() }).status
+    };
+    assert_eq!(compare(), CompareStatus::BadStructure, "the copy is made and refused as a store");
+    assert_eq!(names(&dir), ["s.vlog"], "nothing left beside the store");
+    let scratch = dir.join(format!(".s.vlog.compare-{}", std::process::id()));
+    fs::create_dir(&scratch).expect("someone's directory");
+    assert_eq!(compare(), CompareStatus::Fault, "a directory already there");
+    assert!(names(&scratch).is_empty(), "nothing written into it");
+    fs::remove_dir(&scratch).expect("remove");
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &scratch).expect("link");
+    assert_eq!(compare(), CompareStatus::Fault, "a symbolic link already there");
+    assert!(names(&elsewhere).is_empty(), "nothing written through the link");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -675,6 +675,9 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
                 None => match super::inc::step(txn, &old, &opts, anchor.clone())? {
                     super::inc::Done::Written(m) => {
                         record(m);
+                        if let Some(s) = read_stamp(&*txn)? {
+                            note_checked(&*txn, &s);
+                        }
                         return Ok(());
                     }
                     super::inc::Done::Full(w) => w,
@@ -716,6 +719,7 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
         txn.kv_del(GRADE, k)?;
         writes += 1;
     }
+    note_checked(&*txn, &g.stamp);
     record(Maintained {
         path: Path::Full(reason),
         status: g.stamp.status,
@@ -1078,6 +1082,93 @@ fn decode_row(v: &[u8]) -> Result<RowGrade> {
 /// [`Error::Invalid`] when the table is not registered; damage.
 pub(crate) fn stored_row(r: &dyn BackendRead, table: &str, id: &str) -> Result<Option<RowGrade>> {
     r.kv_get(GRADE, &super::row_key(table, id))?.map(|v| decode_row(&v)).transpose()
+}
+
+/// Stamps, with the id of their store, of tables this process wrote or
+/// found equal to a full regrade: what a reader that acts on grades (the
+/// gate) may take from the file. Nothing the file holds is trusted across
+/// processes: anyone who can write it can write a stamp and its rows. The
+/// latest few are kept.
+static CHECKED: Mutex<Vec<Hash>> = Mutex::new(Vec::new());
+
+/// Stamps [`CHECKED`] keeps.
+const CHECKED_KEEP: usize = 16;
+
+fn checked_key(r: &dyn BackendRead, stamp: &Stamp) -> Hash {
+    let mut bytes = r.store_uuid().unwrap_or([0; 16]).to_vec();
+    bytes.extend_from_slice(&stamp.encode());
+    Hash(crate::hash::sha256::sha256(&bytes))
+}
+
+fn note_checked(r: &dyn BackendRead, stamp: &Stamp) {
+    let k = checked_key(r, stamp);
+    if let Ok(mut c) = CHECKED.lock() {
+        c.retain(|x| *x != k);
+        if c.len() >= CHECKED_KEEP {
+            c.remove(0);
+        }
+        c.push(k);
+    }
+}
+
+fn is_checked(r: &dyn BackendRead, stamp: &Stamp) -> bool {
+    let k = checked_key(r, stamp);
+    CHECKED.lock().is_ok_and(|c| c.contains(&k))
+}
+
+/// The grade table of the head as a reader that acts on grades sees it
+/// ([`check_stamp`]).
+pub(crate) enum HeadGrade {
+    /// The stored table: this process wrote it, or it equals a full regrade.
+    Stored(Box<Stamp>),
+    /// The stored table differs from a full regrade of the head; this is the
+    /// regrade, every signature checked.
+    Fresh(Box<GradeState>),
+}
+
+impl HeadGrade {
+    /// The stamp.
+    pub(crate) fn stamp(&self) -> &Stamp {
+        match self {
+            HeadGrade::Stored(s) => s,
+            HeadGrade::Fresh(g) => &g.stamp,
+        }
+    }
+
+    /// The grade of one record ([`stored_row`] for a stored table).
+    ///
+    /// # Errors
+    ///
+    /// As [`stored_row`].
+    pub(crate) fn row(&self, r: &dyn BackendRead, table: &str, id: &str) -> Result<Option<RowGrade>> {
+        match self {
+            HeadGrade::Stored(_) => stored_row(r, table, id),
+            HeadGrade::Fresh(g) => Ok(g.rows.get(&(table.to_owned(), id.to_owned())).copied()),
+        }
+    }
+}
+
+/// `stamp`, read from `r`'s table, as a reader that acts on grades may use
+/// it. A table this process wrote (or already checked) is used as stored.
+/// Any other, which a process before this one or anyone who could write the
+/// file left, is checked once against a full regrade of the head (every
+/// signature checked, no cache): equal, it is used as stored; different,
+/// the regrade is used instead and the file is left as it is (the next
+/// maintenance writes the regrade).
+///
+/// # Errors
+///
+/// I/O and damage.
+pub(crate) fn check_stamp(r: &dyn BackendRead, stamp: Stamp) -> Result<HeadGrade> {
+    if is_checked(r, &stamp) {
+        return Ok(HeadGrade::Stored(Box::new(stamp)));
+    }
+    let g = grade_head(r)?;
+    if g.entries() == stored_entries(r)? {
+        note_checked(r, &stamp);
+        return Ok(HeadGrade::Stored(Box::new(stamp)));
+    }
+    Ok(HeadGrade::Fresh(Box::new(g)))
 }
 
 /// Whether the grade table is registered in `r`'s configuration.

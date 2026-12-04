@@ -5001,14 +5001,20 @@ fn step_levels(
         return Ok(None);
     }
     let Some(stamp) = stamp else { return Ok(None) };
-    match stamp.status {
+    // The file's stamp and rows only as checked in this process
+    // (`check_stamp`): a regrade replaces a table that differs.
+    let checked = crate::grade::store::check_stamp(&*txn, stamp)?;
+    if checked.stamp().db_root != head.db_root || checked.stamp().as_of_ms != head.time_ms {
+        return Ok(None);
+    }
+    match checked.stamp().status {
         crate::grade::Status::Off => return Ok(Some(levels)),
         crate::grade::Status::Ready => {}
         _ => return Ok(None),
     }
     for (k, ch) in graded {
         let Some(old) = ch.old else { continue };
-        let before = match crate::grade::store::stored_row(&*txn, &k.0, &k.1)? {
+        let before = match checked.row(&*txn, &k.0, &k.1)? {
             Some(crate::grade::RowGrade::Graded { hash, level, .. }) if hash == old => level,
             Some(crate::grade::RowGrade::Unreadable { hash }) if hash == old => 0,
             _ => return Ok(None),

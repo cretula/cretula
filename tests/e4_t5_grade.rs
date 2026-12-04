@@ -953,52 +953,6 @@ fn a_planted_cache_row_does_not_pass_a_forged_signature() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every file of a store on disk is the owner's alone.
-#[cfg(unix)]
-#[test]
-fn store_files_are_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let _g = locked();
-    let w = world();
-    let dir = std::env::temp_dir().join(format!("e4t5-mode-{}", std::process::id()));
-    {
-        let mut b = s1(&dir, "m");
-        let mut recs = vec![session_rec()];
-        recs.extend(w.recs.iter().cloned());
-        let mut txn = begin_dyn(&mut b);
-        step(&mut *txn, &recs, &[], NOW);
-        let hd = txn.head();
-        txn.commit(hd, Durability::Full).expect("commit");
-    }
-    let mut seen = 0;
-    for e in std::fs::read_dir(&dir).expect("dir") {
-        let e = e.expect("entry");
-        let mode = e.metadata().expect("metadata").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "{}", e.path().display());
-        seen += 1;
-    }
-    assert!(seen >= 2, "{seen} files");
-    // An existing file keeps the mode its owner gave it: opening and writing
-    // a store never changes the permissions of its log.
-    let vlog = dir.join("m.vlog");
-    std::fs::set_permissions(&vlog, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-    {
-        let mut b = cretula::storage::log::LogBackend::open(
-            cretula::storage::vfs::OsVfs,
-            &dir,
-            "m",
-            replay::engine_config([5; 16], anchor().genesis),
-        )
-        .expect("reopen");
-        let mut txn = begin_dyn(&mut b);
-        step(&mut *txn, &[record("notes", "n9", vec![("text", sv("nine"))])], &[], NOW + 1000);
-        let hd = txn.head();
-        txn.commit(hd, Durability::Full).expect("commit");
-    }
-    assert_eq!(std::fs::metadata(&vlog).expect("metadata").permissions().mode() & 0o777, 0o644);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // ---------------------------------------------------------------- publish ticket
 
 fn rec_of(table: &str, id: &str, fields: Vec<(&str, Value)>) -> Record {

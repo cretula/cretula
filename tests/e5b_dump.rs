@@ -269,6 +269,12 @@ fn dump_then_load_gives_the_same_records_and_root() {
     let plan = plan_sample(items.clone(), held);
     let rep = dump::write_dir(&dir, &plan, Guard::default()).expect("write");
     assert_eq!(rep.written.len(), plan.len());
+    // W2-0 (1): every dump file is its owner's alone.
+    #[cfg(unix)]
+    for rel in &rep.written {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(dir.join(rel)).expect("dump file").permissions().mode() & 0o777, 0o600, "{rel}");
+    }
     let l = layout();
     let snap = dump::load_dir(&dir, Some(&l)).expect("load");
     snap.check_strict().expect("strict");
