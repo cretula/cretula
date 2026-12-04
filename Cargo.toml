@@ -21,6 +21,8 @@ include = [
     "/SECURITY.md",
     "/CONTRIBUTING.md",
     "/CHANGELOG.md",
+    "/VERIFYING.md",
+    "/docs/security/**",
 ]
 
 [lib]
