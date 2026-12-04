@@ -24,6 +24,9 @@ include = [
     "/VERIFYING.md",
     "/docs/EVALUATION.md",
     "/docs/security/**",
+    "/docs/security/FACTS.md",
+    "/docs/security/STATUS.md",
+    "/docs/security/THREAT_MODEL.md",
 ]
 
 [lib]

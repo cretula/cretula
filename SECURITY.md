@@ -46,6 +46,8 @@ Get the fingerprint from a release you already trust, or from a channel outside 
 
 ## Facts and threat model
 
-The facts sheet will be [docs/security/FACTS.md](docs/security/FACTS.md) (to be added in 0.2).
+The facts sheet is [docs/security/FACTS.md](docs/security/FACTS.md).
 
-The threat model will be [docs/security/THREAT_MODEL.md](docs/security/THREAT_MODEL.md) (to be added in 0.2).
+The threat model is [docs/security/THREAT_MODEL.md](docs/security/THREAT_MODEL.md).
+
+The status of each item is [docs/security/STATUS.md](docs/security/STATUS.md).
