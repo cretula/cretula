@@ -61,6 +61,29 @@ fn a_short_or_missing_source_is_an_error() {
     let _ = std::fs::remove_dir_all(p.parent().expect("dir"));
 }
 
+/// D-5: a source that reads as zero bytes only (a `/dev/urandom` bound to
+/// `/dev/zero` in a sandbox) is an error, never a run of zero nonces.
+#[test]
+fn a_source_of_zero_bytes_only_is_an_error() {
+    let p = temp("zero", &[0u8; 4 * NONCE_LEN]);
+    let mut pool = NoncePool::new(&p, 4);
+    assert!(pool.fresh().is_err(), "a read of zero bytes only");
+    let _ = std::fs::remove_dir_all(p.parent().expect("dir"));
+}
+
+/// D-5: the operating system's source must be a character device: a
+/// regular file at its path is an error, the real device is not.
+#[cfg(unix)]
+#[test]
+fn the_os_source_must_be_a_character_device() {
+    let src: Vec<u8> = (0..4).flat_map(block).collect();
+    let p = temp("device", &src);
+    assert!(NoncePool::device(&p, 4).fresh().is_err(), "a regular file is no device");
+    assert_eq!(NoncePool::new(&p, 4).fresh().expect("a test source"), block(0));
+    assert!(NoncePool::device(std::path::Path::new("/dev/urandom"), 4).fresh().is_ok());
+    let _ = std::fs::remove_dir_all(p.parent().expect("dir"));
+}
+
 #[cfg(unix)]
 #[test]
 fn os_nonces_never_repeat_across_reads() {

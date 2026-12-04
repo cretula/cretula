@@ -2006,64 +2006,23 @@ mod formal {
     /// Largest accelerator file or profile file, in bytes.
     const FILE_MAX: usize = 1 << 20;
 
-    #[cfg(unix)]
-    const NULL_DEVICE: &str = "/dev/null";
-    #[cfg(not(unix))]
-    const NULL_DEVICE: &str = "NUL";
-
-    /// Environment variables removed before running `git`: they would point
-    /// it at another repository, object store, or configuration (the list of
-    /// `gitsrc`).
-    const REMOVED_ENV: [&str; 14] = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_EXTERNAL_DIFF",
-    ];
-
-    /// A `git` command with the settings of the engine's Git reader
-    /// (`gitsrc`): replacement objects off, no lazy fetch, no user or system
-    /// configuration, literal pathspecs, and no variable that redirects the
-    /// repository.
-    fn git_command(repo: &std::path::Path) -> std::process::Command {
-        let mut command = std::process::Command::new("git");
-        command.arg("--no-replace-objects").arg("-C").arg(repo);
-        for key in REMOVED_ENV {
-            command.env_remove(key);
-        }
-        command
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null());
-        command
-    }
-
+    /// Runs `git` from the search path on `repo` with the settings of the
+    /// engine's Git reader (`gitsrc::command_for`: no transport, no user or
+    /// system configuration, replace refs off, literal pathspecs, no
+    /// variable that redirects the repository), its time limit, and an
+    /// output limit just above the largest file read here.
     fn git_out(repo: &std::path::Path, args: &[&str], what: &'static str) -> Result<Vec<u8>> {
-        let out = git_command(repo).args(args).output().map_err(|_| Error::invalid(what))?;
-        if !out.status.success() {
-            return Err(Error::invalid(what));
+        let mut command = crate::gitsrc::command_for(std::ffi::OsStr::new("git"), repo);
+        command.args(args);
+        let limits = crate::gitsrc::Limits { timeout: crate::gitsrc::DEFAULT_TIMEOUT, max_output: FILE_MAX + (64 << 10) };
+        match crate::gitsrc::run_limited(command, what, None, limits) {
+            Ok((status, out, _)) if status.success() => Ok(out),
+            _ => Err(Error::invalid(what)),
         }
-        Ok(out.stdout)
     }
 
     /// The bytes of the regular file `path` in the tree of commit `oid`, read
-    /// with the settings of [`git_command`]; `None` when the tree has no entry
+    /// through [`git_out`]; `None` when the tree has no entry
     /// at that path.
     ///
     /// # Errors

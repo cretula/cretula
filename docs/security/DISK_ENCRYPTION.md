@@ -221,7 +221,7 @@ Modern Android devices use File-Based Encryption (FBE) by default (required on d
 
 Starting in Cretula `0.2`, on Unix platforms, newly created store files (such as `.vlog`, `.vidx`, temporary files, publish outputs, device pack-state files, and scratch copies) are created owner-only with mode `0600`, and newly created directories (such as device pack-state directories) are created owner-only with mode `0700`.
 
-Opening a store for writing narrows its existing log, index, and the files an interrupted rewrite left beside them to `0600`. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open changes nothing. Directories created under `0.1.0` keep whatever mode the process `umask` produced at creation time.
+Opening a store for writing narrows its existing log, index, lock files (`<name>.lock`, `<name>.open`), and the files an interrupted rewrite left beside them to `0600`. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open changes nothing. Directories created under `0.1.0` keep whatever mode the process `umask` produced at creation time.
 
 To tighten a store created with `0.1.0` without opening it for writing, or to tighten its directory:
 
@@ -229,6 +229,8 @@ To tighten a store created with `0.1.0` without opening it for writing, or to ti
 chmod 700 /path/to/store
 chmod 600 /path/to/store/*
 ```
+
+`*` does not match names that start with a dot. A compare, refresh, or publish that was killed can leave a hidden directory holding a whole copy of a store (`.<file name>.compare-*`, `.j1ci-*`, `.ddpub-*`); list them with `ls -a` and delete them. A purge does not remove them (see `docs/security/FACTS.md`, Erasure).
 
 ### Checking permissions with `ls -l`
 

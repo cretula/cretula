@@ -97,6 +97,43 @@ pub(crate) fn tighten_private(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Checks that the existing directory `path` is this account's own and
+/// takes the group and other write permissions off it (Unix: 0777 becomes
+/// 0755; read and search stay). A symbolic link, or anything else that is
+/// not a directory, is an error and is never followed. Only its owner may
+/// change a directory's mode, so a directory of another account is an
+/// error too, also when its mode needs no change (the account `root` may
+/// change any). As in [`tighten_private`], the mode is changed through the
+/// directory opened here, and only when it is the very one looked at.
+/// Elsewhere it only checks that `path` is a directory.
+pub(crate) fn own_dir(path: &Path) -> io::Result<()> {
+    let seen = fs::symlink_metadata(path)?;
+    if !seen.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a directory (a symbolic link?): the directory must be one", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = seen.permissions().mode();
+        let refuse = |e: io::Error| {
+            io::Error::new(
+                e.kind(),
+                format!("{} is not this account's own directory (mode {:o}, owner uid {}): {e}", path.display(), mode & 0o7777, seen.uid()),
+            )
+        };
+        let dir = File::open(path).map_err(refuse)?;
+        let opened = dir.metadata().map_err(refuse)?;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(refuse(io::Error::other("the directory changed while it was opened")));
+        }
+        dir.set_permissions(fs::Permissions::from_mode(mode & 0o7755)).map_err(refuse)?;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::expect_used)]
 mod tests {

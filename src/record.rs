@@ -391,7 +391,9 @@ pub fn element_key(origin: &str, seq: u64) -> Result<String> {
 }
 
 /// A fresh nonce from the operating system's cryptographic random source
-/// (`/dev/urandom`). Fails where there is none; never falls back.
+/// (`/dev/urandom`). Fails where there is none, where that path is not a
+/// character device, or when a read gives zero bytes only; never falls
+/// back.
 ///
 /// The source is read [`OS_POOL_NONCES`] nonces at a time and cut into
 /// 16-byte slices ([`NoncePool`]): one read serves a whole write step
@@ -401,7 +403,7 @@ pub fn os_nonce() -> Result<Nonce> {
     {
         static POOL: std::sync::Mutex<Option<NoncePool>> = std::sync::Mutex::new(None);
         let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        pool.get_or_insert_with(|| NoncePool::new(std::path::Path::new("/dev/urandom"), OS_POOL_NONCES)).fresh()
+        pool.get_or_insert_with(|| NoncePool::device(std::path::Path::new("/dev/urandom"), OS_POOL_NONCES)).fresh()
     }
     #[cfg(not(unix))]
     {
@@ -414,18 +416,47 @@ pub const OS_POOL_NONCES: usize = 1024;
 
 /// Nonces cut from large reads of one random source. Each read fills the
 /// buffer with the next fresh source bytes; every 16-byte slice is handed
-/// out once, in order, and zeroed. A source that cannot be opened or runs
-/// short is an error, never a fallback, and leaves nothing to hand out. A
-/// pool carried into another process (after `fork`) drops what it holds
-/// and reads again, so two processes never share a nonce.
+/// out once, in order, and zeroed. A source that cannot be opened, runs
+/// short, or gives a read of zero bytes only is an error, never a fallback,
+/// and leaves nothing to hand out. A pool whose process id or parent
+/// process id changed since it read (a `fork`, or a parent that exited)
+/// drops what it holds and reads again. Two processes that both see the
+/// same pair as the reader did are not told apart: a process recycled to
+/// the reader's id and parent id, or the first process of a new PID
+/// namespace started from the first process of another (both 1, parent 0).
 #[doc(hidden)]
 pub struct NoncePool {
     source: std::path::PathBuf,
     chunk: usize,
+    device: bool,
     file: Option<std::fs::File>,
     buf: Vec<u8>,
     pos: usize,
-    pid: u32,
+    owner: (u32, u32),
+}
+
+fn is_char_device(f: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::fs::FileTypeExt::is_char_device(&f.metadata()?.file_type()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        Ok(true)
+    }
+}
+
+/// This process's id and its parent's.
+fn process_pair() -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        (std::process::id(), std::os::unix::process::parent_id())
+    }
+    #[cfg(not(unix))]
+    {
+        (std::process::id(), 0)
+    }
 }
 
 impl NoncePool {
@@ -435,18 +466,28 @@ impl NoncePool {
         Self {
             source: source.to_owned(),
             chunk: nonces.max(1) * NONCE_LEN,
+            device: false,
             file: None,
             buf: Vec::new(),
             pos: 0,
-            pid: std::process::id(),
+            owner: process_pair(),
         }
+    }
+
+    /// [`NoncePool::new`] for a source that must be a character device (on
+    /// Unix): a regular file at that path, such as a `/dev/urandom` a
+    /// sandbox put in place, is an error.
+    #[must_use]
+    pub fn device(source: &std::path::Path, nonces: usize) -> Self {
+        Self { device: true, ..Self::new(source, nonces) }
     }
 
     /// The next nonce.
     pub fn fresh(&mut self) -> Result<Nonce> {
-        if self.pid != std::process::id() {
+        let now = process_pair();
+        if self.owner != now {
             self.drop_all();
-            self.pid = std::process::id();
+            self.owner = now;
         }
         if self.buf.len() - self.pos < NONCE_LEN {
             self.refill()?;
@@ -474,7 +515,13 @@ impl NoncePool {
         self.drop_all();
         let mut file = match file {
             Some(f) => f,
-            None => std::fs::File::open(&self.source)?,
+            None => {
+                let f = std::fs::File::open(&self.source)?;
+                if self.device && !is_char_device(&f)? {
+                    return Err(Error::invalid("the random source is not a character device"));
+                }
+                f
+            }
         };
         let mut buf = vec![0u8; self.chunk];
         let read = file.read_exact(&mut buf);
@@ -484,6 +531,9 @@ impl NoncePool {
         if let Err(e) = read {
             buf.fill(0);
             return Err(e.into());
+        }
+        if buf.iter().all(|b| *b == 0) {
+            return Err(Error::invalid("the random source gave zero bytes only"));
         }
         self.buf = buf;
         Ok(())

@@ -25,7 +25,9 @@
 //! claim's fact, every record's grade, and the cache keys. The next
 //! incremental step starts from it instead of reading the system tables
 //! again; it is found only by the stamp it produced, so a restart, another
-//! store, or another anchor means a full recompute.
+//! store, or another anchor means a full recompute. A step runs only on a
+//! stored stamp this open wrote or checked (`check_stamp`): a table the
+//! file holds under an unchanged stamp may have other rows.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -634,10 +636,16 @@ raw_pub! {
 /// the table is not registered. Calling it again gives the same table. It
 /// does not commit. Public with `raw` only.
 ///
-/// When the stored stamp describes the parent head and only additions to
-/// `_claims`, `_batches`, `_seals`, `_sessions` and business rows changed,
-/// only the records those changes reach are recomputed;
-/// otherwise the whole head is.
+/// When the stored stamp describes the parent head, this open wrote it or
+/// found the stored table equal to a full regrade (`check_stamp`), and
+/// only additions to `_claims`, `_batches`, `_seals`, `_sessions` and
+/// business rows changed, only the records those changes reach are
+/// recomputed; otherwise the whole head is. The rows a step does not reach
+/// stay as the file holds them.
+///
+/// It reads the derived history index (the first-seen time of an
+/// automation `confirm`, the anchor chain under local commits), which
+/// [`grade_head`] does not; the table it writes is trusted by this open.
 ///
 /// # Errors
 ///
@@ -671,6 +679,11 @@ pub fn maintain(txn: &mut dyn BackendTxn) -> Result<()> {
         None => "no-stamp",
         Some(old) => {
             let why = if txn.masked().is_empty() { base_of(&*txn, &old)? } else { Some("masked-in-txn") };
+            // An incremental step leaves every row it does not reach as the
+            // file holds it: only a table this open wrote or checked may be
+            // its base (anyone who could write the file could have changed
+            // a row under an unchanged stamp).
+            let why = why.or_else(|| (!is_checked(&*txn, &old)).then_some("stamp-not-checked"));
             match why {
                 Some(w) => w,
                 None => match super::inc::step(txn, &old, &opts, anchor.clone())? {
@@ -1197,7 +1210,14 @@ impl HeadGrade {
 /// the anchor chain walked through commits): equal, it is used as stored,
 /// and remembered when `r` is a committed state (not a transaction);
 /// different, the regrade is used instead and the file is left as it is
-/// (the next maintenance writes the regrade).
+/// (the next maintenance of this open recomputes the whole head and
+/// writes every row that differs: a stamp it has not checked is no base
+/// for an incremental step).
+///
+/// Once a stamp is trusted, the rows are not checked again: a row changed
+/// in the file under that stamp while the store stays open is what the
+/// gate reads, and incremental maintenance carries it into each later
+/// stamp of this open until a full recompute.
 ///
 /// # Errors
 ///

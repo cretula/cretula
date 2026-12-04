@@ -13,7 +13,9 @@
 //! including a path part, is refused. Directory sync is a call on Unix. The
 //! standard library has no directory sync elsewhere, so there it does nothing
 //! and the rename alone is the order. On Unix the files and directories it
-//! creates are the owner's alone (mode 0600 and 0700).
+//! creates are the owner's alone (mode 0600 and 0700), and a directory it
+//! finds already there must be the account's own and not a symbolic link
+//! (`FsDir::open`).
 
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
@@ -140,10 +142,16 @@ impl FsDir {
     /// platforms the directory sync is a no-op that reports success: a
     /// successful open does not confirm that the directory entry is durable.
     ///
+    /// On Unix `root` itself must be a directory of this account, not a
+    /// symbolic link; group and other write permissions are taken off it.
+    /// The directories above it are not checked: put `root` where only the
+    /// app's account can write (an Android app's private directory is such
+    /// a place).
+    ///
     /// # Errors
     ///
-    /// [`StateFault::Io`] when the directory cannot be made or its parent
-    /// cannot be synced.
+    /// [`StateFault::Io`] when the directory cannot be made, is a symbolic
+    /// link or another account's, or its parent cannot be synced.
     pub fn open(root: impl Into<PathBuf>) -> Result<FsDir, StateFault> {
         let root = root.into();
         let mut made = Vec::new();
@@ -165,7 +173,15 @@ impl FsDir {
             }
             sync_directory(parent_of(dir))?;
         }
-        if !root.is_dir() {
+        // One that was there already, or that someone made first, must be
+        // this account's own directory, not a link to one, and is closed to
+        // writes by others.
+        if crate::fsperm::own_dir(&root).is_err() {
+            return Err(StateFault::Io("io-open"));
+        }
+        // A lock file another account may open is one it can hold locked
+        // (an older version made it with the umask's mode).
+        if crate::fsperm::tighten_private(&root.join(LOCK_NAME)).is_err() {
             return Err(StateFault::Io("io-open"));
         }
         // Every directory on the path is synced on every open, so an earlier

@@ -115,6 +115,72 @@ fn perms_5_a_writable_open_narrows_an_older_store() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// D-3: the two lock files of a store made by 0.1.0 (0644) are narrowed by
+/// a writable open, as the log is: another account that may open a lock
+/// file can hold it locked (`flock` needs no write access). A read-only
+/// open changes nothing.
+#[cfg(unix)]
+#[test]
+fn perms_5d_a_writable_open_narrows_the_lock_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = s0::scratch("p5d");
+    s0::build(&dir, false);
+    let locks: Vec<_> = ["lock", "open"].iter().map(|x| dir.join(format!("{}.{x}", s0::NAME))).collect();
+    for p in &locks {
+        assert!(p.exists(), "{}", p.display());
+        fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    assert!(open_snapshot(OsVfs, &dir, s0::NAME, s0::config()).is_ok(), "read-only open");
+    for p in &locks {
+        assert_eq!(mode(p), 0o644, "a read-only open changes nothing: {}", p.display());
+    }
+    drop(s0::open(&dir));
+    for p in &locks {
+        assert_eq!(mode(p), 0o600, "a writable open narrows {}", p.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// D-8: a device directory that was there already must be this account's
+/// own and not a symbolic link; group and other write are taken off it,
+/// and an older lock file inside is narrowed.
+#[cfg(unix)]
+#[test]
+fn perms_6b_an_existing_device_directory_must_be_the_accounts_own() {
+    use cretula::frozen::install::{FsDir, LOCK_NAME};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let base = s0::scratch("p6b");
+    fs::create_dir_all(&base).expect("base");
+    let root = base.join("dev");
+    fs::create_dir(&root).expect("existing");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let lock = root.join(LOCK_NAME);
+    fs::write(&lock, b"").expect("older lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).expect("chmod");
+    drop(FsDir::open(&root).expect("this account's own directory"));
+    assert_eq!(mode(&root), 0o755, "group and other write taken off");
+    assert_eq!(mode(&lock), 0o600, "the older lock file narrowed");
+
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&root, &link).expect("link");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("chmod");
+    assert!(FsDir::open(&link).is_err(), "a symbolic link to a directory is refused");
+    assert_eq!(mode(&root), 0o777, "and not followed");
+
+    let me = fs::metadata(&root).expect("metadata").uid();
+    if me != 0 {
+        let foreign = ["/tmp", "/private/tmp", "/var/tmp"]
+            .iter()
+            .map(Path::new)
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && m.uid() != me))
+            .expect("a system directory of another account");
+        let before = mode(foreign);
+        assert!(FsDir::open(foreign).is_err(), "another account's directory is refused: {}", foreign.display());
+        assert_eq!(mode(foreign), before);
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// (6) The device's pack-state directory: every directory the open makes
 /// is 0700; the state file, an installed pack, and the lock are 0600.
 #[cfg(unix)]

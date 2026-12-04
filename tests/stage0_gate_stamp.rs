@@ -82,6 +82,46 @@ fn gate_h1_a_stamp_checked_for_one_store_does_not_vouch_for_another() {
     let _ = std::fs::remove_dir_all(&b);
 }
 
+/// D-1: a process that keeps a warm grade base for a store, closes it, and
+/// opens it again after someone rewrote the whole file with one grade row
+/// changed under the same stamp (m00001 from D1 to D0): its next write
+/// recomputes the whole head instead of stepping from the warm base, so
+/// the changed row is written back and never reaches a trusted stamp, and
+/// a later change of m00001 drops a level, as a regrade says. The whole
+/// test runs in a process of its own: the warm base is process-wide.
+#[cfg(unix)]
+#[test]
+fn gate_d1_a_row_rewritten_under_the_stamp_is_no_base_for_an_incremental_step() {
+    use cretula::grade::{self, Path};
+    const NAME: &str = "gate_d1_a_row_rewritten_under_the_stamp_is_no_base_for_an_incremental_step";
+    let path = || grade::last_maintained().expect("maintained").path;
+    let Some(dir) = s0::child_dir() else {
+        let dir = s0::scratch("d1");
+        s0::in_new_process_as(NAME, &dir, "victim");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    if s0::child_role() == "attack" {
+        s0::rewrite_row(&dir, "m00001", 0);
+        return;
+    }
+    s0::build_notes(&dir, false, 3);
+    let mut b = s0::open(&dir);
+    assert_eq!(s0::stored_level_of(&b, "m00001"), Some(1));
+    assert_eq!(s0::change(&mut b, "m00000", s0::T), vec![(1, 0, 1)], "honest");
+    assert!(matches!(path(), Path::Incremental(_)), "a checked stamp keeps the incremental step: {:?}", path());
+    drop(b);
+    s0::in_new_process_as(NAME, &dir, "attack");
+    let mut b = s0::open(&dir);
+    assert_eq!(s0::stored_level_of(&b, "m00001"), Some(0), "the file holds the rewritten D0");
+    assert_eq!(s0::regraded_level_of(&b, "m00001"), Some(1), "a regrade: the honest audit counts");
+    assert_eq!(s0::change(&mut b, "m00002", s0::T + 60_000), vec![(1, 0, 1)], "an unrelated write");
+    assert_eq!(path(), Path::Full("stamp-not-checked"), "a stamp this open did not check is no incremental base");
+    assert_eq!(s0::stored_level_of(&b, "m00001"), Some(1), "the rewritten row is written back");
+    assert_eq!(s0::change(&mut b, "m00001", s0::T + 120_000), vec![(1, 0, 1)], "the gate took the rewritten D0");
+    drop(b);
+}
+
 /// H1: a stamp maintenance wrote in a transaction that was then dropped is
 /// not trusted: the file holds the same stamp with a changed row, and the
 /// gate regrades it.
