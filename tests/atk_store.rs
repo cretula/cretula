@@ -194,6 +194,68 @@ fn f1b_a_compaction_under_removed_locks_takes_no_acknowledged_commit() {
     assert!(a_receipt.is_err(), "A's commit is refused: its log was replaced");
 }
 
+/// F1, the log alone: both lock files stay, and another file is renamed
+/// over `<name>.vlog` while a writer holds a transaction (someone who can
+/// write the directory, or a copy put back). The commit would land in the
+/// file no longer at the name; it is refused before it writes, and the file
+/// at the name is the one put there.
+#[test]
+fn f1c_a_log_replaced_under_a_transaction_takes_no_acknowledged_commit() {
+    let d = Dir::new("f1c");
+    let mut a = LogBackend::create(OsVfs, &d.0, "s", cfg()).expect("create");
+    commit_n(&mut a, 0);
+    let mut xa = a.begin(WriteClass::Normal, budget()).expect("A begin");
+    let ra = xa.put_object(ObjKind::RECORD, b"A: acknowledged into a replaced file").expect("put");
+    let ca = xa.put_object(ObjKind::COMMIT, b"commit A").expect("put");
+    xa.set_local(LocalChange::SetRef { name: "main".into(), target: ca }).expect("ref");
+
+    let copy = d.0.join("put-back.vlog");
+    std::fs::copy(d.file("vlog"), &copy).expect("copy the log");
+    std::fs::rename(&copy, d.file("vlog")).expect("rename it over the log");
+
+    let t = xa.head().time_ms + 1;
+    let a_receipt = xa.commit(head(ca, t), Durability::Full);
+    let a_err = a_receipt.as_ref().err().map(ToString::to_string);
+    drop(a);
+    let there = has_object(&d.0, &ra);
+    assert!(a_receipt.is_err() || there, "an acknowledged commit was lost");
+    assert!(a_err.as_deref().is_some_and(|e| e.contains("store file was replaced")), "{a_err:?}");
+}
+
+/// F4: a `.vidx` base whose head or transaction was changed (CRC
+/// recomputed). The open compares only the newest commit log records with
+/// the log's commit frame itself; the head and the transaction are kept
+/// only at a slot that has them (`logfmt::choose`), so neither change is
+/// served.
+#[test]
+fn f4_a_forged_head_or_transaction_in_the_index_is_not_served() {
+    // `IX_HEAD`, then the transaction (8), the committed length (8), the
+    // head frame (8), the commit CRC (4), then the head: commit (32),
+    // database root (32), time (8).
+    const TXN_AT: usize = 44;
+    const DB_ROOT_AT: usize = 44 + 8 + 8 + 8 + 4 + 32;
+    let d = Dir::new("f4c");
+    base_only(&d);
+    let honest = {
+        let b = LogBackend::open(OsVfs, &d.0, "s", cfg()).expect("open");
+        let s = b.snapshot().expect("snapshot");
+        (s.head(), commit_log(&b))
+    };
+    let p = d.file("vidx");
+    let clean = std::fs::read(&p).expect("index");
+    for (what, at) in [("database root", DB_ROOT_AT), ("transaction", TXN_AT)] {
+        let mut v = clean.clone();
+        v[at] ^= 1;
+        recrc_vidx(&mut v);
+        std::fs::write(&p, &v).expect("write the forged index");
+        let b = LogBackend::open(OsVfs, &d.0, "s", cfg()).expect("open");
+        let head = b.snapshot().expect("snapshot").head();
+        assert_eq!((head, commit_log(&b)), honest, "a forged {what} was served");
+        let report = b.verify(VerifyLevel::Full).expect("the open index is the log's");
+        assert_eq!(report.index_file, Some(IndexFileState::Damaged), "{what}");
+    }
+}
+
 /// F3 (A4): a named pipe put at `<name>.rewrite-pending` after the writer
 /// opened the store. `begin` looks at that name under the writer lock; it
 /// returns with an error instead of waiting on the pipe, and lets the lock

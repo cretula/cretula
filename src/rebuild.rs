@@ -2267,11 +2267,17 @@ fn copy_store(at: &storage::StorePath<'_>) -> std::result::Result<Option<(MemVfs
     }
     let want = (snap.identity(), snap.head());
     let path = at.dir.join(format!("{}.vlog", at.name));
-    let len = std::fs::metadata(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?.len();
+    let file = crate::storage::vfs::open_store_file(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    let len = file.metadata().map_err(|e| PreviewFault::Io(Error::Io(e)))?.len();
     if len > MAX_PREVIEW_COPY {
         return Err(PreviewFault::TooLarge);
     }
-    let bytes = std::fs::read(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_PREVIEW_COPY + 1), &mut bytes)
+        .map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    if bytes.len() as u64 > MAX_PREVIEW_COPY {
+        return Err(PreviewFault::TooLarge);
+    }
     let old_steps = chain_steps(&snap).map_err(PreviewFault::Store)?;
     let erased = !erased_versions(&snap).map_err(PreviewFault::Store)?.is_empty();
     drop(snap);

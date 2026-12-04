@@ -341,6 +341,14 @@ fn open_os(path: &Path, mode: OpenMode) -> io::Result<File> {
     open_mode(path, mode)
 }
 
+/// Opens the store file `path` for reading the way [`OsVfs`] does: only a
+/// regular file, no symbolic link followed, no wait on a named pipe. For
+/// the places that read a store file whole by its path (a preview's copy,
+/// a CI compare) instead of through a backend.
+pub(crate) fn open_store_file(path: &Path) -> io::Result<File> {
+    open_os(path, OpenMode::ReadOnly)
+}
+
 fn lock_result(r: Result<(), fs::TryLockError>) -> io::Result<bool> {
     match r {
         Ok(()) => Ok(true),

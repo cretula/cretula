@@ -244,8 +244,44 @@ fn perms_8_a_writable_open_checks_the_store_directory() {
         assert!(made.is_ok(), "a sticky directory of root: {:?}", made.err());
         assert_eq!(dir_mode(shared), before, "keeps its mode");
     }
+    // macOS: `/tmp` is a link to `/private/tmp`, so it is refused by that
+    // name, before anything is made there.
+    let tmp = Path::new("/tmp");
+    if fs::symlink_metadata(tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+        let name = format!("cretula-p8-link-{}", std::process::id());
+        let err = LogBackend::create(OsVfs, tmp, &name, s0::config()).err().expect("/tmp as a link");
+        assert!(format!("{err}").contains("symbolic link"), "{err}");
+        assert!(!tmp.join(format!("{name}.open")).exists(), "nothing made through it");
+    }
     fs::set_permissions(&sticky, fs::Permissions::from_mode(0o700)).expect("chmod");
     let _ = fs::remove_dir_all(&base);
+}
+
+/// The store attack round, F3 beyond the backend: a compare reads the store
+/// file whole by its path. A named pipe at that path does not hold the
+/// compare: it is not a regular file, and the compare is a fault.
+#[cfg(unix)]
+#[test]
+fn perms_9_a_named_pipe_at_a_compared_store_holds_no_compare() {
+    use cretula::gitsrc::Oid;
+    use cretula::j1_ci::{self, CompareRequest, CompareStatus};
+    let repo = ci_common::Line::new(&[]).materialize();
+    let hex = repo.hex("G");
+    let dir = s0::scratch("p9");
+    fs::create_dir_all(&dir).expect("dir");
+    let store = dir.join("s.vlog");
+    let made = std::process::Command::new("mkfifo").arg(&store).status().expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (repo_dir, at) = (repo.dir.clone(), store.clone());
+    std::thread::spawn(move || {
+        let oid = Oid::from_hex(&hex).expect("oid");
+        let status = j1_ci::compare_root(&CompareRequest { repo: &repo_dir, oid: &oid, store: &at, now_ms: 1, genesis: ci_common::genesis() }).status;
+        let _ = tx.send(status);
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(got.ok(), Some(CompareStatus::Fault), "the compare returns at once, as a fault");
 }
 
 /// (6) The device's pack-state directory: every directory the open makes

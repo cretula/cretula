@@ -451,15 +451,17 @@ impl<V: Vfs> Shared<V> {
         if !bound {
             return None;
         }
-        // The frame is the log's own, so the head, the local state, and the
-        // newest commit log records `.vidx` claims must be the ones it
-        // carries. Only those: the rest of the commit log and the key-value
-        // tables are taken from `.vidx` as they are (a full verify compares
-        // them with the log).
+        // The frame is the log's own, so the newest commit log records
+        // `.vidx` claims must be the ones it carries. Only those: the rest of
+        // the commit log and the key-value tables are taken from `.vidx` as
+        // they are (a full verify compares them with the log). Its head,
+        // transaction, and local state need no comparison here: `settle`
+        // keeps the base only at a slot of its transaction with the same
+        // head and local state whose commit frame passes `check_tail`
+        // (`logfmt::choose`); a base behind the slots is followed by the
+        // transactions parsed after it, which must continue its transaction
+        // number and replace its head and local state.
         let commit = logfmt::CommitRec::decode(frame.get(HDR..)?).ok()?;
-        if commit.txn != ix.txn || commit.head != ix.head || commit.local_hash != ix.local_hash {
-            return None;
-        }
         let records = commit.records();
         let newest = ix.log.len().checked_sub(records.len())?;
         if records.iter().enumerate().any(|(i, r)| ix.log.get(&(newest + i)) != Some(r)) {
