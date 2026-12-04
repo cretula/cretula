@@ -19,7 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
+        # macOS runners are scarce, so macOS runs one representative build.
+        include:
+          - os: macos-latest
+            features: "--features raw"
         features:
           - ""
           # The test roots that build stores through the low-level API
