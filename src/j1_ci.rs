@@ -647,7 +647,7 @@ impl StagedStore {
             return Err(Error::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
         }
         let parent = parent_of(out).ok_or_else(|| Error::invalid("the output has no parent directory"))?;
-        let stage = parent.join(format!(".ddpub-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let stage = parent.join(format!(".ddpub-{}", scratch_tag()?));
         crate::fsperm::create_private_dir(&stage)?;
         let read = match self.fill_stage(&stage, body) {
             Ok(read) => read,
@@ -1348,7 +1348,7 @@ fn build_store(repo: &Path, oid: &Oid, out: &Path, now_ms: i64, genesis: Hash) -
     if !parent.is_dir() || out.exists() {
         return Err(RefreshError::Publish);
     }
-    let tmp = parent.join(format!(".j1ci-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let tmp = parent.join(format!(".j1ci-{}", scratch_tag().map_err(|_| RefreshError::Publish)?));
     crate::fsperm::create_private_dir(&tmp).map_err(|_| RefreshError::Publish)?;
     let guard = Rm(tmp);
     let mut git = Git::open(repo).map_err(|_| RefreshError::Replay)?;
@@ -1451,23 +1451,49 @@ impl Drop for Rm {
     }
 }
 
+/// A name no other compare uses and no other account can guess: the
+/// process, a counter (two threads of one process never share it), and on
+/// Unix 16 bytes of the operating system's random source.
+fn scratch_tag() -> io::Result<String> {
+    let counter = format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    Ok(format!("{counter}{}", random_suffix()?))
+}
+
+#[cfg(unix)]
+fn random_suffix() -> io::Result<String> {
+    let random = crate::record::os_nonce().map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!("-{}", hex(&random)))
+}
+
+/// Off Unix the engine reads no random source; the temporary directory
+/// there is the user's own.
+#[cfg(not(unix))]
+fn random_suffix() -> io::Result<String> {
+    Ok(String::new())
+}
+
 /// The scratch directory of a compare of the store file `store`: beside it,
-/// in the store's own directory, `.<file name>.compare-<process id>`.
-fn scratch_dir_of(store: &Path) -> Option<PathBuf> {
+/// in the store's own directory, `.<file name>.compare-<tag>`.
+fn scratch_dir_of(store: &Path, tag: &str) -> Option<PathBuf> {
     let mut name = std::ffi::OsString::from(".");
     name.push(store.file_name()?);
-    name.push(format!(".compare-{}", std::process::id()));
+    name.push(format!(".compare-{tag}"));
     Some(store.with_file_name(name))
 }
 
 /// A private copy of the store file `store` (its `bytes`) in a new scratch
-/// directory beside it ([`scratch_dir_of`]), removed when the result drops.
-/// Anything already at that path (a directory, a file, a symbolic link, or
-/// the scratch of a compare of the same file still running in this
-/// process) is `AlreadyExists`: nothing is written anywhere else.
+/// directory beside it ([`scratch_dir_of`] of a fresh [`scratch_tag`]),
+/// removed when the result drops.
 fn scratch_vlog(store: &Path, bytes: &[u8]) -> io::Result<Rm> {
+    let path = scratch_dir_of(store, &scratch_tag()?).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the store path has no file name"))?;
+    scratch_at(path, bytes)
+}
+
+/// The copy in the new directory `path`. Anything already at that path (a
+/// directory, a file, a symbolic link) is `AlreadyExists`: nothing is
+/// written anywhere else.
+fn scratch_at(path: PathBuf, bytes: &[u8]) -> io::Result<Rm> {
     use std::io::Write as _;
-    let path = scratch_dir_of(store).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the store path has no file name"))?;
     crate::fsperm::create_private_dir(&path)?;
     let dir = Rm(path);
     let mut file = crate::fsperm::create_private_file(&dir.0.join(format!("{STORE_NAME}.vlog")))?;
@@ -1532,8 +1558,9 @@ mod scratch_tests {
     }
 
     /// While a compare runs, its copy of the store sits beside the store,
-    /// the owner's alone, and goes when dropped; a directory or a symbolic
-    /// link already at that path is refused and left as it was.
+    /// the owner's alone, under a name no other compare uses, and goes when
+    /// dropped; a directory or a symbolic link already at a path is refused
+    /// and left as it was.
     #[test]
     fn a_scratch_copy_is_private_beside_the_store_and_removed() {
         use std::os::unix::fs::symlink;
@@ -1542,20 +1569,76 @@ mod scratch_tests {
         fs::create_dir_all(&dir).expect("dir");
         let store = dir.join("s.vlog");
         let a = scratch_vlog(&store, b"store bytes").expect("scratch");
+        let b = scratch_vlog(&store, b"another compare").expect("a second compare at once");
+        assert_ne!(a.0, b.0);
         assert_eq!(a.0.parent(), Some(dir.as_path()));
         let file = a.0.join(format!("{STORE_NAME}.vlog"));
         assert_eq!(fs::read(&file).expect("copy"), b"store bytes");
         assert_eq!(mode(&a.0), 0o700);
         assert_eq!(mode(&file), 0o600);
-        assert_eq!(scratch_vlog(&store, b"again").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+        let name = a.0.file_name().expect("name").to_string_lossy().into_owned();
+        let random = name.rsplit('-').next().expect("random part");
+        assert!(random.len() == 32 && random.bytes().all(|c| c.is_ascii_hexdigit()), "{name}");
+        assert_eq!(scratch_at(a.0.clone(), b"again").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
         let gone = a.0.clone();
-        drop(a);
+        drop((a, b));
         assert!(!gone.exists());
         let elsewhere = dir.join("elsewhere");
         fs::create_dir(&elsewhere).expect("elsewhere");
         symlink(&elsewhere, &gone).expect("link");
-        assert_eq!(scratch_vlog(&store, b"x").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(scratch_at(gone.clone(), b"x").err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
         assert_eq!(fs::read_dir(&elsewhere).expect("elsewhere").count(), 0, "nothing written through the link");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix, feature = "admin"))]
+#[allow(clippy::expect_used)]
+mod land_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(dir).expect("dir").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        out.sort();
+        out
+    }
+
+    /// The publish output lands private (directory 0700, body and store
+    /// 0600) through a staging directory that does not stay; an output path
+    /// already taken (a directory, a symbolic link) is refused and left as
+    /// it was.
+    #[test]
+    fn a_landed_pair_is_private_and_never_takes_a_path() {
+        let dir = std::env::temp_dir().join(format!("cretula-land-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::fsperm::create_private_dir(&dir).expect("dir");
+        let staged = dir.join("staged");
+        crate::fsperm::create_private_dir(&staged).expect("staged");
+        crate::fsperm::create_private_file(&staged.join(format!("{STORE_NAME}.vlog"))).expect("store").write_all(b"store").expect("write");
+        let s = StagedStore(Rm(staged));
+        let out = dir.join("out");
+        assert_eq!(s.land_pair(&out, b"body").expect("land"), b"body");
+        assert_eq!(mode(&out), 0o700);
+        assert_eq!(mode(&out.join(BODY_FILE)), 0o600);
+        assert_eq!(mode(&out.join(format!("{STORE_NAME}.vlog"))), 0o600);
+        let taken = dir.join("taken");
+        crate::fsperm::create_private_dir(&taken).expect("taken");
+        assert!(s.land_pair(&taken, b"body").is_err(), "a directory already there");
+        assert!(names(&taken).is_empty());
+        let elsewhere = dir.join("elsewhere");
+        crate::fsperm::create_private_dir(&elsewhere).expect("elsewhere");
+        let link = dir.join("link");
+        symlink(&elsewhere, &link).expect("link");
+        assert!(s.land_pair(&link, b"body").is_err(), "a symbolic link already there");
+        assert!(names(&elsewhere).is_empty(), "nothing written through the link");
+        assert!(names(&dir).iter().all(|n| !n.starts_with(".ddpub-")), "no staging left: {:?}", names(&dir));
+        drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1519,6 +1519,59 @@ pub trait BackendRead {
     fn file_identity(&self) -> Option<FileIdentity> {
         None
     }
+    /// Where this view's state came from in this process ([`ViewOrigin`]);
+    /// `None` for a view that cannot say (a proxy, a candidate).
+    #[doc(hidden)]
+    fn origin(&self) -> Option<ViewOrigin> {
+        None
+    }
+}
+
+/// Where the state a view reads came from, in this process only (never
+/// stored, never compared across processes): [`BackendRead::origin`].
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ViewOrigin {
+    /// The open store the view belongs to: one handle and every view and
+    /// transaction it gives. No other open in the process has this number.
+    pub open: u64,
+    /// The write transaction this view is, when it is one.
+    pub txn: Option<u64>,
+    /// The write transaction of this open whose commit made the committed
+    /// state the view reads, when this process committed it through this
+    /// open and the commit returned success.
+    pub committed_by: Option<u64>,
+}
+
+static ORIGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number no other open or transaction of this process has.
+pub(crate) fn next_origin() -> u64 {
+    ORIGINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The commits an open made, by the committed state they made
+/// (`(generation, txn)`); the latest few.
+#[derive(Default)]
+pub(crate) struct Committed(std::sync::Mutex<VecDeque<((u64, u64), u64)>>);
+
+impl Committed {
+    const KEEP: usize = 64;
+
+    /// The commit of transaction `by` made state `at`.
+    pub(crate) fn note(&self, at: (u64, u64), by: u64) {
+        let mut q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len() >= Self::KEEP {
+            q.pop_front();
+        }
+        q.push_back((at, by));
+    }
+
+    /// The transaction whose commit made state `at`, if this open made it.
+    pub(crate) fn by(&self, at: (u64, u64)) -> Option<u64> {
+        let q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.iter().rev().find(|(s, _)| *s == at).map(|(_, b)| *b)
+    }
 }
 
 /// Which state of which store file a view reads: the id, the

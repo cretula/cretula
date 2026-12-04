@@ -1,11 +1,15 @@
-# Places in src that create a file or a directory without src/fsperm.rs.
-# One per line, tab separated: path, the exact source line (trimmed), why.
-# tests/stage0_write_sites.rs fails on a site missing here and on an entry no site uses.
-src/dump.rs	fs::create_dir_all(p)?;	The dump root a caller names inside its Git working tree: the directory layout Git checks out; every dump file in it is created by create_private_file.
-src/dump.rs	fs::create_dir_all(parent)?;	Subdirectories of the dump tree inside the Git working tree, as above; the files are private.
-src/j1_ci.rs	fs::OpenOptions::new()	Opens the existing store file write-only to flush it (Windows flushes only through a writable handle); never creates a file.
-src/j1_ci.rs	fs::create_dir_all(&dir).expect("dir");	Test only (scratch_tests): the test's own directory.
-src/j1_ci.rs	fs::create_dir(&elsewhere).expect("elsewhere");	Test only (scratch_tests): the target a planted symbolic link points to.
-src/j1_ci.rs	fs::create_dir(&dir).expect("scratch");	Test only (prepared_tests): the test's own directory.
-src/j1_ci.rs	fs::write(&arm.file, &original[..8192]).expect("replace source");	Test only (prepared_tests): replaces a source file to simulate a change.
-src/storage/vfs.rs	fs::create_dir_all(&dir).expect("dir");	Test only (vfs tests): the test's own directory.
+# Places in src that create a file, a directory, or a link without src/fsperm.rs.
+# One per line, tab separated: path, the exact source line (trimmed), how many lines of that file it covers, why.
+# tests/stage0_write_sites.rs fails on a site missing here and on an entry whose count is not the source's.
+src/dump.rs	fs::create_dir_all(p)?;	1	The dump root a caller names inside its Git working tree: the directory layout Git checks out; every dump file in it is created by create_private_file.
+src/dump.rs	fs::create_dir_all(parent)?;	1	Subdirectories of the dump tree inside the Git working tree, as above; the files are private.
+src/j1_ci.rs	fs::hard_link(self.0.0.join(format!("{STORE_NAME}.vlog")), stage.join(format!("{STORE_NAME}.vlog")))?;	1	Links the store file the engine created (0600) into the private staging directory of the publish output; a link has its target's mode.
+src/j1_ci.rs	fs::OpenOptions::new()	1	Opens the existing store file write-only to flush it (Windows flushes only through a writable handle); never creates a file.
+src/j1_ci.rs	fs::hard_link(tmp.0.join(format!("{STORE_NAME}.vlog")), out).map_err(|_| RefreshError::Publish)?;	1	Links the refreshed store file the engine created (0600) to the output name: the atomic no-overwrite step; a link has its target's mode.
+src/j1_ci.rs	use std::os::unix::fs::symlink;	1	Test only (scratch_tests): plants a symbolic link the scratch copy must refuse.
+src/j1_ci.rs	use std::os::unix::fs::{PermissionsExt, symlink};	1	Test only (land_tests): plants a symbolic link the publish output must refuse.
+src/j1_ci.rs	fs::create_dir_all(&dir).expect("dir");	1	Test only (scratch_tests): the test's own directory.
+src/j1_ci.rs	fs::create_dir(&elsewhere).expect("elsewhere");	1	Test only (scratch_tests): the target a planted symbolic link points to.
+src/j1_ci.rs	fs::create_dir(&dir).expect("scratch");	1	Test only (prepared_tests): the test's own directory.
+src/j1_ci.rs	fs::write(&arm.file, &original[..8192]).expect("replace source");	1	Test only (prepared_tests): replaces a source file to simulate a change.
+src/storage/vfs.rs	fs::create_dir_all(&dir).expect("dir");	2	Test only (vfs tests): the directory of each of two tests.

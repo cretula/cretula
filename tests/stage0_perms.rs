@@ -139,13 +139,41 @@ fn perms_6_the_device_state_directory_is_owner_only() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// (7) `compare-root` copies the store file into a new directory beside
-/// it, never into the shared temporary directory: a directory or a symbolic
-/// link already at that predictable path makes the compare fail and stays
-/// as it was, and a compare leaves nothing behind.
+/// (5), H3: a writable open never follows a symbolic link (an index that
+/// is one fails the open, and its target keeps its mode), and narrows
+/// what a create or a rewrite left beside the log before using it.
 #[cfg(unix)]
 #[test]
-fn perms_7_a_compare_copy_sits_beside_the_store_and_never_reuses_a_path() {
+fn perms_5b_a_writable_open_refuses_a_link_and_narrows_leftovers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = s0::scratch("p5b");
+    s0::build(&dir, false);
+    let leftover = dir.join(format!("{}.vlog-new", s0::NAME));
+    fs::write(&leftover, b"left by a create that stopped").expect("leftover");
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o644)).expect("chmod");
+    drop(s0::open(&dir));
+    assert_eq!(mode(&leftover), 0o600, "a leftover beside the log is narrowed");
+    let vidx = dir.join(format!("{}.vidx", s0::NAME));
+    let target = dir.join("elsewhere.vidx");
+    fs::rename(&vidx, &target).expect("move the index");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod");
+    std::os::unix::fs::symlink(&target, &vidx).expect("link");
+    let err = cretula::storage::log::LogBackend::open(OsVfs, &dir, s0::NAME, s0::config()).err().expect("a writable open over a link fails");
+    assert!(format!("{err}").contains(&format!("{}", vidx.display())), "the error names the file: {err}");
+    assert_eq!(mode(&target), 0o644, "the link was not followed");
+    fs::remove_file(&vidx).expect("unlink");
+    drop(s0::open(&dir));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// (7) The copies a compare and a refresh make sit beside their store, under
+/// names no one can guess: a directory or a symbolic link put at the old
+/// predictable name stops nothing and is left as it was, two compares of one
+/// store at once both work, a refresh lands its store private, an output
+/// already there is refused, and nothing is left behind.
+#[cfg(unix)]
+#[test]
+fn perms_7_copies_sit_beside_the_store_under_unpredictable_names() {
     use cretula::gitsrc::Oid;
     use cretula::j1_ci::{self, CompareRequest, CompareStatus};
     let repo = ci_common::Line::new(&[]).materialize();
@@ -159,15 +187,27 @@ fn perms_7_a_compare_copy_sits_beside_the_store_and_never_reuses_a_path() {
     };
     assert_eq!(compare(), CompareStatus::BadStructure, "the copy is made and refused as a store");
     assert_eq!(names(&dir), ["s.vlog"], "nothing left beside the store");
-    let scratch = dir.join(format!(".s.vlog.compare-{}", std::process::id()));
-    fs::create_dir(&scratch).expect("someone's directory");
-    assert_eq!(compare(), CompareStatus::Fault, "a directory already there");
-    assert!(names(&scratch).is_empty(), "nothing written into it");
-    fs::remove_dir(&scratch).expect("remove");
+    let predictable = dir.join(format!(".s.vlog.compare-{}", std::process::id()));
+    fs::create_dir(&predictable).expect("someone's directory");
     let elsewhere = dir.join("elsewhere");
     fs::create_dir(&elsewhere).expect("elsewhere");
-    std::os::unix::fs::symlink(&elsewhere, &scratch).expect("link");
-    assert_eq!(compare(), CompareStatus::Fault, "a symbolic link already there");
-    assert!(names(&elsewhere).is_empty(), "nothing written through the link");
+    std::os::unix::fs::symlink(&elsewhere, dir.join(format!(".s.vlog.compare-{}-0", std::process::id()))).expect("link");
+    assert_eq!(compare(), CompareStatus::BadStructure, "a path put at a predictable name stops nothing");
+    assert!(names(&predictable).is_empty() && names(&elsewhere).is_empty(), "nothing written into them");
+    let both: Vec<CompareStatus> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..2).map(|_| s.spawn(compare)).collect();
+        hs.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    assert_eq!(both, [CompareStatus::BadStructure, CompareStatus::BadStructure], "two compares of one store at once");
+    let left: Vec<String> = names(&dir).into_iter().filter(|n| n.contains(".compare-") && !n.ends_with(&format!("-{}", std::process::id())) && !n.ends_with(&format!("-{}-0", std::process::id()))).collect();
+    assert!(left.is_empty(), "no copy left: {left:?}");
+    // A refresh builds its store in a private directory beside the output.
+    let out = dir.join("refreshed.vlog");
+    j1_ci::refresh(&repo.dir, &oid, &out, 1, ci_common::genesis()).expect("refresh");
+    assert_eq!(mode(&out), 0o600, "the refreshed store is private");
+    assert!(names(&dir).iter().all(|n| !n.starts_with(".j1ci-")), "no staging left: {:?}", names(&dir));
+    let before = fs::read(&out).expect("output");
+    assert!(j1_ci::refresh(&repo.dir, &oid, &out, 1, ci_common::genesis()).is_err(), "an output already there");
+    assert_eq!(fs::read(&out).expect("output"), before, "left as it was");
     let _ = fs::remove_dir_all(&dir);
 }
