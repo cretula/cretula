@@ -131,6 +131,10 @@ NF == 0 { next }
 }
 END {
     if (bad) exit 1
+    if (vcmp(cur, floor) < 0) {
+        printf "verify_signed: %s is below the first signed release %s; this workflow does not publish it\n", cur, floor > "/dev/stderr"
+        exit 1
+    }
     if (!signed) { print "first-use"; exit 0 }
     if (best == "" || vcmp(best, floor) < 0) {
         printf "verify_signed: crates.io has signed releases, but none below %s; a release below the first signed one is refused\n", cur > "/dev/stderr"

@@ -171,7 +171,9 @@ t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev index 0.2.1
 t "0.10.0 follows 0.10.0-rc.2, not rc.1, alpha or 0.9.1" expect_ok "0.10.0-rc.2 6a6bf9a6" prev index 0.10.0
 t "1.0.0 follows 1.0.0-rc.11, not rc.2" expect_ok "1.0.0-rc.11 9d9e2cd9" prev index 1.0.0
 t "1.0.0-rc.11 follows 1.0.0-rc.2" expect_ok "1.0.0-rc.2 aeaf3de0" prev index 1.0.0-rc.11
-t "0.1.1 after a signed 0.2.0 is refused" expect_fail "none below 0.1.1" prev index 0.1.1
+t "0.1.1 after a signed 0.2.0 is refused" expect_fail "is below the first signed release" prev index 0.1.1
+t "0.1.1 with nothing signed yet is refused, not first use" expect_fail "is below the first signed release" prev index_unsigned 0.1.1
+t "0.2.0-rc.9 after a signed 0.2.0 is refused" expect_fail "none below 0.2.0-rc.9" prev index 0.2.0-rc.9
 t "0.2.0 after unsigned 0.0.1 and 0.1.0 is first use" expect_ok "first-use" prev index_unsigned 0.2.0
 t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1" prev index_rc 0.2.0-rc.2
 t "nothing on crates.io is first use" expect_ok "first-use" sh "$here/verify_signed.sh" previous 0.2.0 "$tmp/index_empty"
@@ -199,6 +201,16 @@ pick() { (cd "$sb/$1" && sh "$here/release_manifest.sh" sbom "$sb/x.crate" "$sb/
 t "schema check pending: sbom.md" expect_ok "/out/sbom.md" pick pending
 t "schema check passed: sbom.cdx.json" expect_ok "/out/sbom.cdx.json" pick passed
 t "schema check passed but check_sbom.sh rejects it" expect_fail "check_sbom.sh rejected the SBOM" pick bad
+mkdir -p "$sb/mixed/docs/security" "$sb/mixed/scripts"
+cp "$fx/crate/docs/security/sbom.md" "$sb/mixed/docs/security/sbom.md"
+cp "$sb/passed/scripts/sbom.sh" "$sb/passed/scripts/check_sbom.sh" "$sb/mixed/scripts/"
+printf '| Item | Value |\n|---|---|\n| Result | pass |\n| Schema 1.6 | pending |\n' > "$sb/mixed/docs/security/SBOM_VALIDATION.md"
+t "a pass row with another row still pending: sbom.md" expect_ok "/out/sbom.md" pick mixed
+mkdir -p "$sb/loose/docs/security" "$sb/loose/scripts"
+cp "$fx/crate/docs/security/sbom.md" "$sb/loose/docs/security/sbom.md"
+cp "$sb/passed/scripts/sbom.sh" "$sb/passed/scripts/check_sbom.sh" "$sb/loose/scripts/"
+printf '| Item | Value |\n|---|---|\n| Result | pass (not yet) |\n' > "$sb/loose/docs/security/SBOM_VALIDATION.md"
+t "a Result cell that only starts with pass: sbom.md" expect_ok "/out/sbom.md" pick loose
 summary sbom
 
 # ---- recompute

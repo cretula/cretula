@@ -168,8 +168,11 @@ sbom() {
     crate=$1 out=$2
     [ -f "$crate" ] || die "no such file: $crate"
     [ -d "$out" ] || die "no such directory: $out"
+    # The JSON SBOM ships only when the validation record says exactly
+    # "| Result | pass |" once and no row is still pending or failed.
     if [ -f scripts/sbom.sh ] && [ -f docs/security/SBOM_VALIDATION.md ] &&
-        grep -Eq '^\| Result \| pass( |\|)' docs/security/SBOM_VALIDATION.md; then
+        [ "$(grep -Ec '^\| Result \| pass \|[[:space:]]*$' docs/security/SBOM_VALIDATION.md)" = 1 ] &&
+        ! grep -Eiq '\|[[:space:]]*(pending|fail|failed)[[:space:]]*\|' docs/security/SBOM_VALIDATION.md; then
         sh scripts/sbom.sh "$crate" > "$out/sbom.cdx.json" || die "scripts/sbom.sh failed"
         sh scripts/check_sbom.sh "$out/sbom.cdx.json" || die "scripts/check_sbom.sh rejected the SBOM"
         printf '%s\n' "$out/sbom.cdx.json"
