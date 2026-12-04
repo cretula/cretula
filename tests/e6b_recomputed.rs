@@ -369,14 +369,16 @@ fn exact_empty_tables_match_rules() {
     assert!(matches!(outcome, Outcome::Graded(_)));
 }
 
+/// Every one of the nine tables reads; the claim row among them keeps the
+/// grade from being exact, since no claim signature is judged here.
 #[test]
-fn exact_all_nine_tables() {
+fn all_nine_tables_read_and_a_claim_row_is_insufficient() {
     let container = built(&nine_tables());
     assert!(container.bytes.len() > 100, "container_bytes={}", container.bytes.len());
     assert!(container.bytes.len() <= recomputed::MAX_CONTAINER_LEN);
     assert_eq!(recomputed::MAX_CONTAINER_LEN, 1 << 30);
     eprintln!("e6b_recomputed container_bytes={}", container.bytes.len());
-    assert_exact(&at_extremes(&container), 1, "D1");
+    assert_insufficient(&at_extremes(&container), "claims unsigned");
 }
 
 #[test]
@@ -412,8 +414,12 @@ fn many_rows_rebuild_the_signed_root() {
     assert_exact(&verdict, 1, "D1");
 }
 
+/// Mythos A-9: a claim row would decide this grade (an older pass, a newer
+/// fail), and its signature is not judged here, so neither container is
+/// exact. The claims are the fixture's seven columns, the form that used to
+/// count; the rule does not rest on a column count.
 #[test]
-fn newer_failure_downgrades() {
+fn a_claim_that_would_decide_the_grade_is_insufficient() {
     let session = hash_of("sess-ann");
     let fields = vec![
         ("_refs", Value::Map(vec![("src".into(), Value::List(vec![Value::Str("k".into())]))])),
@@ -454,14 +460,15 @@ fn newer_failure_downgrades() {
     ];
     let mut older_only = base.clone();
     older_only.push(table("_claims", vec![older.clone()]));
-    assert_exact(&at_extremes(&built(&older_only)), 1, "D1");
+    assert_insufficient(&at_extremes(&built(&older_only)), "claims unsigned");
     let mut both = base;
     both.push(table("_claims", vec![older, newer]));
-    assert_exact(&at_extremes(&built(&both)), 0, "D0");
+    assert_insufficient(&at_extremes(&built(&both)), "claims unsigned");
 }
 
+/// An open finding and its close are both claims: insufficient either way.
 #[test]
-fn close_then_restores() {
+fn an_open_or_closed_finding_is_insufficient() {
     let fields = vec![("name", Value::Str("ada".into()))];
     let content = place_content(&fields);
     let opener = hash_of("sess-ed");
@@ -490,9 +497,9 @@ fn close_then_restores() {
     let schema = table("_schema", vec![schema_row("place", &["name"])]);
     let place = table("place", vec![place_row(fields)]);
     let open = built(&[policy.clone(), schema.clone(), actors.clone(), place.clone(), table("_claims", vec![finding.clone()])]);
-    assert_exact(&at_extremes(&open), 0, "D0");
+    assert_insufficient(&at_extremes(&open), "claims unsigned");
     let shut = built(&[policy, schema, actors, place, table("_claims", vec![finding, close])]);
-    assert_exact(&at_extremes(&shut), 1, "D1");
+    assert_insufficient(&at_extremes(&shut), "claims unsigned");
 }
 
 fn hash_of_claim(row: &RowIn) -> Hash {
@@ -510,8 +517,9 @@ fn hash_of_claim(row: &RowIn) -> Hash {
     Hash(raw)
 }
 
+/// A reverted claim row is still a claim row: insufficient either way.
 #[test]
-fn revert_then_restores() {
+fn a_reverted_claim_is_still_insufficient() {
     let session = hash_of("sess-bad");
     let by = hash_of("sess-by");
     let fields = vec![("name", Value::Str("ada".into()))];
@@ -522,7 +530,7 @@ fn revert_then_restores() {
     let actors = table("_actors", vec![actor_row("ann", "west", None)]);
     let place = table("place", vec![place_row(fields)]);
     let open = built(&[policy.clone(), schema.clone(), actors.clone(), place.clone(), table("_claims", vec![bad.clone()])]);
-    assert_exact(&at_extremes(&open), 0, "D0");
+    assert_insufficient(&at_extremes(&open), "claims unsigned");
     let shut = built(&[
         policy,
         schema,
@@ -531,7 +539,7 @@ fn revert_then_restores() {
         table("_claims", vec![bad]),
         table("_reverts", vec![revert_row(&session, &by)]),
     ]);
-    assert_exact(&at_extremes(&shut), 1, "D1");
+    assert_insufficient(&at_extremes(&shut), "claims unsigned");
 }
 
 #[test]
@@ -639,7 +647,7 @@ fn cut_claims_is_not_empty() {
         table("_claims", vec![bad]),
         table("place", vec![place_row(fields)]),
     ];
-    assert_exact(&at_extremes(&built(&tables)), 0, "D0");
+    assert_insufficient(&at_extremes(&built(&tables)), "claims unsigned");
     for item in &mut tables {
         if item.name == "_claims" {
             item.residual = true;

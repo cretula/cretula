@@ -58,7 +58,7 @@ The verifier handles public data only. The signature checks are not constant-tim
 
 `cretula-verify pack` does not open a store, call Git, or use the network (`src/frozen/offline.rs`). The trust bundle, the genesis id, the minimum anchor, the profile, and the required list come from the caller, not from the pack. When they come from the same place as the pack, a pass only says the pack matches what that place claims.
 
-Offline verification knows only the revocations in the trust bundle it was given. The minimum anchor is the only freshness floor. Compare the anchor head and the release seal sequence that the check prints with what the publisher currently announces.
+Offline verification knows only the revocations in the trust bundle it was given. The minimum anchor is the only freshness floor. Compare the anchor head, the release seal id, and the pack hash that the check prints with what the publisher currently announces.
 
 ## Known residual risks
 
@@ -76,7 +76,15 @@ A purge compares a whole value. A value embedded in a longer string, or stored i
 
 The scan also reads malformed CE bytes at every offset, within a work budget linear in the value size. Some targets wrapped in malformed bytes are still not found: a non-UTF-8 binary target of 128 bytes or more with junk after it, and a string target that contains a NUL byte when it is written as an untagged map key. The purge credential stores salted digests and not target lengths; closing these gaps needs lengths in the credential, a persistent format change planned for 0.3. A value the scan cannot finish within its budget is never passed silently: the preview lists it as an unproven hit, which may hold a target value, for the owner to erase or keep, and the write gate refuses it while a purge waits for its rewrite. Tab-dense text and 8-bit data with most bytes between 1 and 40 can reach that budget from about 4 KiB. When such a value is itself a purge target, it is masked whole, but the inner values the scan could not reach are not looked for elsewhere afterwards.
 
-Opening a pack refuses, before decode, compressed hot blocks whose declared uncompressed lengths sum past the minimum of 1 GiB and 64 times the pack file, and cold blocks past 64 times the pack file in one call or one verification pass; a proof pass stops when the bytes it copies out of the pack pass 256 times the pack file (`src/frozen/format.rs`, `src/frozen/pack.rs`). A legitimate pack whose text repeats far beyond these ratios is refused; a run of one byte reaches about 150 times.
+Opening a pack refuses, before decode, compressed hot blocks whose declared uncompressed lengths sum past the minimum of 1 GiB and 64 times the pack file, and cold blocks past 64 times the pack file in one call or one verification pass; a proof pass stops when the bytes it copies out of the pack pass 256 times the pack file, and the values it builds from a record count toward the same bound (`src/frozen/format.rs`, `src/frozen/pack.rs`). A legitimate pack whose text repeats far beyond these ratios is refused; a run of one byte reaches about 150 times. A record id is at most 1024 bytes and a table name at most 255 bytes, and the ids of all rows together must fit their region, as must the bodies. One full open, one self-test, or one release binding stops (`pack work`) after 64 steps per byte of the pack file, a hash probe being one step plus the id bytes it compares.
+
+A pack whose record ids happen to crowd one run of hash slots can reach that work bound and is refused, even when it was built honestly from data in which someone chose colliding ids. The refusal fails closed; it does not admit anything.
+
+A device does not roll back only when the app keeps both `Device::durable_anchor()` and `Device::durable_release()` in protected storage and passes them back as `DeviceConfig::anchor_floor` and `DeviceConfig::release_floor` at boot. Without the kept release, a `pack-state` written back from an older release under the same anchor is served.
+
+The acceleration indexes of a formal pack (bundles, letter tables, pools, digit tries, groups) are covered only by the Release signature: they are not in the tree the Snapshot signs, and verification does not compare them with the records. There is no query entry over an installed formal pack in this tree.
+
+The `SLCW` cap of 64 KiB (`SLCW_MAX` in `src/frozen_profile.rs`) is a test value, not a shipping limit. The builder refuses a formal pack whose slice skeleton is larger, so it bounds how much data one formal pack can carry.
 
 A purge does not change pending entries. A `NonceMismatch` keeps the nonce of the version that opened it, and the event record of a `GuardUnconfirmed` or `GuardRejected` keeps reason dimensions, impact groups, and the step's actors as written. The rewritten file keeps these entries. The preview lists each one that holds a target nonce or value as `Unerasable::Pending`. With such a nonce and the masked leaf hash, someone who reads the file can test guesses of the erased value offline. Rewriting these entries needs a persistent format change. It is not in this tree.
 

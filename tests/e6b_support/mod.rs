@@ -231,7 +231,7 @@ pub fn graded_edits(n: usize, audited: usize) -> Vec<Edit> {
 /// The signing device's configuration: the genesis of the fixtures and the
 /// built-in seal.
 pub fn device_cfg() -> DeviceConfig {
-    DeviceConfig { genesis: s0().id().expect("id"), builtin: builtin_seal(), anchor_floor: None }
+    DeviceConfig { genesis: s0().id().expect("id"), builtin: builtin_seal(), anchor_floor: None, release_floor: None }
 }
 
 /// The trust file of a first publish: the anchor chain and no release.

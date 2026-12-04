@@ -21,7 +21,10 @@
 //! Who counts is the structural stand-in this module can see without a store:
 //! a readable claim whose session is not in `_reverts`. Signature, seal, and
 //! supersede judgements stay with the grade owner; this file does not invent
-//! a second condition language. A batch that lists claims, and any control
+//! a second condition language. Because no claim signature is judged, a
+//! container with any `_claims` row is [`Verdict::Insufficient`]
+//! (`claims unsigned`), whatever its columns: an exact level comes only from
+//! a slice whose grade needs no claim. A batch that lists claims, and any control
 //! row that is cut or sealed, is incomplete: version 1 has no seal judge on
 //! the `frozen` feature. Writer families are the version-1 superset documented
 //! on [`crate::rules`]: touching sessions that are not reverted, plus every
@@ -228,6 +231,12 @@ pub fn recompute(input: &Input<'_>) -> Result<Verdict> {
     let Some(policy) = mat.policy.as_ref() else {
         return Ok(Verdict::Insufficient("policy"));
     };
+    // No claim signature is judged here, so a claim this module would count
+    // may be one the grade owner refuses. Until it is judged, any claim row
+    // makes the grade insufficient (not only a row whose columns differ).
+    if !mat.claims.is_empty() {
+        return Ok(Verdict::Insufficient("claims unsigned"));
+    }
     let outcome = rules::grade(&target, &mat, &mat, Some(policy));
     Ok(verdict_of(outcome))
 }

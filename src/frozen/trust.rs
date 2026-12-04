@@ -213,7 +213,9 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
 ///
 /// [`TrustFault::Pack`] `pack-tail-bytes` when the bytes are not in the file,
 /// `pack-tail-id` when they are not the chain endpoint, `release-withdrawn`
-/// or `release-endpoint-key` when the endpoint is not a pack the device may move to.
+/// or `release-endpoint-key` when the endpoint is not a pack the device may move to
+/// (`release-withdrawn` also when a listed-withdrawn seal of the chain seals
+/// the same body).
 pub fn admit_release(judgment: &Judgment, path: &[Seal], seal_ce: &[u8], after: u64) -> Result<(u64, Hash), TrustFault> {
     if judgment.kept == 0 {
         return Err(TrustFault::pack("pack-not-builtin"));
@@ -221,15 +223,15 @@ pub fn admit_release(judgment: &Judgment, path: &[Seal], seal_ce: &[u8], after: 
     let kept = path.get(..judgment.kept).ok_or(TrustFault::pack("pack-path-signature"))?;
     let head = kept.last().ok_or(TrustFault::pack("pack-not-builtin"))?;
     let view = judgment.bundle.view();
-    let (target_seq, id, key) = {
+    let (target_seq, id, key, root) = {
         let target = match_tail(judgment, seal_ce)?;
         let id = target.id().map_err(|_| TrustFault::pack("pack-tail-bytes"))?;
-        (target.seq, id, target.sig.key().clone())
+        (target.seq, id, target.sig.key().clone(), target.root)
     };
     if target_seq <= after || target_seq <= head.seq {
         return Err(TrustFault::pack("release-behind"));
     }
-    if view.is_withdrawn(target_seq, &id) {
+    if view.is_withdrawn(target_seq, &id) || judgment.bundle.withdraws_body(&root) {
         return Err(TrustFault::pack("release-withdrawn"));
     }
     if !view.may_sign(Role::Release, &key) {

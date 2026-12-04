@@ -7,6 +7,15 @@
 //! bytes live at once. Each test holds one lock for its whole run, so only
 //! one test measures at a time.
 
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod ci_common;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod e4_common;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod e6b_support;
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod replay_common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1075,8 +1084,10 @@ fn long_table_name_formal(name_len: usize, rows: usize, trusted: &ReleaseProfile
     file
 }
 
-/// 1500 rows of one table with a 256 KiB name: each packed row keeps its own
-/// copy of the name, 384 MiB from a file of about 380 KiB.
+/// 1500 rows of one table with a 256 KiB name: each packed row would keep
+/// its own copy of the name, 384 MiB from a file of about 380 KiB. A table
+/// name is at most 255 bytes, as writers make it (Mythos F-1), so the file
+/// is refused before any row is copied.
 #[test]
 fn packed_rows_count_the_table_name_of_every_row() {
     let _serial = serial();
@@ -1087,6 +1098,361 @@ fn packed_rows_count_the_table_name_of_every_row() {
     let candidate = Candidate::open(&file).expect("formal frame");
     let (got, peak) = peak_during(|| catch_unwind(AssertUnwindSafe(|| bind_release(&file, &candidate, &trusted).err())));
     let got = got.unwrap_or_else(|_| panic!("bind_release panicked"));
-    assert!(copy_limit(got.as_ref(), file.len()), "long table name: {got:?}");
-    assert!(peak < file.len() + budget + (8 << 20), "bind_release held {peak} bytes at once");
+    assert!(matches!(got, Some(Error::Limit { what: "table name", max: 255 })), "long table name: {got:?}");
+    assert!(peak < file.len() + (8 << 20), "bind_release held {peak} bytes at once");
+}
+
+const SEC_HIDX: u16 = 5;
+
+/// Offset, inside `RECS`, of the first row entry of table 0.
+fn first_row(pack: &[u8]) -> usize {
+    let (_, off, _) = section(pack, SEC_RECS);
+    read_u32(pack, off + 12 + 8) as usize
+}
+
+/// Mythos F-1: rows that all name the same id bytes. Each row's id fits
+/// the id region; together they do not, and every later pass would read
+/// the shared bytes once per row.
+#[test]
+fn overlapping_record_ids_are_refused_at_open() {
+    let _serial = serial();
+    let pack = default_pack();
+    assert!(Frozen::from_bytes(&pack, OpenCheck::Crc).is_ok());
+    let row = first_row(&pack);
+    let (_, off, _) = section(&pack, SEC_RECS);
+    let first_id = read_u32(&pack, off + row);
+    // Row 0 and row 1 both name the four id bytes "a1a2".
+    let bad = with_u32(&pack, SEC_RECS, row + 4, 4);
+    let bad = with_u32(&bad, SEC_RECS, row + 24, first_id);
+    let bad = with_u32(&bad, SEC_RECS, row + 28, 4);
+    let got = Frozen::from_bytes(&bad, OpenCheck::Crc).err();
+    assert!(matches!(got, Some(Error::Corrupt { what: "record ids overlap", .. })), "{got:?}");
+}
+
+/// `count` records `r00000`.. of table `cards`, hot and uncompressed.
+fn rows_pack(count: usize) -> Vec<u8> {
+    let records = (0..count)
+        .map(|i| Record::Live { id: format!("r{i:05}"), fields: vec![field("w", (i % 200) as u8, Value::Int(1))] })
+        .collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    build_pack(&src, &FreezeProfile::default()).expect("pack")
+}
+
+/// Mythos F-1: every row put in one run of hash slots from slot 0 (a
+/// layout `Crc` does not walk) and a self-test of many misses. Each miss
+/// that starts in the run walks it to its end; the self-test used to take
+/// time that grows with rows times queries. It now stops at its work bound.
+#[test]
+fn a_self_test_walking_a_crowded_run_stops_at_its_work_bound() {
+    const ROWS: usize = 2048;
+    const MISSES: usize = 40_000;
+    let _serial = serial();
+    let pack = rows_pack(ROWS);
+    let (_, off, _) = section(&pack, SEC_HIDX);
+    let capacity = read_u32(&pack, off + 4) as usize;
+    let mut slots = 1u32.to_le_bytes().to_vec();
+    slots.extend_from_slice(&(capacity as u32).to_le_bytes());
+    for slot in 0..capacity {
+        let row = if slot < ROWS { slot as u32 } else { u32::MAX };
+        slots.extend_from_slice(&row.to_le_bytes());
+    }
+    let crowded = replace_section(&pack, SEC_HIDX, &slots);
+    let mut tests = 1u32.to_le_bytes().to_vec();
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&(MISSES as u32).to_le_bytes());
+    for i in 0..MISSES {
+        for text in ["cards".to_owned(), format!("zz{i:06}")] {
+            tests.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            tests.extend_from_slice(text.as_bytes());
+        }
+    }
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&[0; 32]);
+    let bad = replace_section(&crowded, SEC_SELFTEST, &tests);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("crc open does not walk the slots");
+    let got = opened.selftest().err();
+    assert!(matches!(got, Some(Error::Limit { what: "pack work", .. })), "crowded self-test: {got:?}");
+    // The pack as built passes its own self-test well inside the bound.
+    Frozen::from_bytes(&pack, OpenCheck::Full).expect("full open").selftest().expect("selftest");
+}
+
+/// Mythos F-1: a pack built honestly from 4096 ids chosen so their hash
+/// slots all start in the first eight. The writer lays them out as one run
+/// of 4096 slots, a valid table: a full open's walk finds every row, but
+/// each search walks the run from its start, about 8 million probes for a
+/// file of about 600 KB. The walk stops at its work bound instead of taking
+/// time that grows with the square of the rows.
+#[test]
+fn a_full_open_over_one_crowded_run_stops_at_its_work_bound() {
+    const ROWS: usize = 4096;
+    let _serial = serial();
+    let plain = rows_pack(ROWS);
+    let (_, off, _) = section(&plain, SEC_HIDX);
+    let mask = read_u32(&plain, off + 4) as u64 - 1;
+    let mut ids = Vec::with_capacity(ROWS);
+    let mut n = 0u64;
+    while ids.len() < ROWS {
+        let id = format!("k{n:07}");
+        if id_slot_hash(id.as_bytes()) & mask < 8 {
+            ids.push(id);
+        }
+        n += 1;
+    }
+    let records = ids.iter().map(|id| Record::Live { id: id.clone(), fields: vec![field("w", 1, Value::Int(1))] }).collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let crowded = build_pack(&src, &FreezeProfile::default()).expect("pack");
+    let (_, off, _) = section(&crowded, SEC_HIDX);
+    assert_eq!(read_u32(&crowded, off + 4) as u64 - 1, mask, "same capacity");
+    let got = Frozen::from_bytes(&crowded, OpenCheck::Full).err();
+    assert!(matches!(got, Some(Error::Limit { what: "pack work", .. })), "crowded full open: {got:?}");
+    // The same rows under ordinary ids walk well inside the bound.
+    Frozen::from_bytes(&plain, OpenCheck::Full).expect("plain full open");
+}
+
+/// Mythos F-7: a candidate and a file it was not opened from (here, half
+/// of it) are an error, not an out-of-range slice.
+#[test]
+fn a_candidate_with_another_file_is_an_error_not_a_panic() {
+    let _serial = serial();
+    let file = formal_from(&default_pack(), vec![0xff]);
+    let candidate = Candidate::open(&file).expect("formal frame");
+    let half = &file[..file.len() / 2];
+    let got = catch_unwind(|| cretula::frozen::pack::selftest_digests(half, &candidate).err());
+    let got = got.unwrap_or_else(|_| panic!("selftest_digests panicked on a short file"));
+    assert!(got.is_some(), "a short file passed");
+}
+
+/// Mythos F-7: a record body too short for its field count yields an
+/// error from `fields()`, as `field()` does, not an empty iterator.
+#[test]
+fn a_short_record_body_is_an_error_in_fields() {
+    let _serial = serial();
+    let pack = default_pack();
+    let row = first_row(&pack);
+    let bad = with_u32(&pack, SEC_RECS, row + 12, 2);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("crc open does not walk bodies");
+    let rec = opened.get("cards", "a1").expect("lookup").expect("row");
+    let first = rec.fields().next();
+    assert!(matches!(first, Some(Err(_))), "a two-byte body read as no fields");
+}
+
+/// Mythos F-3: a list of a million one-byte nulls becomes a million 32-byte
+/// values while the full open checks the record hash. Those values now
+/// count toward the same copy bound as the text a proof pass copies. Here
+/// 53 records each copy one shared 8 KiB string through 1000 references
+/// (about 434 MB in all, under the bound of 256 times the file) and one
+/// record holds the nulls (about 35 MB more as values): under the bound when
+/// only the text counted, over it with the values.
+#[test]
+fn values_built_from_a_record_count_toward_the_copy_bound() {
+    const NULLS: usize = 1 << 20;
+    const RECORDS: usize = 53;
+    const REFS: usize = 1000;
+    let _serial = serial();
+    let text = varied_text(8 << 10);
+    let mut records = vec![Record::Live { id: "n".to_owned(), fields: vec![field("nulls", 1, Value::List(vec![Value::Null; NULLS]))] }];
+    for i in 0..RECORDS {
+        records.push(Record::Live {
+            id: format!("t{i:03}"),
+            fields: vec![field("tags", (i % 200) as u8, Value::List(vec![Value::Str(text.clone()); REFS]))],
+        });
+    }
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    let pack = build_pack(&src, &FreezeProfile::default()).expect("pack");
+    let budget = PROOF_COPY_RATIO as usize * pack.len();
+    let text_copies = RECORDS * REFS * text.len();
+    let values = 32 * (NULLS + RECORDS * REFS);
+    assert!(text_copies + 4 * pack.len() < budget, "the text alone must fit: file {} bytes", pack.len());
+    assert!(text_copies + values > budget + 4 * pack.len(), "the values must not fit: file {} bytes", pack.len());
+    let (got, peak) = peak_during(|| Frozen::from_bytes(&pack, OpenCheck::Full).err());
+    assert!(copy_limit(got.as_ref(), pack.len()), "values were not counted: {got:?}");
+    assert!(peak < pack.len() + budget + (8 << 20), "the full open held {peak} bytes at once");
+}
+
+/// A CE value of `depth` nested lists, each declaring `count` items, then
+/// `count` nulls: every level's count fits what is left of the bytes.
+fn nested_lists(depth: usize, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..depth {
+        out.push(0x07);
+        cretula::varint::encode_u64(count as u64, &mut out);
+    }
+    out.resize(out.len() + count, 0);
+    out
+}
+
+/// Mythos A-2: a CE value does not reserve its declared count at every
+/// nesting level. Sixty lists of 4 Mi items each used to ask for
+/// 60 × 128 MiB at once; what is left is the innermost list that does
+/// decode, about 32 bytes per input byte.
+#[test]
+fn nested_ce_lists_do_not_reserve_their_counts() {
+    let _serial = serial();
+    let bomb = nested_lists(60, 4 << 20);
+    let (got, peak) = peak_during(|| ce::decode(&bomb).is_err());
+    assert!(got, "the nested lists decoded");
+    assert!(peak < 40 * bomb.len(), "a {}-byte value held {peak} bytes at once", bomb.len());
+}
+
+/// Mythos A-6: a 16 MiB trust bundle whose anchor count fills the file
+/// (four bytes per item) does not reserve that many statements.
+#[test]
+fn a_trust_bundle_does_not_reserve_its_declared_count() {
+    use cretula::evidence::trust_bundle::{MAX_TRUST_BUNDLE_LEN, TrustBundle};
+
+    let _serial = serial();
+    let body_len = MAX_TRUST_BUNDLE_LEN - 4;
+    let room = (body_len - 16) / 4;
+    let mut file = b"VTB1".to_vec();
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&u32::try_from(room).expect("count").to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.resize(body_len, 0);
+    let crc = crc32c(&file);
+    file.extend_from_slice(&crc.to_le_bytes());
+    let (got, largest) = largest_during(|| TrustBundle::decode(&file).is_err());
+    assert!(got, "an empty statement decoded");
+    assert!(largest < LARGE, "a {}-byte bundle asked for {largest} bytes", file.len());
+}
+
+/// Mythos A-2 through the whole `verify_pack` entry, on a real sealed pack
+/// whose `REQM` is replaced by the report's two shapes: 8 MiB of one flat
+/// list and 4 MiB of sixty nested lists.
+#[cfg(all(feature = "raw", feature = "admin"))]
+mod signed_pack {
+    use std::sync::OnceLock;
+
+    use cretula::evidence::Seal;
+    use cretula::frozen::offline::{self, PackFault, PackInputs};
+    use cretula::frozen::pack::Candidate;
+    use cretula::frozen_profile::ReleaseProfile;
+
+    use super::ci_common::{Line, insert_step};
+    use super::e6b_support::*;
+    use super::replay_common::T0;
+    use super::{crc32c, nested_lists, peak_during, serial};
+
+    const SEC_REQM: u16 = 15;
+    /// A key that holds no role on the fixture chain.
+    const STRANGER: u8 = 0x5a;
+    /// Far below either bomb's reservation (the report measured 268 MiB and
+    /// 8 GiB), far above what checking an honest pack takes (16 KiB).
+    const PEAK_CAP: usize = 2 << 20;
+
+    struct Sealed {
+        profile: ReleaseProfile,
+        rel: Seal,
+        file: Vec<u8>,
+    }
+
+    fn db_pack() -> &'static Sealed {
+        static FX: OnceLock<Sealed> = OnceLock::new();
+        FX.get_or_init(|| {
+            let profile = db_profile(&["w"], &[], &[]);
+            let mut line = Line::new(&root_with(&profile));
+            line.push("B", "G", T0 + 10, &insert_step("ada", "b", 3));
+            let repo = line.materialize();
+            let dir = std::env::temp_dir().join(format!("decode-reserve-pack-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            let signed = agreed(&repo, "B", None, &dir, &spec(&profile)).expect("agreed");
+            let (rel, file) = seal_pack(&signed, &device(), &inputs_of(&profile)).expect("sealed");
+            let _ = std::fs::remove_dir_all(&dir);
+            Sealed { profile, rel, file }
+        })
+    }
+
+    /// The fixture body with its `REQM` replaced by `bytes`.
+    fn body_with_reqm(bytes: &[u8]) -> Vec<u8> {
+        let file = &db_pack().file;
+        let body_len = u32::from_le_bytes(file[92..96].try_into().expect("body_len")) as usize;
+        let body = &file[..body_len];
+        let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("u64")) as usize;
+        let count = u32::from_le_bytes(body[84..88].try_into().expect("count")) as usize;
+        let entry = (0..count)
+            .map(|i| 96 + i * 32)
+            .find(|at| u16::from_le_bytes(body[*at..*at + 2].try_into().expect("kind")) == SEC_REQM)
+            .expect("REQM");
+        let (off, len) = (u64_at(entry + 8), u64_at(entry + 16));
+        let mut out = body[..off].to_vec();
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(&body[off + len..]);
+        for at in (0..count).map(|i| 96 + i * 32) {
+            let start = u64::from_le_bytes(out[at + 8..at + 16].try_into().expect("off")) as usize;
+            if start > off {
+                out[at + 8..at + 16].copy_from_slice(&((start - len + bytes.len()) as u64).to_le_bytes());
+            }
+        }
+        out[entry + 16..entry + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[entry + 24..entry + 28].copy_from_slice(&crc32c(bytes).to_le_bytes());
+        let total = u32::try_from(out.len()).expect("body_len");
+        out[92..96].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    /// A CE value of one flat list of `count` nulls.
+    fn flat_list(count: usize) -> Vec<u8> {
+        let mut out = vec![0x07];
+        cretula::varint::encode_u64(count as u64, &mut out);
+        out.resize(out.len() + count, 0);
+        out
+    }
+
+    fn bombs() -> [(&'static str, Vec<u8>); 2] {
+        [("flat 8 MiB", flat_list(8 << 20)), ("nested 4 MiB", nested_lists(60, 4 << 20))]
+    }
+
+    fn verify(file: &[u8], trust: &[u8]) -> Option<PackFault> {
+        let profile = db_pack().profile.to_ce().expect("profile");
+        offline::verify_pack(
+            file,
+            &PackInputs {
+                trust_bundle: trust,
+                genesis: s0().id().expect("genesis"),
+                min_anchor: (1, s1().id().expect("id")),
+                profile: &profile,
+                manifest: b"cretula-manifest 1\n",
+            },
+        )
+        .err()
+    }
+
+    /// Signed by a key the trust bundle does not vouch for: refused before
+    /// `REQM` is decoded at all.
+    #[test]
+    fn an_oversized_profile_section_of_an_untrusted_pack_is_not_decoded() {
+        let _serial = serial();
+        let fx = db_pack();
+        let snapshot = Candidate::open(&fx.file).expect("opens").snapshot_seal().to_vec();
+        let trust = trust_of(&device(), &fx.rel);
+        for (what, reqm) in bombs() {
+            let (_, file) = reseal_by(STRANGER, &body_with_reqm(&reqm), &builtin_seal(), &snapshot);
+            let (got, peak) = peak_during(|| verify(&file, &trust));
+            let err = got.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(matches!(err, PackFault::Untrusted { .. }), "{what}: {err:?}");
+            assert!(peak < PEAK_CAP, "{what}: a {}-byte pack held {peak} bytes at once", file.len());
+        }
+    }
+
+    /// Signed by the release key and listed: refused at the `REQM` cap,
+    /// before it is decoded. The self-test before it may hold one copy of
+    /// the file, not a multiple.
+    #[test]
+    fn an_oversized_profile_section_is_refused_at_its_cap() {
+        let _serial = serial();
+        let fx = db_pack();
+        let snapshot = Candidate::open(&fx.file).expect("opens").snapshot_seal().to_vec();
+        for (what, reqm) in bombs() {
+            let (rel, file) = reseal(&body_with_reqm(&reqm), &builtin_seal(), &snapshot);
+            let trust = trust_of(&device(), &rel);
+            let (got, peak) = peak_during(|| verify(&file, &trust));
+            let err = got.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(matches!(&err, PackFault::Corrupt(why) if why.contains("reqm")), "{what}: {err:?}");
+            assert!(peak < file.len() + PEAK_CAP, "{what}: a {}-byte pack held {peak} bytes at once", file.len());
+        }
+    }
 }

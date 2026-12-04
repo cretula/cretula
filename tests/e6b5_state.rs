@@ -277,7 +277,7 @@ fn open_act(dev: &Device, trust: &[u8], file: Vec<u8>) -> Result<Activation, Sta
 }
 
 fn cfg(builtin: &Seal, floor: Option<(u64, Hash)>) -> DeviceConfig {
-    DeviceConfig { genesis: aid(&a0()), builtin: builtin.clone(), anchor_floor: floor }
+    DeviceConfig { genesis: aid(&a0()), builtin: builtin.clone(), anchor_floor: floor, release_floor: None }
 }
 
 struct World {

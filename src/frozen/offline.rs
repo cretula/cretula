@@ -14,22 +14,28 @@
 //! Three layers, all of which must hold:
 //!
 //! 1. [`PackLevel::Structure`], with no trust material: the 1.1 frame, the
-//!    hash copy, every checksum, the self-test, both seal encodings and
-//!    signatures, the Release seal bound to the pack hash, the Snapshot seal
-//!    bound to the `SRCS` state and the header root, and the `REQM` and
-//!    `SLCW` sections decoded (`REQM` bound to the header profile hash).
+//!    hash copy, every checksum, both seal encodings and signatures, the
+//!    Release seal bound to the pack hash, and the Snapshot seal bound to
+//!    the `SRCS` state and the header root. Nothing the pack sizes itself is
+//!    decoded here beyond fixed caps.
 //! 2. [`PackLevel::Chain`]: the trust bundle verifies from the pinned
 //!    genesis through the lowest accepted anchor
 //!    ([`PackInputs::min_anchor`]; the anchor chain must contain exactly that
 //!    `(seq, anchor_id)`), the pack's Release seal is a seal of that bundle's
-//!    release chain, is not withdrawn under its newest anchor, and is signed
-//!    by a key that is a release key there (a revoked or retired release key
-//!    no longer vouches for a pack, as on a device), and the Snapshot key is
-//!    a current owner or maintainer key there. A bundle whose release chain a
-//!    cut voids is refused whole.
+//!    release chain, is not withdrawn under its newest anchor (nor is the
+//!    same body under another listed-withdrawn seal of that chain), and is
+//!    signed by a key that is a release key there (a revoked or retired
+//!    release key no longer vouches for a pack, as on a device), and the
+//!    Snapshot key is a current owner or maintainer key there. A bundle whose
+//!    release chain a cut voids, or that forks at a withdrawn seq, is
+//!    refused whole. Only then are the self-test and the `REQM` and `SLCW`
+//!    sections decoded (each length against its cap first; `REQM` bound to
+//!    the header profile hash): the heavy parsing runs on a body the trusted
+//!    release key signed.
 //! 3. [`PackLevel::Admitted`]: the pack delivers the trusted profile and the
-//!    trusted required list, through the engine's formal admission. For a
-//!    slice anchored in a state, the slice root is the Snapshot state hash.
+//!    trusted required list, through the engine's formal admission: `SRCS`
+//!    names the profile's tree, the slice climbs to a state of that tree, and
+//!    the slice root is the Snapshot state hash.
 //!
 //! A version this build does not read (the pack, a section, a seal scope,
 //! the trust bundle, the profile) is [`PackFault::Unsupported`]. A trusted
@@ -41,9 +47,12 @@
 //! genesis passes `(0, genesis)` and the report says so
 //! ([`PackReport::genesis_only`]). Without it, a chain forked from the
 //! genesis would pass. Offline verification knows only the revocations in
-//! the trust bundle it was given; compare [`PackReport::anchor_head`] and
-//! [`PackReport::release_seal_seq`] with what the publisher currently
-//! announces.
+//! the trust bundle it was given; compare [`PackReport::anchor_head`],
+//! [`PackReport::release_seal_id`], and [`PackReport::pack_hash`] (not the
+//! seq alone: two seals can share a seq) with what the publisher currently
+//! announces. An accepted pack is acceptable under the given trust
+//! material, not necessarily the newest release: [`PackReport::superseded`]
+//! says the bundle holds a later one ([`PackReport::release_head`]).
 //!
 //! A VPK 1.0 local pack passes at most the first layer and is reported as
 //! [`PackFault::LocalPack`]: it is not a formal release.
@@ -76,7 +85,7 @@
 //! and [`TableNeed::try_new`](super::verified::TableNeed::try_new) require.
 //! A file with the first line only requires nothing.
 
-use super::format::{MAGIC, MAJOR, MINOR, SEC_REQM, SEC_SLCW, SEC_SRCS, TRAILER};
+use super::format::{MAGIC, MAJOR, MINOR, REQM_MAX, SEC_REQM, SEC_SLCW, SEC_SRCS, TRAILER};
 use super::pack::{Candidate, Frozen, OpenCheck, bind_release, selftest_formal};
 use super::source::Source;
 use super::trust::Adopted;
@@ -86,7 +95,6 @@ use crate::error::Error;
 use crate::evidence::trust_bundle::{BundleFault, MAX_TRUST_BUNDLE_LEN, TrustFloor, open_trust_bundle, seal_bytes, seal_from_bytes};
 use crate::evidence::{MAINTAINER, OWNER, Role, Scope, Seal};
 use crate::frozen_profile::{ReleaseProfile, SLCW_MAX, Skeleton};
-use crate::proof::Anchor;
 
 /// First line of a required list file.
 pub const MANIFEST_MAGIC: &str = "cretula-manifest 1";
@@ -122,7 +130,7 @@ pub struct PackInputs<'a> {
 /// How far a pack got. Each layer needs the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackLevel {
-    /// Frame, hashes, self-test, and seal signatures. No trust material.
+    /// Frame, hashes, and seal signatures. No trust material.
     Structure,
     /// The release chain reaches the trusted genesis and lowest anchor.
     Chain,
@@ -158,6 +166,11 @@ pub struct PackReport {
     pub pack_hash: Hash,
     /// The lowest accepted anchor was the genesis itself.
     pub genesis_only: bool,
+    /// `(seq, seal_id)` of the last release seal in the trust bundle.
+    pub release_head: (u64, Hash),
+    /// The trust bundle holds a later release than this pack. The pack is
+    /// still acceptable under that bundle; it is not the newest release.
+    pub superseded: bool,
 }
 
 /// Why a pack was not accepted.
@@ -248,7 +261,7 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
     let profile = ReleaseProfile::from_ce(inputs.profile).map_err(|err| PackFault::Input(format!("profile: {err}")))?;
     let trusted_profile = profile.profile_hash().map_err(|err| PackFault::Input(format!("profile: {err}")))?;
     let manifest = parse_manifest(inputs.manifest).map_err(PackFault::Input)?;
-    let opened = structure(file)?;
+    let opened = frame(file)?;
     let floor = TrustFloor {
         anchor: Some(inputs.min_anchor),
         release: None,
@@ -263,7 +276,7 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
         return Err(untrusted(PackLevel::Structure, "pack-not-in-trust"));
     }
     let view = bundle.view();
-    if view.is_withdrawn(opened.release.seq, &opened.release_id) {
+    if view.is_withdrawn(opened.release.seq, &opened.release_id) || bundle.withdraws_body(&opened.release.root) {
         return Err(untrusted(PackLevel::Structure, "release-withdrawn"));
     }
     if !view.may_sign(Role::Release, opened.release.sig.key()) {
@@ -277,22 +290,25 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
     if !view.may_sign(role, opened.snapshot.sig.key()) {
         return Err(untrusted(PackLevel::Structure, "pack-snapshot-role"));
     }
+    // Only now, on a body a current release key of the trusted chain signed,
+    // are the self-test and the encoded sections decoded.
+    signed_sections(file, &opened.candidate)?;
     if trusted_profile != opened.candidate.profile_hash() {
         return Err(untrusted(PackLevel::Chain, "policy-profile"));
     }
-    let bound = bind_release(file, &opened.candidate, &profile).map_err(|err| match err {
+    bind_release(file, &opened.candidate, &profile).map_err(|err| match err {
         Error::Invalid { .. } => untrusted(PackLevel::Chain, "policy-delivery"),
         other => frame_fault(other),
     })?;
-    if matches!(bound.slice.anchor, Anchor::State { .. }) && bound.slice.root != opened.snapshot.root {
-        return Err(tampered("slice root"));
-    }
     let adopted = Adopted {
         seq: opened.release.seq,
         seal_id: opened.release_id,
         pack_hash: opened.candidate.pack_hash(),
     };
+    // `verify_formal` ties the delivered tree to the profile and the slice
+    // root to the Snapshot state, as on a device.
     verify_formal(file, &TrustedInputs { profile, manifest }, &adopted).map_err(policy_fault)?;
+    let release_head = bundle.release_head().unwrap_or((opened.release.seq, opened.release_id));
     Ok(PackReport {
         level: PackLevel::Admitted,
         anchor_head: bundle.anchor_head(),
@@ -300,6 +316,8 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
         release_seal_id: opened.release_id,
         pack_hash: opened.candidate.pack_hash(),
         genesis_only: inputs.min_anchor.0 == 0,
+        release_head,
+        superseded: release_head.0 > opened.release.seq,
     })
 }
 
@@ -348,16 +366,21 @@ fn is_local(file: &[u8]) -> bool {
     file.len() >= 8 && &file[..4] == MAGIC && file[4..6] == MAJOR.to_le_bytes() && file[6..8] == MINOR.to_le_bytes()
 }
 
-/// The first layer. Needs no trust material.
-fn structure(file: &[u8]) -> Result<Opened, PackFault> {
+/// The first layer. Needs no trust material, and decodes nothing whose size
+/// the pack chooses past fixed caps: the frame, both seals and their
+/// signatures, the Release root against the body hash, the Snapshot state
+/// against `SRCS`, and the header root `SRCS` selects. The self-test and
+/// `REQM`/`SLCW` wait for [`signed_sections`].
+fn frame(file: &[u8]) -> Result<Opened, PackFault> {
     if is_local(file) {
-        return match Frozen::from_bytes(file, OpenCheck::Full) {
+        // The frame and the checksums only: a 1.0 pack is refused either
+        // way, and a full open of bytes nobody signed is work for nothing.
+        return match Frozen::from_bytes(file, OpenCheck::Crc) {
             Ok(_) => Err(PackFault::LocalPack),
             Err(err) => Err(frame_fault(err)),
         };
     }
     let candidate = Candidate::open(file).map_err(frame_fault)?;
-    selftest_formal(file, &candidate).map_err(frame_fault)?;
     let release = seal_from_bytes(candidate.release_seal()).map_err(|err| seal_fault(err, "release seal"))?;
     let snapshot = seal_from_bytes(candidate.snapshot_seal()).map_err(|err| seal_fault(err, "snapshot seal"))?;
     if release.scope != Scope::Release || release.check().is_err() {
@@ -382,15 +405,6 @@ fn structure(file: &[u8]) -> Result<Opened, PackFault> {
     if source.selected_root().map_err(frame_fault)? != candidate.root() {
         return Err(tampered("tree root"));
     }
-    let reported = ReleaseProfile::from_ce(section(file, &candidate, SEC_REQM, "manifest section")?).map_err(frame_fault)?;
-    if reported.profile_hash().map_err(frame_fault)? != candidate.profile_hash() {
-        return Err(tampered("profile hash"));
-    }
-    let slcw = section(file, &candidate, SEC_SLCW, "witness section")?;
-    if slcw.len() as u64 > SLCW_MAX {
-        return Err(frame_fault(Error::Limit { what: "slcw", max: SLCW_MAX }));
-    }
-    Skeleton::decode(slcw).map_err(frame_fault)?;
     let release_id = release.id().map_err(|err| seal_fault(err, "release seal"))?;
     Ok(Opened {
         candidate,
@@ -398,6 +412,27 @@ fn structure(file: &[u8]) -> Result<Opened, PackFault> {
         release_id,
         snapshot,
     })
+}
+
+/// The rest of the first layer, run once the trust bundle vouches for the
+/// Release seal: the self-test, then `REQM` and `SLCW`, each length checked
+/// against its cap before it is decoded.
+fn signed_sections(file: &[u8], candidate: &Candidate) -> Result<(), PackFault> {
+    selftest_formal(file, candidate).map_err(frame_fault)?;
+    let reqm = section(file, candidate, SEC_REQM, "manifest section")?;
+    if reqm.len() as u64 > REQM_MAX {
+        return Err(frame_fault(Error::Limit { what: "reqm", max: REQM_MAX }));
+    }
+    let reported = ReleaseProfile::from_ce(reqm).map_err(frame_fault)?;
+    if reported.profile_hash().map_err(frame_fault)? != candidate.profile_hash() {
+        return Err(tampered("profile hash"));
+    }
+    let slcw = section(file, candidate, SEC_SLCW, "witness section")?;
+    if slcw.len() as u64 > SLCW_MAX {
+        return Err(frame_fault(Error::Limit { what: "slcw", max: SLCW_MAX }));
+    }
+    Skeleton::decode(slcw).map_err(frame_fault)?;
+    Ok(())
 }
 
 fn section<'a>(file: &'a [u8], candidate: &Candidate, kind: u16, what: &str) -> Result<&'a [u8], PackFault> {

@@ -113,8 +113,11 @@ impl DeviceDir {
     /// Installs a pack from its bytes and the trust file issued with it,
     /// against what the app bound at [`DeviceDir::open`]. What the app may
     /// keep as its protected highest anchor is `device().durable_anchor()`,
-    /// read after the call: an update whose directory sync failed leaves it
-    /// at the last durable value, whatever `high_anchor()` now serves.
+    /// with `device().durable_release()` beside it (both go back in as the
+    /// `DeviceConfig` floors at the next open), read after the call: an
+    /// update whose directory sync failed leaves them at the last durable
+    /// value, whatever `high_anchor()` now serves. A commit that holds
+    /// deletes the pack files the state no longer names and any `.part`.
     ///
     /// # Errors
     ///
@@ -212,6 +215,12 @@ fn device_name(name: &str) -> bool {
         && raw.iter().enumerate().all(|(at, byte)| if at == 64 { *byte == b'-' } else { matches!(byte, b'0'..=b'9' | b'a'..=b'f') })
 }
 
+/// A pack file or a partial write of one: the only names a sweep deletes.
+fn sweepable(name: &str) -> bool {
+    let pack = name.strip_suffix(PART_SUFFIX).unwrap_or(name);
+    pack != STATE_NAME && pack != STATE_TEMP && device_name(pack)
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StateFault> {
     let mut file = crate::fsperm::private_options()
         .write(true)
@@ -299,17 +308,46 @@ impl Durable for FsDir {
     }
 
     fn read(&self, name: &str) -> Option<Vec<u8>> {
+        self.read_state(name).ok().flatten()
+    }
+
+    fn read_state(&self, name: &str) -> Result<Option<Vec<u8>>, StateFault> {
         if !device_name(name) {
-            return None;
+            return Ok(None);
         }
-        let file = File::open(self.root.join(name)).ok()?;
-        let len = file.metadata().ok()?.len();
+        let file = match File::open(self.root.join(name)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StateFault::Io("io-read")),
+        };
+        let len = file.metadata().map_err(|_| StateFault::Io("io-read"))?.len();
         if len > MAX_FILE_LEN {
-            return None;
+            return Err(StateFault::Io("io-read"));
         }
-        let mut out = Vec::with_capacity(usize::try_from(len).ok()?);
-        file.take(MAX_FILE_LEN).read_to_end(&mut out).ok()?;
-        Some(out)
+        let mut out = Vec::with_capacity(usize::try_from(len).map_err(|_| StateFault::Io("io-read"))?);
+        file.take(MAX_FILE_LEN).read_to_end(&mut out).map_err(|_| StateFault::Io("io-read"))?;
+        Ok(Some(out))
+    }
+
+    fn list(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| sweepable(name))
+            .collect()
+    }
+
+    fn delete(&mut self, name: &str) -> Result<(), StateFault> {
+        if !sweepable(name) {
+            return Err(StateFault::Io("io-name"));
+        }
+        match fs::remove_file(self.root.join(name)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(StateFault::Io("io-delete")),
+        }
     }
 
     fn write_sync(&mut self, name: &str, bytes: &[u8], point: Cut) -> Result<(), StateFault> {

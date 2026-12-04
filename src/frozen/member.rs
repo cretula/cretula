@@ -14,7 +14,12 @@
 //! record version sits in the signed tree of level at least L. It does not
 //! say the record's grade is exactly L. Snapshot role, scope, state, view,
 //! and the genesis anchor id are a second column. They come from the caller.
-//! A hash inside the proof is not a genesis anchor.
+//! A hash inside the proof is not a genesis anchor. That column verifies no
+//! signature: it only checks the caller's claim is consistent with the root
+//! the math rebuilt, and the report says `trust claim-consistent` and
+//! `signature unchecked`. Whether a Snapshot signed that root is for the
+//! caller to establish apart. The table and id lines are escaped, so a
+//! line break in an id cannot forge another line.
 //!
 //! Slices use [`Slice::decode`](crate::proof::Slice::decode) and
 //! [`verify_slice`](crate::proof::verify_slice). Trust for a slice is still
@@ -268,6 +273,8 @@ pub struct Columns {
 
 impl Columns {
     /// Process status: `0` both accepted, `2` math failed, `3` trust failed.
+    /// "Trust accepted" means the caller's claim is consistent with the
+    /// rebuilt root; no signature is verified here.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         if self.math.is_err() {
@@ -306,15 +313,17 @@ impl Columns {
             out.push_str(&format!("tree {}\n", tree_word(tree)));
         }
         if let Some(table) = &math.table {
-            out.push_str(&format!("table {table}\n"));
+            out.push_str(&format!("table {}\n", table.escape_debug()));
         }
         if let Some(id) = &math.id {
-            out.push_str(&format!("id {id}\n"));
+            out.push_str(&format!("id {}\n", id.escape_debug()));
         }
         out.push_str("math ok\n");
         match &self.trust {
             TrustColumn::Ok(trust) => {
-                out.push_str("trust ok\n");
+                // Every value below is the caller's; no seal was read.
+                out.push_str("trust claim-consistent\n");
+                out.push_str("signature unchecked\n");
                 out.push_str(&format!("anchor {}\n", trust.anchor_id.to_hex()));
                 out.push_str(&format!("role {}\n", role_name(trust.role)));
                 out.push_str(&format!("scope {}\n", scope_name(trust.scope)));

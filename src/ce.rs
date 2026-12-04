@@ -42,6 +42,11 @@ pub(crate) const TAG_REF: u8 = 0x09;
 /// the stack.
 pub const MAX_DEPTH: usize = 64;
 
+/// Items a list or map reserves before decoding them. A count only has to
+/// fit one byte per item while a decoded item takes far more, and every
+/// nesting level reserves again: more items grow as they decode.
+const PREALLOC_ITEMS: usize = 256;
+
 /// A value.
 ///
 /// Map entries keep the order they were stored in, and the encoding keeps
@@ -254,7 +259,7 @@ fn decode_list(input: &[u8], depth: usize) -> Result<(Value, usize), Error> {
         return Err(Error::DepthLimit);
     }
     let (count, mut offset) = read_count(input)?;
-    let mut items: Vec<Value> = Vec::with_capacity(count);
+    let mut items: Vec<Value> = Vec::with_capacity(count.min(PREALLOC_ITEMS));
     for _ in 0..count {
         let (item, used) = decode_value(&input[offset..], depth + 1)?;
         offset += used;
@@ -268,7 +273,7 @@ fn decode_map(input: &[u8], depth: usize) -> Result<(Value, usize), Error> {
         return Err(Error::DepthLimit);
     }
     let (count, mut offset) = read_count(input)?;
-    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(count);
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(count.min(PREALLOC_ITEMS));
     for _ in 0..count {
         let (key_used, key) = {
             let (key_bytes, key_used) = take_slice(&input[offset..])?;

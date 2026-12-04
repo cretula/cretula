@@ -273,6 +273,16 @@ path = "tests/verify_cli_pack.rs"
 required-features = ["raw", "admin"]
 
 [[test]]
+name = "verify_pack_binding"
+path = "tests/verify_pack_binding.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "device_rollback"
+path = "tests/device_rollback.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
 name = "e6b5_state"
 path = "tests/e6b5_state.rs"
 required-features = ["raw"]

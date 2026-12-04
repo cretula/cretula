@@ -423,6 +423,12 @@ impl AnchorView {
         self.statement.release_floor
     }
 
+    /// The listed withdrawals `(seq, seal_id)`, strictly ascending.
+    #[must_use]
+    pub fn withdrawn(&self) -> &[(u64, Hash)] {
+        &self.statement.withdrawn
+    }
+
     /// Whether the release seal `(seq, seal_id)` is withdrawn: below the
     /// floor or listed.
     #[must_use]
