@@ -1718,3 +1718,26 @@ fn a_synced_candidate_whose_rename_fails_was_written() {
     assert!(pending_of(&d).exists(), "the candidate is kept");
     assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
 }
+
+/// Mythos C-4: `rebuild` leaves the old store file beside the store
+/// (`<name>-backup-<txn>.vlog`), which a purge does not rewrite. The formal
+/// preview names it (names only), and names no other store's file.
+#[test]
+fn mythos_c4_the_formal_preview_names_the_engine_copies_beside_the_store() {
+    let dir = pf::Dir::new("engine-copies");
+    pf::create(OsVfs, &dir.0);
+    let at = pf::path(&dir.0);
+    let snap = open_os(&at).expect("snapshot");
+    let req = pf::request(&snap, &pf::secret(), "purger", "copies");
+    assert!(trash::preview_purge_local(&snap, &req).expect("preview").engine_copies.is_empty(), "none yet");
+    drop(snap);
+    let copy = format!("{}-backup-7.vlog", pf::NAME);
+    let vlog = std::fs::read(dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    std::fs::write(dir.0.join(&copy), &vlog).expect("the copy rebuild publishes");
+    std::fs::write(dir.0.join("other-backup-7.vlog"), b"another store").expect("another store's copy");
+    let snap = open_os(&at).expect("snapshot");
+    let pv = trash::preview_purge_local(&snap, &req).expect("preview");
+    assert_eq!(pv.engine_copies, vec![copy.clone()]);
+    assert_eq!(trash::engine_copies(&dir.0, pf::NAME).expect("list"), pv.engine_copies);
+    assert!(dir.holding(pf::SECRET.as_bytes()).contains(&copy), "the copy holds the value the purge erases");
+}

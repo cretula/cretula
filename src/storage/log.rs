@@ -114,6 +114,13 @@
 //! creates and whole-file rewrites rests on NTFS metadata journaling and is
 //! not promised beyond it; commits into an existing file are covered.
 //!
+//! Each commit is published by one slot write. An open never settles in
+//! silence on a transaction older than one `.vidx` proves committed (the
+//! index is written only after the slot is synced): that is
+//! [`Error::Corrupt`] naming `commit-slot-lost`. Without a `.vidx` that
+//! reaches the later transaction (missing, damaged, or behind), a damaged
+//! newest slot opens the store at the transaction before it.
+//!
 //! A store opened by a handle is synced (file and directory) once, and a
 //! writer syncs the file before building on a transaction it did not sync
 //! itself, so what a fresh handle sees is durable; `commit_landed` read
@@ -173,6 +180,10 @@ const RENAME_RETRIES: usize = 3;
 const VIDX_MIN_RECORDS: u64 = 64 << 10;
 /// Times a reader samples the slots again when a sample does not settle.
 const SAMPLE_TRIES: usize = 3;
+/// An open that would settle on a transaction older than one `.vidx`
+/// proves committed: a damaged slot never undoes a commit in silence.
+const SLOT_LOST: &str = "commit-slot-lost: the .vidx index records a committed transaction later than the newest readable slot; \
+keep a copy of every store file, then remove .vidx only to accept opening at the older transaction";
 
 fn not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
@@ -345,6 +356,14 @@ impl<V: Vfs> Shared<V> {
                 }
             };
             if let Some(ix) = ix {
+                if use_vidx {
+                    match self.later_commit_seen(&file, &slots, &cands, ix.txn)? {
+                        Some(true) => return Err(corrupt(SLOT_LOST)),
+                        // A writer committed while this open read: sample again.
+                        Some(false) => continue,
+                        None => {}
+                    }
+                }
                 let raw = if slots.newest_seen == Some(ix.txn) { slots.raw } else { Vec::new() };
                 return Ok(Live {
                     file,
@@ -356,6 +375,32 @@ impl<V: Vfs> Shared<V> {
             }
         }
         Err(corrupt("superblock does not match the log"))
+    }
+
+    /// Whether a transaction later than `txn`, the one the open settled
+    /// on, was committed to this file: `.vidx` is written only after a
+    /// commit's slot is synced, so a `.vidx` of this file's store and
+    /// generation that checks out and ends past `txn` names a commit
+    /// whose slot (or log) is damaged now. `Some(true)` when the slots read
+    /// again are still the bytes this open settled on; `Some(false)` when
+    /// they changed (a writer committed meanwhile); `None` without such a
+    /// `.vidx`. Read only when the open did not settle on the newer of two
+    /// valid slots.
+    fn later_commit_seen(&self, file: &V::File, slots: &logfmt::Slots, cands: &[Superblock], txn: u64) -> Result<Option<bool>> {
+        let Some(first) = cands.first() else { return Ok(None) };
+        if cands.len() == 2 && first.txn == txn {
+            return Ok(None);
+        }
+        let max_len = cands.iter().map(|c| c.log_len).max().unwrap_or(0);
+        let Ok(f) = self.vfs.open(&self.path(VIDX), OpenMode::ReadOnly) else { return Ok(None) };
+        let Some(flen) = f.len().ok().filter(|n| *n <= max_len.saturating_mul(8).saturating_add(1 << 20)) else { return Ok(None) };
+        let Some(buf) = usize::try_from(flen).ok().and_then(|n| logfmt::read_upto(&f, 0, n).ok()) else { return Ok(None) };
+        drop(f);
+        let Ok((_, tail)) = logfmt::decode_vidx(&buf, &first.store_uuid, first.generation, first.genesis, u64::MAX) else { return Ok(None) };
+        if tail.txn <= txn {
+            return Ok(None);
+        }
+        Ok(Some(logfmt::read_slots(file)?.raw == slots.raw))
     }
 
     /// The `.vidx` index if it belongs to this file and lineage, with where
@@ -3460,6 +3505,11 @@ impl<V: Vfs> StoreSnapshot<V> {
         self.snap.ix.genesis
     }
 
+    /// The directory and the name of the store this view reads.
+    pub(crate) fn location(&self) -> (&Path, &str) {
+        (&self.snap.shared.dir, &self.snap.shared.name)
+    }
+
     fn view(&self) -> LogSnap<V> {
         LogSnap {
             shared: self.snap.shared.clone(),
@@ -3739,7 +3789,9 @@ pub(crate) fn candidate_kept() -> Error {
 /// to a Git plan and an open, a writer's start, a maintenance session, a
 /// rewrite, or a resume without its Git plan reached its rename or its
 /// pending file. Nothing was written or removed; run the Git resume
-/// (`trash::purge_resume_git_os`).
+/// (`trash::purge_resume_git_os`), or, when its source can never check
+/// out again, the owner's release of the Git promise
+/// (`trash::purge_release_git_os`).
 #[must_use]
 pub fn is_git_resume_required(e: &Error) -> bool {
     matches!(e, Error::Invalid { what } if what == GIT_RESUME_REQUIRED)
@@ -3775,6 +3827,11 @@ impl OsSnapshot {
     #[must_use]
     pub fn genesis(&self) -> Hash {
         self.0.genesis()
+    }
+
+    /// The directory and the name of the store this view reads.
+    pub(crate) fn location(&self) -> (&Path, &str) {
+        self.0.location()
     }
 }
 

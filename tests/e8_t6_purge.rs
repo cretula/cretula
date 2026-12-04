@@ -2095,3 +2095,116 @@ fn return_commit_uncertain_then_the_same_request_finishes_once() {
     }
     assert!(uncertain > 0, "no sync fault gave CommitUncertain");
 }
+
+// ---------------------------------------------------------------- Mythos 0.2 C
+
+/// Mythos C-1: a `NonceMismatch` keeps the nonce of the version that opened
+/// it. P1 does not change the entry and the rewrite copies it, so after
+/// `Done` the new file still holds the nonce of a purged field. The preview
+/// lists the entry as what the purge cannot erase (before, it said
+/// nothing); a purge of another value lists no entry.
+#[test]
+fn mythos_c1_a_nonce_mismatch_entry_is_listed_as_unerasable() {
+    let a1 = rec_s("t", "a", &[("name", "c1-one-value")], "c1");
+    let mut a2 = rec_s("t", "a", &[("name", "c1-two-value")], "c1");
+    a2.fields[0].nonce = a1.fields[0].nonce;
+    let nonce = a1.fields[0].nonce;
+    let z = rec_s("t", "z", &[("name", "c1-zzz-value")], "c1");
+    let mut g = Fake::new(20);
+    let c0 = g.child(None, T0, &[("db/t/a.vtx", Some(file_of("t", "a", &[a1.clone(), z.clone()])))]);
+    let c1 = g.child(Some(&c0), T0 + 10, &[("db/t/a.vtx", Some(file_of("t", "a", &[a2.clone(), z.clone()])))]);
+    let vfs = MemVfs::new();
+    let mut b = log_create(&vfs);
+    replay::load_git(&mut b, &mut g, &hex(&c0), &Options::new(1)).expect("c0");
+    replay::load_git(&mut b, &mut g, &hex(&c1), &Options::new(1)).expect("c1");
+    assert_eq!(replay_common::open_kind(&*b.snapshot().expect("s"), "NonceMismatch").len(), 1, "the reused nonce opens one entry");
+    let j = J::new(Dims::new());
+    let listed = |pv: &PurgePreview| pv.unerasable.iter().any(|u| matches!(u, Unerasable::Pending { kind: replay::PendingKind::NonceMismatch, .. }));
+    let other = request(&b, "Q", vec![target("t", "z", z.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &other, &j).expect("preview");
+    assert!(!listed(&pv), "another value's purge lists no entry: {:?}", pv.unerasable);
+    let req = request(&b, "P", vec![target("t", "a", a1.hash().expect("h")), target("t", "a", a2.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{pv:?}");
+    assert!(listed(&pv), "the entry holding the nonce is listed: {:?}", pv.unerasable);
+    let claim = purge_claim(&req, pv.plan_hash, OWN);
+    let out = apply(&mut b, &req, &pv, &claim, &j, &opts());
+    assert!(done(&out), "{out:?}");
+    drop(b);
+    let bytes = vfs.contents(&dir().join(format!("{NAME}.vlog"))).expect("store file");
+    assert!(!contains(&bytes, b"c1-one-value") && !contains(&bytes, b"c1-two-value"), "the values are erased");
+    assert!(contains(&bytes, &nonce), "the listed entry still holds the nonce");
+}
+
+/// Whole trees of the fake repository by the strict rules.
+struct Trees<'a>(&'a Fake);
+
+impl rebuild::TreeSource for Trees<'_> {
+    fn tree(&mut self, rev: &str) -> Result<rebuild::TreeFiles> {
+        let c = self.0.commits.values().find(|c| hex(&c.oid) == rev).ok_or(Error::NotFound)?;
+        Ok(rebuild::TreeFiles {
+            oid: c.oid.clone(),
+            parents: c.parents.clone(),
+            committer_secs: c.secs,
+            files: c
+                .tree
+                .iter()
+                .map(|(p, b)| (p.as_bytes().to_vec(), dump::classify(p, b).map_err(|r| r.code().to_owned())))
+                .collect(),
+        })
+    }
+}
+
+/// Mythos C-3: `import_git_rev` waits like the other entrances while a
+/// purge waits for its rewrite: a Git version holding the target value is
+/// not stored in full past the purge gate, and the old file keeps its
+/// bytes. After `--resume` it runs again.
+#[test]
+fn mythos_c3_an_import_waits_while_the_purge_waits() {
+    let vfs = MemVfs::new();
+    let (mut g, c0, x) = replayed_log(&vfs);
+    let mut b = log_open(&vfs);
+    let j = J::new(Dims::new());
+    let req = x_request(&b, &x);
+    let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+    let o = PurgeOptions { fail_at: Some(&stop), ..opts() };
+    assert!(matches!(purge(&mut b, &req, &j, &o), Ok(PurgeOutcome::MaskedPendingRewrite { .. })));
+    let c1 = g.child(Some(&c0), T0 + 10, &[("db/t/b.vtx", Some(file_of("t", "b", &[t("z", "x-secret", "beta")])))]);
+    let vlog = dir().join(format!("{NAME}.vlog"));
+    let before = vfs.contents(&vlog);
+    let r = rebuild::import_git_rev(&mut b, &mut Trees(&g), &hex(&c1));
+    assert!(matches!(r, Err(Error::PurgePending)), "{r:?}");
+    assert_eq!(vfs.contents(&vlog), before, "nothing written");
+    assert!(done(&trash::purge_resume(&mut b, &opts())));
+    let r = rebuild::import_git_rev(&mut b, &mut Trees(&g), &hex(&c1));
+    assert!(matches!(r, Ok(Ok(_))), "it runs again after --resume: {r:?}");
+}
+
+/// Mythos C-6: the slot that publishes P1 is damaged while the purge waits
+/// for its rewrite. `.vidx` proves P1 committed, so the open refuses
+/// (`commit-slot-lost`) instead of settling on the state before P1, where
+/// the target is whole again and nothing says a purge ever ran.
+#[test]
+fn mythos_c6_a_damaged_p1_slot_is_not_undone_in_silence() {
+    let vfs = MemVfs::new();
+    let (_, _, x) = replayed_log(&vfs);
+    let mut b = log_open(&vfs);
+    let j = J::new(Dims::new());
+    let req = x_request(&b, &x);
+    let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+    let o = PurgeOptions { fail_at: Some(&stop), ..opts() };
+    assert!(matches!(purge(&mut b, &req, &j, &o), Ok(PurgeOutcome::MaskedPendingRewrite { .. })));
+    let txn = b.snapshot().expect("s").head().txn;
+    drop(b);
+    let vlog = dir().join(format!("{NAME}.vlog"));
+    let mut bytes = vfs.contents(&vlog).expect("vlog");
+    bytes[usize::try_from((txn % 2) * 4096).expect("slot") + 16] ^= 1;
+    let f = vfs.open(&vlog, OpenMode::Create).expect("open");
+    f.write_at(&bytes, 0).expect("write");
+    drop(f);
+    match LogBackend::open(vfs.clone(), dir(), NAME, cfg()) {
+        Err(Error::Corrupt { what, .. }) if what.contains("commit-slot-lost") => {}
+        Err(e) => panic!("another error: {e}"),
+        Ok(b) => panic!("opened at txn {} with P1 at txn {txn}", b.snapshot().expect("s").head().txn),
+    }
+}

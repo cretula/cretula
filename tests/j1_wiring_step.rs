@@ -812,6 +812,85 @@ fn twenty_opens_on_a_reject_no_confirmation_lifts_and_closes_once_its_impact_is_
     assert!(twenty.iter().all(|(id, _, _)| closed.iter().any(|(c, _)| c == id)));
 }
 
+/// A P1 judge that finds nothing: the purge scan alone is under test.
+struct QuietJudge;
+
+impl cretula::trash::PurgeJudge for QuietJudge {
+    fn dims(&self, _: &dyn BackendRead) -> cretula::Result<cretula::guard::Dims> {
+        Ok(cretula::guard::Dims::new())
+    }
+
+    fn active_controls(&self, _: &dyn BackendRead) -> cretula::Result<std::collections::BTreeSet<Hash>> {
+        Ok(std::collections::BTreeSet::new())
+    }
+
+    fn guarded_tables(&self, _: &dyn BackendRead) -> cretula::Result<std::collections::BTreeSet<String>> {
+        Ok(std::collections::BTreeSet::new())
+    }
+
+    fn judge(&self, _: &dyn BackendRead, st: &cretula::trash::P1Step<'_>, _: &[(SignedClaim, Hash)]) -> cretula::Result<cretula::trash::P1Judged> {
+        use cretula::guard::{Entry, Op, PolicyRoots, Report};
+        let n = &st.step.nominal;
+        let report = Report::new(Op::plain(n.kind, Entry::Purge), n.session, &n.actor, &n.instruction_ref, PolicyRoots::default(), Hash([0x32; 32]), st.step.change_digest()?, st.db_root);
+        Ok(cretula::trash::P1Judged { report, confirmations: Vec::new(), approval: cretula::guard::authorization::Approval::NotNeeded })
+    }
+
+    fn owner_may_sign(&self, _: &dyn BackendRead, _: &PublicKey) -> bool {
+        false
+    }
+}
+
+/// Mythos C-1: a 20 keeps its event record (`0x00 ‖ 0x01 ‖ CE`), and the
+/// record keeps the actors of the step's new headers in the clear. A purge
+/// of a value equal to such an actor cannot erase the entry (P1 does not
+/// change it and the rewrite copies it): the preview lists it.
+#[test]
+fn mythos_c1_a_20_holding_a_target_actor_is_listed_as_unerasable() {
+    let mut line = E8Line::root(T0);
+    let mut r1 = notes("r", 3, 1);
+    let who = record("notes", "who", vec![("w", Value::Int(1)), ("by", Value::Str("ada".into()))]);
+    r1.push(who.clone());
+    line.push("R", T0 + 10, &[edit(header_file(&hdr("ada", "r", &keys_of(&r1), &[], Some(Hash([0x99; 32]))))), edit(at("notes", "r", &r1))]);
+    let mut b = mem();
+    let r = line.load(&mut b, "R");
+    assert_eq!(judged(r.steps.last().expect("R")).verdict, Verdict::Reject);
+    let s = b.snapshot().expect("snap");
+    let twenty: Vec<_> = replay::open_pending(&*s).expect("open").into_iter().filter(|p| p.kind == PendingKind::GuardRejected).collect();
+    assert!(!twenty.is_empty());
+    assert!(
+        twenty.iter().any(|p| p.detail.first().is_some_and(|d| d.starts_with(&[0, 1]) && d.windows(3).any(|w| w == b"ada"))),
+        "the event record holds the actor in the clear"
+    );
+    let targets = vec![cretula::trash::PurgeTarget { table: "notes".into(), id: "who".into(), version: who.hash().expect("hash") }];
+    let deletes = cretula::trash::purge_deletes(&*s, &targets).expect("deletes");
+    drop(s);
+    let mut header = hdr("purger", "p", &[], &deletes, None);
+    header.kind = SessionKind::Maintenance;
+    let mut i = 0u32;
+    let header = header
+        .to_record(&mut || {
+            i += 1;
+            let mut n = [0u8; 16];
+            n.copy_from_slice(&sha256(format!("p1/{i}").as_bytes())[..16]);
+            Ok(n)
+        })
+        .expect("header");
+    let req = cretula::trash::PurgeRequest {
+        targets,
+        fields: vec!["by".to_owned()],
+        reason: "cleanup".to_owned(),
+        option: cretula::trash::PurgeOption::Delete,
+        keep: Default::default(),
+        header,
+    };
+    let pv = cretula::trash::preview_purge(&b, &req, &QuietJudge).expect("preview");
+    assert!(
+        pv.unerasable.iter().any(|u| matches!(u, cretula::trash::Unerasable::Pending { kind: PendingKind::GuardRejected, .. })),
+        "{:?}",
+        pv.unerasable
+    );
+}
+
 fn signed_grant(insert: u32, tag: &str) -> SignedGrant {
     let mut g = SignedGrant {
         grant: Grant {

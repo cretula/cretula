@@ -2834,6 +2834,19 @@ pub(crate) fn pending_any(r: &dyn BackendRead) -> Result<Ledger> {
     Ok((open, closed))
 }
 
+/// The pending entry, open or closed, a stored blob holds, if it is one.
+pub(crate) fn stored_entry(bytes: &[u8]) -> Option<Pending> {
+    Pending::decode(bytes).ok().map(|(p, _)| p)
+}
+
+/// The value of a detail part that is the event record of a 17 or a 20
+/// (`0x00 ‖ 0x01 ‖ CE`): its reason dimensions, impact groups, and actors
+/// as stored, for the purge scan.
+pub(crate) fn event_record_value(part: &[u8]) -> Option<Value> {
+    let ce_bytes = part.strip_prefix(&[EVENT_RECORD_TAG, EVENT_RECORD_V1][..])?;
+    ce::decode(ce_bytes).ok()
+}
+
 /// Versions named by open `PurgeHeld` entries: dumps, packs, exports, and
 /// snapshots show them masked ([`dump_store`] applies them). The holds of
 /// a store replayed before J1 count too, until it is rebuilt.

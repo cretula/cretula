@@ -1445,13 +1445,17 @@ raw_pub! {
 /// `main`, cursor, replay state, and history do not move. Running it again
 /// rebuilds the import in the transaction and returns the reference when
 /// commit and masked set are the same, writing nothing; a reference naming
-/// anything else is an error. An invalid snapshot writes nothing.
+/// anything else is an error. An invalid snapshot writes nothing. While a
+/// purge waits for its rewrite (`Masked` or `Rewriting`) it is
+/// [`Error::PurgePending`], as `load_git` is: the import would store full
+/// versions the purge gate never judged.
 #[allow(clippy::too_many_lines)]
 pub fn import_git_rev(b: &mut dyn Backend, src: &mut dyn TreeSource, rev: &str) -> Result<std::result::Result<ImportReport, SnapshotInvalid>> {
     let tree = src.tree(rev)?;
     let reference = import_ref(&tree.oid);
     let budget = big_budget(b)?;
     let mut txn = b.begin(WriteClass::Normal, budget)?;
+    no_purge_in_progress(&*txn)?;
     let existing = txn.local().refs.get(&reference).copied();
     let winners = match collect(&tree) {
         Ok(w) => w,
