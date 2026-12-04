@@ -584,6 +584,6 @@ fn cold_warm_reopen_and_ci_agree() {
 /// The rule id moves with the decision (cold rebuild of older stores).
 #[test]
 fn rule_id_matches_current_step_rule() {
-    assert_eq!(replay::StepRule::e8().id(), b"e8-step-10");
+    assert_eq!(replay::StepRule::e8().id(), b"e8-step-11");
     let _ = Error::Stale;
 }

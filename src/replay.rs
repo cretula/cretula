@@ -1223,6 +1223,14 @@ pub trait PurgeFacts {
     fn retracts(&self, r: &dyn BackendRead, purge: &Hash) -> Vec<RetractFact>;
     /// Sessions `_reverts` names at the end of the step.
     fn reverted(&self, r: &dyn BackendRead) -> BTreeSet<Hash>;
+    /// `Some` when a `_reverts` mark in force cannot be read: the sessions
+    /// the readable marks revert. A `purge` that a retraction may still
+    /// release then is kept open, not masked
+    /// ([`crate::evidence::retract_in_doubt`]). `None` by default.
+    fn reverts_unknown(&self, r: &dyn BackendRead) -> Option<BTreeSet<Hash>> {
+        let _ = r;
+        None
+    }
     /// This step's gate view.
     fn view(&self) -> &TrustView;
 }
@@ -1298,11 +1306,12 @@ impl MaskDecision for StepDecision<'_> {
         let arrived: Vec<OpenHold> = if before.is_empty() { vec![hold.clone()] } else { Vec::new() };
         let closed_ids: BTreeSet<Hash> = self.closed.borrow().keys().copied().collect();
         let failed = std::cell::Cell::new(false);
+        let retracts = self.facts.retracts(r, &hold.purge);
         let step = purge_step(
             &before,
             &arrived,
             &closed_ids,
-            &self.facts.retracts(r, &hold.purge),
+            &retracts,
             &self.facts.reverted(r),
             self.facts.view(),
             |h| {
@@ -1319,6 +1328,17 @@ impl MaskDecision for StepDecision<'_> {
             };
         };
         let keep = before.into_iter().next().unwrap_or(hold);
+        // A mark in force that cannot be read leaves a retraction's session
+        // in doubt: the purge it may release stays open, never masked.
+        if matches!(out.action, PurgeAction::Mask(_))
+            && let Some(known) = self.facts.reverts_unknown(r)
+            && crate::evidence::retract_in_doubt(&keep, &retracts, &known, self.facts.view())
+        {
+            self.open.borrow_mut().insert(out.purge, keep);
+            return MaskVerdict::Hold {
+                reason: RETRACT_IN_DOUBT.to_owned(),
+            };
+        }
         let verdict = match out.action {
             PurgeAction::Release { by, .. } => {
                 self.closed.borrow_mut().insert(out.purge, by);
@@ -1639,13 +1659,25 @@ impl<'a> StepRule<'a> {
     /// owner's retractions already in the store release it, and a stamped
     /// row a hold released in a step kept unreadable is judged in that same
     /// step; a store judged under `e8-step-9` is rebuilt cold.
+    /// `e8-step-11` settles every release a step proves before it masks
+    /// anything: retractions read in any reveal round count in the later
+    /// rounds of the step, each stored version of a retraction is checked
+    /// on its own signature before versions of one claim are taken as one,
+    /// a revealed version counts only under the key main's chain wrote it
+    /// under, and a hold that a retraction in doubt may still release
+    /// (versions under keys of different standing, a mark that cannot be
+    /// read, or a valid retraction another open hold still hides) stays
+    /// open and keeps its targets from every other mask; a revealed claim
+    /// of any kind more than an hour after the step opens `claim-future`
+    /// (20) as one arriving in the open does; a store judged under
+    /// `e8-step-10` is rebuilt cold.
     /// Every other adoption and revert is still `rule-undecided` (an
     /// adoption case is not wired: fail closed; wiring it needs a later id;
     /// `j1_wiring_ci` locks the pair).
     #[must_use]
     pub fn id(&self) -> &'static [u8] {
         match self.0 {
-            StepKind::E8 => b"e8-step-10",
+            StepKind::E8 => b"e8-step-11",
             #[cfg(all(feature = "admin", feature = "raw"))]
             StepKind::Custom(_) => b"custom",
             #[cfg(not(all(feature = "admin", feature = "raw")))]
@@ -4106,39 +4138,259 @@ fn probe_target(r: &dyn BackendRead, table: &str, id: &str, h: &Hash) -> Probe {
     }
 }
 
-/// `e8-step-10`: the `PurgeHeld` holds of a step under E8's step rule,
+/// Report code of a hold kept open because a retraction that may release
+/// it cannot be settled in this step (`e8-step-11`).
+const RETRACT_IN_DOUBT: &str = "retract-in-doubt";
+
+/// One stored version of an owner retraction a step has read in full.
+struct RetractVersion {
+    actor: String,
+    session: Hash,
+    /// The key its own signature verifies under, if it does.
+    signer: Option<crate::evidence::PublicKey>,
+}
+
+/// What the formal replay knows of retractions within one step
+/// (`e8-step-11`): the step-before trust view, the sessions the marks in
+/// force after the step revert, and every retraction version the step
+/// read in full, by the `purge` it names, kept across reveal rounds
+/// whether or not that `purge` is open yet or the version is still at the
+/// head.
+struct Reveal {
+    view: Option<TrustView>,
+    reverted: BTreeSet<Hash>,
+    /// A `_reverts` mark in force cannot be read: any session may be
+    /// reverted.
+    unknown: bool,
+    /// By the `purge` retracted, then `(claim_id, record hash)`.
+    retracts: BTreeMap<Hash, BTreeMap<(Hash, Hash), RetractVersion>>,
+    /// Revealed versions already checked against main's history this step.
+    verified: BTreeSet<Hash>,
+}
+
+impl Reveal {
+    fn new(outcome: &j1_step::StepOutcome) -> Reveal {
+        let (reverted, unknown) = j1_step::reverted_by(&outcome.marks_after);
+        Reveal {
+            view: outcome.evidence.trust().cloned(),
+            reverted,
+            unknown,
+            retracts: BTreeMap::new(),
+            verified: BTreeSet::new(),
+        }
+    }
+
+    /// Keeps every well-formed retraction among `recs`, each version on
+    /// its own signature.
+    fn add<'a>(&mut self, recs: impl IntoIterator<Item = &'a Record>) -> Result<()> {
+        for rec in recs {
+            if rec.table != systables::CLAIMS_TABLE {
+                continue;
+            }
+            let Ok(c) = SignedClaim::from_record(rec) else { continue };
+            let Some(target) = c.claim.retract_target() else { continue };
+            let Ok(id) = c.claim.id() else { continue };
+            let signer = match (&c.sig, c.verify_sig()) {
+                (Some(g), Ok(true)) => Some(g.key().clone()),
+                _ => None,
+            };
+            self.retracts.entry(target).or_default().entry((id, rec.hash()?)).or_insert(RetractVersion {
+                actor: c.claim.actor.clone(),
+                session: c.claim.session,
+                signer,
+            });
+        }
+        Ok(())
+    }
+
+    /// The retractions that release one of `purges`, one per `claim_id`,
+    /// and the `purges` left in doubt. Each version is checked on its own
+    /// (owner, a counting first stamp at `gate`, a session not reverted, a
+    /// signature that verifies under a key that may sign for the owner in
+    /// the step-before view) before versions of one id are taken as one:
+    /// the id releases when every version that verifies does so under a
+    /// key that may sign, and leaves the `purge` in doubt when only some
+    /// do, or when a mark in force cannot be read. A stamp is never read
+    /// as the stamp of one version rather than another.
+    fn judge(&self, r: &dyn BackendRead, gate: &Hash, purges: &BTreeSet<Hash>) -> Result<(Vec<RetractFact>, BTreeSet<Hash>)> {
+        let mut facts = Vec::new();
+        let mut doubt = BTreeSet::new();
+        let Some(view) = &self.view else { return Ok((facts, doubt)) };
+        for p in purges {
+            let Some(versions) = self.retracts.get(p) else { continue };
+            let mut by_id: BTreeMap<Hash, Vec<&RetractVersion>> = BTreeMap::new();
+            for ((id, _), v) in versions {
+                by_id.entry(*id).or_default().push(v);
+            }
+            for (id, vs) in by_id {
+                let first = vs[0];
+                if first.actor != crate::evidence::OWNER || self.reverted.contains(&first.session) {
+                    continue;
+                }
+                let Some(stamp) = j1_step::stored_stamp(r, gate, ObjectCode::Claim, &id)?.map(|s| j1_step::gate_stamp_of(&s)) else {
+                    continue;
+                };
+                if !stamp.counts {
+                    continue;
+                }
+                let mut keys: Vec<&crate::evidence::PublicKey> = Vec::new();
+                for k in vs.iter().filter_map(|v| v.signer.as_ref()) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                let ok: Vec<&crate::evidence::PublicKey> = keys.iter().copied().filter(|k| view.may_sign(crate::evidence::OWNER, k)).collect();
+                let Some(signer) = ok.first() else { continue };
+                if self.unknown || ok.len() != keys.len() {
+                    doubt.insert(*p);
+                    continue;
+                }
+                facts.push(RetractFact {
+                    id,
+                    target: *p,
+                    actor: first.actor.clone(),
+                    signer: Some((*signer).clone()),
+                    session: first.session,
+                    stamp: Some(stamp),
+                });
+            }
+        }
+        Ok((facts, doubt))
+    }
+}
+
+/// The versions an open `PurgeHeld` hold names in the formal replay: the
+/// open entries' versions and every target of an open hold leaf (an
+/// arrival of this step is judged for masking only after the reveal
+/// rounds, and hides its targets until then).
+fn plan_held(r: &dyn BackendRead, live: &Live) -> Result<Held> {
+    let mut held = live.held()?;
+    for (_, leaf) in j1_state::hold_leaves(r, &live.gate)? {
+        if leaf.state == j1_state::HoldState::Open {
+            held.extend(leaf.targets.iter().map(|(_, _, h)| *h));
+        }
+    }
+    Ok(held)
+}
+
+/// The histories of row keys read in one pass, by key.
+type Histories = BTreeMap<Key, Vec<history::Version>>;
+
+/// The earliest sequence number at which main's chain wrote `h` under
+/// `(table, id)`.
+fn earliest(r: &dyn BackendRead, histories: &mut Histories, table: &str, id: &str, h: &Hash) -> Result<Option<u64>> {
+    let versions = match histories.entry((table.to_owned(), id.to_owned())) {
+        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::btree_map::Entry::Vacant(e) => e.insert(history::history(r, table, id)?),
+    };
+    Ok(versions.iter().filter(|v| v.version == Some(*h)).map(|v| v.seq).min())
+}
+
+/// The full record a hold names by `h`, with the earliest sequence number
+/// at which main's chain wrote it under its own table and id. A hold hides
+/// by hash, so the record counts under its own key whatever key the hold
+/// gives (`claimed`); a version main never wrote under its own key is not
+/// part of the replay. A stored version that does not decode is damage
+/// when main wrote it under `claimed`, and skipped otherwise.
+fn main_version(r: &dyn BackendRead, histories: &mut Histories, claimed: (&str, &str), h: &Hash) -> Result<Option<(u64, Record)>> {
+    let rec = match r.object(h)? {
+        Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => match Record::decode(&o.bytes) {
+            Ok(rec) => rec,
+            Err(_) if earliest(r, histories, claimed.0, claimed.1, h)?.is_some() => {
+                return Err(corrupt("a released hold names a record that does not decode"));
+            }
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(earliest(r, histories, &rec.table, &rec.id, h)?.map(|seq| (seq, rec)))
+}
+
+/// The open holds that a retraction still hidden by an open hold may
+/// release: a version main's chain wrote under its own key (whatever key
+/// the hiding hold gives) that decodes as the owner's retraction of an
+/// open hold, verifies under a key that may sign for the owner in the
+/// step-before view, is in a session not known reverted, and has no
+/// failed first stamp.
+fn hidden_retractions(r: &dyn BackendRead, gate: &Hash, leaves: &BTreeMap<Hash, j1_state::HoldLeaf>, reveal: &Reveal) -> Result<BTreeSet<Hash>> {
+    let mut out = BTreeSet::new();
+    let Some(view) = &reveal.view else { return Ok(out) };
+    let open = |p: &Hash| leaves.get(p).is_some_and(|l| l.state == j1_state::HoldState::Open);
+    let mut histories: Histories = BTreeMap::new();
+    for leaf in leaves.values().filter(|l| l.state == j1_state::HoldState::Open) {
+        for (_, _, h) in &leaf.targets {
+            let Some(rec) = (match r.object(h)? {
+                Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => Record::decode(&o.bytes).ok(),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if rec.table != systables::CLAIMS_TABLE || earliest(r, &mut histories, &rec.table, &rec.id, h)?.is_none() {
+                continue;
+            }
+            let Ok(c) = SignedClaim::from_record(&rec) else { continue };
+            let Some(target) = c.claim.retract_target().filter(|p| open(p)) else { continue };
+            let Some(g) = c.sig.as_ref().filter(|_| matches!(c.verify_sig(), Ok(true))) else { continue };
+            if c.claim.actor != crate::evidence::OWNER || !view.may_sign(crate::evidence::OWNER, g.key()) || reveal.reverted.contains(&c.claim.session) {
+                continue;
+            }
+            let Ok(id) = c.claim.id() else { continue };
+            if j1_step::stored_stamp(r, gate, ObjectCode::Claim, &id)?.is_some_and(|s| !s.verdict) {
+                continue;
+            }
+            out.insert(target);
+        }
+    }
+    Ok(out)
+}
+
+/// The two phases of [`formal_purges`] in one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PurgePhase {
+    /// A reveal round: only releases are written; an arrival that is not
+    /// released gets an open leaf.
+    Plan,
+    /// After the reveal rounds settled: holds, masks, and their entries.
+    Apply,
+}
+
+/// `e8-step-11`: the `PurgeHeld` holds of a step under E8's step rule,
 /// judged ([`purge_step`]) from the gate's hold leaves. An open hold comes
 /// from its leaf (targets and signer kept there, the first stamp from
 /// `0x03`), so it is still judged after its `purge` row is deleted, held,
-/// or masked; a `purge` arriving without a leaf opens one; a closed hold
-/// (released, or every target masked) is never judged again, whatever
-/// comes back. A mask names each target by table and id
-/// ([`j1_step::mask_target`]). No trust view, a hold both open and closed,
-/// or a target that cannot be read or decoded keeps the hold open and
-/// masks nothing of it; only a failed write aborts the step. With
-/// `holds.rejudge`, only the open holds it names are judged again besides
-/// the arrivals. The leaves land in the gate with the step; the
-/// `PurgeHeld` entry of a hold names the `purge` row. Returns the targets
-/// of the holds this call released.
-#[allow(clippy::too_many_lines)]
+/// or masked; a `purge` arriving without a leaf (`arrived`, with its row
+/// key in `rows`) opens one; a closed hold (released, or every target
+/// masked) is never judged again, whatever comes back. The retractions
+/// are the step's whole [`Reveal`]. In [`PurgePhase::Plan`] only releases
+/// are written, so a release that a later reveal round proves still
+/// counts; nothing is masked before [`PurgePhase::Apply`], which runs
+/// once after the rounds settled and never releases. A mask names each
+/// target by table and id ([`j1_step::mask_target`]). No trust view, a
+/// hold both open and closed, a target that cannot be read or decoded, or
+/// a retraction in doubt keeps the hold open and masks nothing of it (nor
+/// a target it shares with another hold); only a failed write aborts the
+/// step. The leaves land in the gate with the step; the `PurgeHeld` entry
+/// of a hold names the `purge` row. Returns the targets of the holds this
+/// call released.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn formal_purges(
     txn: &mut dyn BackendTxn,
     live: &mut Live,
     ed: &mut Edits,
     step: &mut StepReport,
-    holds: &FormalHolds,
-    evidence: &j1_step::StepEvidence,
+    arrived: &[OpenHold],
+    rows: &BTreeMap<Hash, Key>,
+    reveal: &Reveal,
+    phase: PurgePhase,
     now: i64,
 ) -> Result<Vec<(String, String, Hash)>> {
     use j1_state::{HoldLeaf, HoldState};
+    let leaves: BTreeMap<Hash, HoldLeaf> = j1_state::hold_leaves(&*txn, &live.gate)?.into_iter().collect();
     let mut open: Vec<OpenHold> = Vec::new();
     let mut closed: BTreeSet<Hash> = BTreeSet::new();
-    for (id, leaf) in &holds.leaves {
+    for (id, leaf) in &leaves {
         if leaf.state != HoldState::Open {
             closed.insert(*id);
-            continue;
-        }
-        if holds.rejudge.as_ref().is_some_and(|only| !only.contains(id)) {
             continue;
         }
         let stamp = j1_step::stored_stamp(&*txn, &live.gate, ObjectCode::Claim, id)?.ok_or(corrupt("an open hold has no stamp"))?;
@@ -4149,27 +4401,24 @@ fn formal_purges(
             stamp: j1_step::gate_stamp_of(&stamp),
         });
     }
-    let arrived: Vec<OpenHold> = evidence
-        .holds()
-        .values()
-        .filter(|h| !holds.leaves.contains_key(&h.purge) && holds.rows.contains_key(&h.purge))
-        .cloned()
-        .collect();
+    let arrived: Vec<OpenHold> = arrived.iter().filter(|h| !leaves.contains_key(&h.purge) && rows.contains_key(&h.purge)).cloned().collect();
     let mut released = Vec::new();
     if open.is_empty() && arrived.is_empty() {
         return Ok(released);
     }
     let all: BTreeMap<Hash, &OpenHold> = open.iter().chain(&arrived).map(|h| (h.purge, h)).collect();
     let unreadable = std::cell::RefCell::new(BTreeSet::new());
-    let judged = match evidence.purge_facts() {
-        Some(facts) => {
+    let mut doubt = BTreeSet::new();
+    let judged = match &reveal.view {
+        Some(view) => {
+            let ids: BTreeSet<Hash> = all.keys().copied().collect();
+            let (retracts, unsure) = reveal.judge(&*txn, &live.gate, &ids)?;
+            doubt = unsure;
             let r: &dyn BackendRead = &*txn;
-            let mut retracts: Vec<RetractFact> = Vec::new();
-            for id in all.keys() {
-                retracts.extend(facts.retracts(r, id));
-            }
-            let reverted = facts.reverted(r);
-            Some(purge_step(&open, &arrived, &closed, &retracts, &reverted, facts.view(), |h| {
+            // `retracts` are the ones `reveal` judged to count, reverted
+            // sessions left out there: one place decides.
+            let none = BTreeSet::new();
+            Some(purge_step(&open, &arrived, &closed, &retracts, &none, view, |h| {
                 target_state(r, h).unwrap_or_else(|_| {
                     unreadable.borrow_mut().insert(*h);
                     TargetState::Other
@@ -4184,11 +4433,51 @@ fn formal_purges(
         None => (all.keys().map(|id| (*id, None)).collect(), BTreeSet::new()),
     };
     let mut edits = j1_step::GateEdits::default();
+    if phase == PurgePhase::Plan {
+        for (id, action) in outcomes {
+            let h = *all.get(&id).ok_or(corrupt("a judged purge is not a hold"))?;
+            let (table, row) = match leaves.get(&id) {
+                Some(l) => (l.table.clone(), l.id.clone()),
+                None => rows.get(&id).cloned().ok_or(corrupt("a hold has no claim row"))?,
+            };
+            let mut leaf = HoldLeaf {
+                state: HoldState::Open,
+                by: Hash::ZERO,
+                table,
+                id: row,
+                targets: h.targets.clone(),
+                signer: h.signer.clone(),
+            };
+            if let Some(PurgeAction::Release { by, .. }) = action
+                && !conflicts.contains(&id)
+            {
+                leaf.state = HoldState::Released;
+                leaf.by = by;
+                live.settle(txn, ed, PendingKind::PurgeHeld, &key_object(&(leaf.table.clone(), leaf.id.clone())), now)?;
+                released.extend(h.targets.iter().cloned());
+            }
+            if leaves.get(&id) != Some(&leaf) {
+                edits.set_hold(&id, &leaf)?;
+            }
+        }
+        if !edits.is_empty() {
+            live.gate = edits.write(txn, &live.gate)?;
+        }
+        return Ok(released);
+    }
+    // Holds a retraction may still release keep their targets, whichever
+    // other hold would mask them.
+    doubt.extend(hidden_retractions(&*txn, &live.gate, &leaves, reveal)?);
+    let doubt_targets: BTreeSet<Hash> = all
+        .values()
+        .filter(|h| doubt.contains(&h.purge))
+        .flat_map(|h| h.targets.iter().map(|(_, _, x)| *x))
+        .collect();
     for (id, action) in outcomes {
         let h = *all.get(&id).ok_or(corrupt("a judged purge is not a hold"))?;
-        let (table, row) = match holds.leaves.get(&id) {
+        let (table, row) = match leaves.get(&id) {
             Some(l) => (l.table.clone(), l.id.clone()),
-            None => holds.rows.get(&id).cloned().ok_or(corrupt("a hold has no claim row"))?,
+            None => rows.get(&id).cloned().ok_or(corrupt("a hold has no claim row"))?,
         };
         let obj = key_object(&(table.clone(), row.clone()));
         let every: Vec<Vec<u8>> = h.targets.iter().map(|(_, _, x)| x.0.to_vec()).collect();
@@ -4221,14 +4510,12 @@ fn formal_purges(
             None => Some(j1_step::TRUST_UNAVAILABLE),
             Some(_) if conflicts.contains(&id) => Some("hold-conflict"),
             Some(PurgeAction::Mask(_)) if unread => Some("target-unreadable"),
+            Some(PurgeAction::Mask(_)) if doubt.contains(&id) => Some(RETRACT_IN_DOUBT),
             Some(_) => None,
         };
         match action {
-            Some(PurgeAction::Release { by, .. }) if fail.is_none() => {
-                leaf.state = HoldState::Released;
-                leaf.by = by;
-                live.settle(txn, ed, PendingKind::PurgeHeld, &obj, now)?;
-                released.extend(h.targets.iter().cloned());
+            Some(PurgeAction::Release { .. }) if fail.is_none() => {
+                return Err(corrupt("a purge hold is released after the reveal rounds settled"));
             }
             Some(PurgeAction::Hold(why)) if fail.is_none() => {
                 let pid = live.raise(txn, ed, PendingKind::PurgeHeld, obj, every, now)?;
@@ -4237,8 +4524,13 @@ fn formal_purges(
             Some(PurgeAction::Mask(_)) if fail.is_none() => {
                 let mut left = Vec::new();
                 let mut mismatch = false;
+                let mut unsure = false;
                 for ((t, i, x), probe) in h.targets.iter().zip(&probes) {
                     let done = match probe {
+                        Probe::Mask if doubt_targets.contains(x) => {
+                            unsure = true;
+                            false
+                        }
                         Probe::Mask => match j1_step::mask_target(txn, t, i, x)? {
                             j1_step::MaskTarget::Masked => {
                                 step.masked.push(*x);
@@ -4275,8 +4567,14 @@ fn formal_purges(
                     live.settle(txn, ed, PendingKind::PurgeHeld, &obj, now)?;
                 } else {
                     let pid = live.raise(txn, ed, PendingKind::PurgeHeld, obj, left, now)?;
-                    let why = if mismatch { TargetEffect::TargetMismatch } else { TargetEffect::Waiting };
-                    step.held.push((pid, why.code().to_owned()));
+                    let why = if mismatch {
+                        TargetEffect::TargetMismatch.code()
+                    } else if unsure {
+                        RETRACT_IN_DOUBT
+                    } else {
+                        TargetEffect::Waiting.code()
+                    };
+                    step.held.push((pid, why.to_owned()));
                 }
             }
             _ => {
@@ -4284,14 +4582,14 @@ fn formal_purges(
                 step.held.push((pid, fail.unwrap_or("held").to_owned()));
             }
         }
-        if holds.leaves.get(&id) != Some(&leaf) {
+        if leaves.get(&id) != Some(&leaf) {
             edits.set_hold(&id, &leaf)?;
         }
     }
     if !edits.is_empty() {
         live.gate = edits.write(txn, &live.gate)?;
     }
-    Ok(released)
+    Ok(Vec::new())
 }
 
 /// Rows of stamped tables that a hold released in this step kept
@@ -4302,8 +4600,15 @@ fn formal_purges(
 /// on the head. The version a released hold names is judged whether or
 /// not the head still holds it, so a later deletion or replacement never
 /// drops it, and no step ends with a released hold whose targets wait to
-/// be judged. Returns `None` when nothing is revealed.
-#[allow(clippy::too_many_arguments)]
+/// be judged. Holds hide by hash, so a named hash is judged under the key
+/// of the record it stores, whatever key the hold gives, and only once
+/// main's chain wrote it under that key ([`main_version`]); a hash is used
+/// up only then. Every
+/// retraction read here, stamped or not and whether or not the hold it
+/// names is open yet, joins `reveal`. A revealed claim of any kind more
+/// than an hour after the step is listed for `claim-future`. Returns
+/// `None` when nothing is revealed.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn judge_revealed(
     txn: &mut dyn BackendTxn,
     live: &mut Live,
@@ -4313,8 +4618,9 @@ fn judge_revealed(
     policy: Option<&dyn StepPolicy>,
     session: Hash,
     now: i64,
-) -> Result<Option<(j1_step::StepOutcome, FormalHolds)>> {
-    let held = live.held()?;
+    reveal: &mut Reveal,
+) -> Result<Option<Revealed>> {
+    let held = plan_held(&*txn, live)?;
     let leaves: BTreeMap<Hash, j1_state::HoldLeaf> = j1_state::hold_leaves(&*txn, &live.gate)?.into_iter().collect();
     let open: BTreeSet<Hash> = leaves
         .iter()
@@ -4322,49 +4628,57 @@ fn judge_revealed(
         .map(|(id, _)| *id)
         .collect();
     let mut rows = Vec::new();
-    let mut seen: BTreeSet<Hash> = BTreeSet::new();
+    // The record hashes the rows and the context below already carry.
+    let mut carried: BTreeSet<Hash> = BTreeSet::new();
     // One version per stamped object, the one main's chain wrote first: a
-    // later stored version of the same object id is left unjudged here.
+    // later stored version of the same object id takes no stamp of its own.
     let mut seen_object: BTreeSet<(u8, Hash)> = BTreeSet::new();
     // Released retractions that already carry a stamp (and verify): they
     // take no new stamp, but the holds they name are judged again with them.
-    let mut stamped: Vec<(Hash, Hash, Record)> = Vec::new();
-    let mut rejudge = BTreeSet::new();
+    let mut stamped: Vec<(Hash, Hash, Hash, Record)> = Vec::new();
+    let mut retracts: Vec<Record> = Vec::new();
+    // Revealed claims of any kind more than an hour after the step
+    // (`claim-future`), by `claim_id` and row id.
+    let mut future: Vec<(Hash, String)> = Vec::new();
     let mut seals = false;
     {
         let r: &dyn BackendRead = &*txn;
         // Only versions main's chain wrote are revealed, oldest first: a
         // stored object no commit of main names is not part of the replay.
-        let mut found: Vec<(u64, Hash, &String, &String, ObjectCode, Hash, Record)> = Vec::new();
+        let mut named: BTreeSet<Hash> = BTreeSet::new();
+        let mut histories: Histories = BTreeMap::new();
+        let mut found: Vec<(u64, Hash, String, String, ObjectCode, Record)> = Vec::new();
         for (t, i, h) in released {
-            let Some(object) = j1_step::object_of_table(t) else { continue };
-            if j1_step::MARK_TABLES.contains(&t.as_str()) || held.contains(h) || !seen.insert(*h) {
+            if held.contains(h) || reveal.verified.contains(h) || !named.insert(*h) {
                 continue;
             }
-            let Some(seq) = history::history(r, t, i)?.iter().find(|v| v.version == Some(*h)).map(|v| v.seq) else {
-                continue;
-            };
-            let rec = match r.object(h)? {
-                Some(o) if o.kind == ObjKind::RECORD && o.repr == Repr::Full => {
-                    Record::decode(&o.bytes).map_err(|_| corrupt("a released hold names a record that does not decode"))?
-                }
-                _ => continue,
-            };
-            if rec.table != *t || rec.id != *i {
+            let Some((seq, rec)) = main_version(r, &mut histories, (t.as_str(), i.as_str()), h)? else { continue };
+            let Some(object) = j1_step::object_of_table(&rec.table) else { continue };
+            if j1_step::MARK_TABLES.contains(&rec.table.as_str()) || !reveal.verified.insert(*h) {
                 continue;
             }
-            let Some(sid) = stamp_id(object, &rec) else { continue };
-            found.push((seq, *h, t, i, object, sid, rec));
+            found.push((seq, *h, rec.table.clone(), rec.id.clone(), object, rec));
         }
         found.sort_by_key(|f| (f.0, f.1));
-        for (_, _, t, i, object, sid, rec) in found {
+        let horizon = claim_future_horizon(now)?;
+        for (_, h, t, i, object, rec) in found {
+            let claim = if t == systables::CLAIMS_TABLE { SignedClaim::from_record(&rec).ok() } else { None };
+            if let Some(c) = &claim
+                && c.claim.valid_ms > horizon
+                && let Ok(cid) = c.claim.id()
+            {
+                future.push((cid, i.clone()));
+            }
+            let retract = claim.and_then(|c| c.claim.retract_target().map(|target| (c, target)));
+            if retract.is_some() {
+                retracts.push(rec.clone());
+            }
+            let Some(sid) = stamp_id(object, &rec) else { continue };
             if j1_step::stored_stamp(r, &live.gate, object, &sid)?.is_some() {
-                if t == systables::CLAIMS_TABLE
-                    && let Ok(c) = SignedClaim::from_record(&rec)
+                if let Some((c, target)) = retract
                     && matches!(c.verify_sig(), Ok(true))
-                    && let Some(target) = c.claim.retract_target()
                 {
-                    stamped.push((sid, target, rec));
+                    stamped.push((sid, target, h, rec));
                 }
                 continue;
             }
@@ -4372,9 +4686,10 @@ fn judge_revealed(
                 continue;
             }
             seals |= t == systables::SEALS_TABLE;
+            carried.insert(h);
             rows.push(guard::Row {
-                table: t.clone(),
-                id: i.clone(),
+                table: t,
+                id: i,
                 before: None,
                 after: Some(guard::Version::Full(rec)),
             });
@@ -4384,37 +4699,31 @@ fn judge_revealed(
     for row in rows.iter().filter(|row| row.table == systables::CLAIMS_TABLE) {
         if let Some(guard::Version::Full(rec)) = &row.after
             && let Ok(c) = SignedClaim::from_record(rec)
+            && c.claim.purge_targets().is_some()
         {
-            if c.claim.purge_targets().is_some() {
-                let cid = c.claim.id()?;
-                arriving.insert(cid, (row.table.clone(), row.id.clone()));
-                rejudge.insert(cid);
-            }
-            if let Some(target) = c.claim.retract_target() {
-                rejudge.insert(target);
-            }
+            arriving.insert(c.claim.id()?, (row.table.clone(), row.id.clone()));
         }
     }
-    // A stamped retraction counts when the hold it names is open or
-    // arrives in this round; one per claim.
+    if rows.is_empty() && retracts.is_empty() && future.is_empty() {
+        return Ok(None);
+    }
+    // The step core reads a stamped retraction (one per claim) when the
+    // hold it names is open or arrives in this round.
     let mut stamped_retracts: Vec<Record> = Vec::new();
     let mut stamped_ids: BTreeSet<Hash> = BTreeSet::new();
-    for (sid, target, rec) in stamped {
+    for (sid, target, h, rec) in stamped {
         if (open.contains(&target) || arriving.contains_key(&target)) && stamped_ids.insert(sid) {
-            rejudge.insert(target);
+            carried.insert(h);
             stamped_retracts.push(rec);
         }
     }
-    if rows.is_empty() && rejudge.is_empty() {
-        return Ok(None);
-    }
     let want: BTreeSet<Hash> = open.iter().copied().chain(arriving.keys().copied()).collect();
-    let skip: BTreeSet<Key> = rows
-        .iter()
-        .map(|row| (row.table.clone(), row.id.clone()))
-        .chain(stamped_retracts.iter().map(|rec| (rec.table.clone(), rec.id.clone())))
-        .collect();
-    let mut context = if want.is_empty() { Vec::new() } else { standing_retracts(&*txn, &held, new_db, &skip, &want)? };
+    let mut context = if want.is_empty() {
+        Vec::new()
+    } else {
+        standing_retracts(&*txn, &held, new_db, &BTreeSet::new(), &carried, &want)?
+    };
+    reveal.add(retracts.iter().chain(&context))?;
     context.extend(stamped_retracts);
     // The marks in force after the step (the gate root as this step left
     // it), read as the step's own first round read them: a marker another
@@ -4454,14 +4763,56 @@ fn judge_revealed(
     if !outcome.edits.is_empty() {
         live.gate = outcome.edits.write(txn, &live.gate)?;
     }
-    Ok(Some((
-        outcome,
-        FormalHolds {
-            leaves,
-            rows: arriving,
-            rejudge: Some(rejudge),
-        },
-    )))
+    Ok(Some(Revealed { outcome, arriving, future }))
+}
+
+/// What one reveal round ([`judge_revealed`]) judged.
+struct Revealed {
+    /// The step core's outcome on the revealed rows.
+    outcome: j1_step::StepOutcome,
+    /// Row keys of the `purge` claims it read as arriving.
+    arriving: BTreeMap<Hash, Key>,
+    /// Revealed claims more than an hour after the step, by `claim_id` and
+    /// row id.
+    future: Vec<(Hash, String)>,
+}
+
+/// `claim-future` (20) for each claim in `future` that a reveal round read
+/// in full, as [`e8_judge`] opens it for a claim arriving in the open, under
+/// the step's `session`, unless a `claim-future` 20 of that row is open
+/// already. It closes as such a 20 does ([`e8_settle`]): when the claim is
+/// gone or the time has caught up.
+fn raise_revealed_future(txn: &mut dyn BackendTxn, live: &mut Live, ed: &mut Edits, session: Hash, future: &[(Hash, String)], now: i64) -> Result<()> {
+    for (cid, row) in future {
+        let mut open = false;
+        for p in live.open.values().filter(|p| p.kind == PendingKind::GuardRejected) {
+            if claim_future_target(p)?.as_deref() == Some(row.as_str()) {
+                open = true;
+                break;
+            }
+        }
+        if open {
+            continue;
+        }
+        let reason = guard::ReasonInstance::new("claim-future", Some(systables::CLAIMS_TABLE), None, Some(row.as_str()))?;
+        let reason_key = reason.key()?;
+        let record = EventRecord {
+            report: Hash::ZERO,
+            event: guard::authorization::Event {
+                subject: *cid,
+                verdict: guard::Verdict::Reject,
+                reasons: vec![(reason, guard::Severity::Reject)],
+                impacts: Vec::new(),
+                signers: guard::authorization::StepSigners::default(),
+                anchor_extension: false,
+            },
+            header: None,
+            before: Vec::new(),
+            levels: None,
+        };
+        live.raise_j1(txn, ed, j1_pending::Object::GuardRejected { session, reason_key }, vec![record.encode()?], now)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the J1 step
@@ -4605,16 +4956,15 @@ struct J1Judged {
     change_digest: Option<Hash>,
     /// Under E8's step rule: the `PurgeHeld` holds the step judges.
     holds: Option<FormalHolds>,
+    /// Under E8's step rule: the retractions the step core read in full
+    /// (the head's and the step's own).
+    retracts: Vec<Record>,
 }
 
-/// The `PurgeHeld` holds of a step under E8's step rule (`e8-step-10`).
+/// The `PurgeHeld` holds of a step under E8's step rule (`e8-step-11`).
 struct FormalHolds {
-    /// Every hold leaf of the gate before the step, by `claim_id`.
-    leaves: BTreeMap<Hash, j1_state::HoldLeaf>,
     /// Row keys of the `purge` claims the step reads in full as arriving.
     rows: BTreeMap<Hash, Key>,
-    /// The open holds judged again; `None`: every one.
-    rejudge: Option<BTreeSet<Hash>>,
 }
 
 /// The id a row of a stamped table is stamped under; `None` when it takes
@@ -4639,17 +4989,19 @@ fn stamp_id(object: ObjectCode, rec: &Record) -> Option<Hash> {
 /// Every retraction in full at `db` (the step's own rows arrive with it)
 /// that points at one of `want`, so an owner retraction already in the
 /// store releases a hold that opens or is judged again
-/// (`j1_step::StepInput::context`).
+/// (`j1_step::StepInput::context`). Rows under a key in `skip` and
+/// versions in `versions` are left out.
 fn standing_retracts(
     r: &dyn BackendRead,
     held: &Held,
     db: &DbRoot,
     skip: &BTreeSet<Key>,
+    versions: &BTreeSet<Hash>,
     want: &BTreeSet<Hash>,
 ) -> Result<Vec<Record>> {
     let mut out = Vec::new();
     for (id, v) in table_entries(r, db, systables::CLAIMS_TABLE)? {
-        if skip.contains(&(systables::CLAIMS_TABLE.to_owned(), id)) {
+        if versions.contains(&v) || skip.contains(&(systables::CLAIMS_TABLE.to_owned(), id)) {
             continue;
         }
         let Some(rec) = full_record(r, held, &v)? else { continue };
@@ -4746,8 +5098,12 @@ fn j1_judge(
     }
     // `e8-step-10`: under E8's rule the holds come from the gate's hold
     // leaves.
-    let holds = if rule.is_some_and(StepRule::judges) {
-        let leaves: BTreeMap<Hash, j1_state::HoldLeaf> = j1_state::hold_leaves(r, &live.gate)?.into_iter().collect();
+    let (holds, open_holds) = if rule.is_some_and(StepRule::judges) {
+        let open_holds: BTreeSet<Hash> = j1_state::hold_leaves(r, &live.gate)?
+            .into_iter()
+            .filter(|(_, l)| l.state == j1_state::HoldState::Open)
+            .map(|(id, _)| id)
+            .collect();
         let mut arriving = BTreeMap::new();
         for row in rows.iter().filter(|row| row.table == systables::CLAIMS_TABLE) {
             if let Some(guard::Version::Full(rec)) = &row.after
@@ -4757,9 +5113,9 @@ fn j1_judge(
                 arriving.insert(c.claim.id()?, (row.table.clone(), row.id.clone()));
             }
         }
-        Some(FormalHolds { leaves, rows: arriving, rejudge: None })
+        (Some(FormalHolds { rows: arriving }), open_holds)
     } else {
-        None
+        (None, BTreeSet::new())
     };
     let change_digest = match e8 {
         Some(e) => Some(e.digest),
@@ -4794,19 +5150,20 @@ fn j1_judge(
     // The sessions reverted after the step are the gate's effective markers
     // which the step reads itself: a raw `_reverts` row adds none.
     let (mut context, mut consult, reverted) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let mut retracts = Vec::new();
     if policy.is_some() {
         match &holds {
             Some(h) => {
-                let want: BTreeSet<Hash> = h
-                    .leaves
-                    .iter()
-                    .filter(|(_, l)| l.state == j1_state::HoldState::Open)
-                    .map(|(id, _)| *id)
-                    .chain(h.rows.keys().copied())
-                    .collect();
+                let want: BTreeSet<Hash> = open_holds.iter().copied().chain(h.rows.keys().copied()).collect();
                 if !want.is_empty() {
                     let skip: BTreeSet<Key> = changed.keys().cloned().chain(rows.iter().map(|row| (row.table.clone(), row.id.clone()))).collect();
-                    context = standing_retracts(r, held, old_db, &skip, &want)?;
+                    context = standing_retracts(r, held, old_db, &skip, &BTreeSet::new(), &want)?;
+                }
+                retracts.extend(context.iter().cloned());
+                for row in rows.iter().filter(|row| row.table == systables::CLAIMS_TABLE) {
+                    if let Some(guard::Version::Full(rec)) = &row.after {
+                        retracts.push(rec.clone());
+                    }
                 }
             }
             None => {
@@ -4843,6 +5200,7 @@ fn j1_judge(
         touched,
         change_digest,
         holds,
+        retracts,
     })
 }
 
@@ -6843,7 +7201,12 @@ fn replay_commit(
     let evidence_adopt = judged.outcome.evidence.adopt_policy();
     let adopt: &dyn AdoptPolicy = if opts.step.is_some() { &evidence_adopt } else { opts.adopt };
     if let Some(holds) = &judged.holds {
-        let mut released = formal_purges(txn, live, &mut ed, &mut step, holds, &judged.outcome.evidence, now)?;
+        // `e8-step-11`: first every release the step's evidence proves,
+        // round by round as releases reveal more, then the masks, once.
+        let mut reveal = Reveal::new(&judged.outcome);
+        reveal.add(&judged.retracts)?;
+        let arrived: Vec<OpenHold> = judged.outcome.evidence.holds().values().cloned().collect();
+        let mut released = formal_purges(txn, live, &mut ed, &mut step, &arrived, &holds.rows, &reveal, PurgePhase::Plan, now)?;
         let policy = opts.step.map(|rule| rule.policy());
         // Each round releases holds that were open before it, so the loop
         // ends; the bound only guards against a damaged store.
@@ -6853,10 +7216,13 @@ fn replay_commit(
             if rounds > MAX_REVEAL_ROUNDS {
                 return Err(corrupt("released purge holds keep revealing one another"));
             }
-            let Some((outcome, revealed)) = judge_revealed(txn, live, &view, &new_db, &released, policy, session, now)? else { break };
-            raise_bad_signatures(txn, live, &mut ed, &outcome, now)?;
-            released = formal_purges(txn, live, &mut ed, &mut step, &revealed, &outcome.evidence, now)?;
+            let Some(round) = judge_revealed(txn, live, &view, &new_db, &released, policy, session, now, &mut reveal)? else { break };
+            raise_bad_signatures(txn, live, &mut ed, &round.outcome, now)?;
+            raise_revealed_future(txn, live, &mut ed, session, &round.future, now)?;
+            let arrived: Vec<OpenHold> = round.outcome.evidence.holds().values().cloned().collect();
+            released = formal_purges(txn, live, &mut ed, &mut step, &arrived, &round.arriving, &reveal, PurgePhase::Plan, now)?;
         }
+        formal_purges(txn, live, &mut ed, &mut step, &[], &BTreeMap::new(), &reveal, PurgePhase::Apply, now)?;
     } else if let Some(recognize) = opts.purge {
         let mut claims: BTreeSet<Key> = changed.iter().filter(|(_, ch)| ch.new.is_some()).map(|(k, _)| k.clone()).collect();
         for p in live.open.values() {

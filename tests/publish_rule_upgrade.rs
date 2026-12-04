@@ -246,7 +246,7 @@ fn digest_of(rule: &[u8]) -> Hash {
 
 #[test]
 fn the_fixture_was_built_under_e8_step_9() {
-    assert_eq!(digest_of(b"e8-step-10"), replay::formal_config_digest(), "the formula is the engine's");
+    assert_eq!(digest_of(b"e8-step-11"), replay::formal_config_digest(), "the formula is the engine's");
     for case in ["clean", "purge"] {
         let c = load(case);
         assert_eq!(c.config, digest_of(b"e8-step-9"), "{case}");
