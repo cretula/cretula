@@ -115,7 +115,7 @@ fn superblock_rejects_damage() {
     assert_eq!(trunc.ok, 0);
     assert_eq!(trunc.err, raw.len());
 
-    let mut rng = SplitMix64::new(0x5B10_7);
+    let mut rng = SplitMix64::new(0x5B107);
     let mut flips = Count { err: 0, ok: 0, panic: 0 };
     for _ in 0..FLIPS {
         let mut buf = raw.clone();
@@ -150,7 +150,7 @@ fn superblock_rejects_damage() {
     assert!(fix_slot_crc(&mut huge));
     assert!(matches!(rejected(&huge, &good), Ok(true)));
 
-    let mut rng = SplitMix64::new(0x5B10_701);
+    let mut rng = SplitMix64::new(0x5B10701);
     let mut random = Count { err: 0, ok: 0, panic: 0 };
     for n in 0..64 {
         tally(&fill(&mut rng, n), &bad, &mut random);

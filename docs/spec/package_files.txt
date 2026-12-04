@@ -47,6 +47,7 @@ src/frozen/handoff.rs
 src/frozen/install.rs
 src/frozen/member.rs
 src/frozen/mod.rs
+src/frozen/offline.rs
 src/frozen/pack.rs
 src/frozen/recomputed.rs
 src/frozen/source.rs
@@ -54,6 +55,7 @@ src/frozen/trust.rs
 src/frozen/verified.rs
 src/frozen_profile.rs
 src/frozen_state.rs
+src/fsperm.rs
 src/gitsrc.rs
 src/grade/inc.rs
 src/grade/mod.rs
@@ -136,6 +138,7 @@ src/storage/mem.rs
 src/storage/mod.rs
 src/storage/ordered.rs
 src/storage/probe.rs
+src/storage/robust_read.rs
 src/storage/vfs.rs
 src/systables.rs
 src/text.rs
