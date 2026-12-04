@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 h4lo-void
 //! Offline check of one Member file, one proof text, one slice, one
-//! recompute container, or one formal pack.
+//! recompute container, one formal pack, or one file's SSH signature.
 //!
 //! Reads a single file and writes a report on standard output. Does not open
 //! a database, invoke Git, or use the network. The trusted root and the
@@ -32,6 +32,16 @@
 //! knows only the revocations in the trust bundle it was given. A trusted
 //! input file over its cap is a usage error and is not read (`--trust`
 //! included: the caller chose the file, as with `--profile`).
+//!
+//! `file` checks an SSH signature (`ssh-keygen -Y sign`) over a file
+//! through `cretula::sshsig::verify_armored_key`: Ed25519, or RSA-4096 with
+//! `rsa-sha2-512`. `--key` holds exactly one OpenSSH public key line or one
+//! allowed_signers line (blank lines and `#` comments around it are
+//! skipped); `--namespace` has no default and must not be empty; `--sig`
+//! is the armored signature. Exit `2` when the signature or its framing is
+//! wrong, `3` when it is not by that key or not in that namespace, `4` for
+//! usage (including a `--key` file that is not one key line), `5` for a key
+//! type or an allowed_signers option this does not take.
 
 #![forbid(unsafe_code)]
 
@@ -65,6 +75,9 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: cretula-verify pack --trust <vtb> --genesis <64 hex> --min-anchor <seq>:<64 hex> --profile <file> --manifest <file> <pack>"
             );
+            eprintln!(
+                "usage: cretula-verify file --key <public key or allowed_signers line> --namespace <ns> --sig <file.sig> <file>"
+            );
             eprintln!("no command takes --as-of-ms");
             eprintln!("exit 0 accepted, 2 math, 3 trust or evidence, 4 usage, 5 unsupported");
             ExitCode::from(4)
@@ -85,6 +98,7 @@ where
         "slice" => slice_cmd(&flags),
         "pack" => pack_cmd(&flags),
         "recomputed" => recomputed_cmd(&flags),
+        "file" => file_cmd(&flags),
         other => Err(format!("unknown command {other}")),
     }
 }
@@ -106,6 +120,9 @@ struct Flags {
     min_anchor: Option<String>,
     profile: Option<String>,
     manifest: Option<String>,
+    key: Option<String>,
+    namespace: Option<String>,
+    sig: Option<String>,
     file: Option<String>,
 }
 
@@ -130,6 +147,9 @@ where
         min_anchor: None,
         profile: None,
         manifest: None,
+        key: None,
+        namespace: None,
+        sig: None,
         file: None,
     };
     let mut args = args.into_iter();
@@ -163,6 +183,9 @@ where
             "min-anchor" => &mut flags.min_anchor,
             "profile" => &mut flags.profile,
             "manifest" => &mut flags.manifest,
+            "key" => &mut flags.key,
+            "namespace" => &mut flags.namespace,
+            "sig" => &mut flags.sig,
             _ => return Err(format!("unknown flag --{name}")),
         };
         if slot.is_some() {
@@ -252,6 +275,9 @@ fn pack_cmd(flags: &Flags) -> Result<(i32, String), String> {
         ("--table", &flags.table),
         ("--id", &flags.id),
         ("--tree", &flags.tree),
+        ("--key", &flags.key),
+        ("--namespace", &flags.namespace),
+        ("--sig", &flags.sig),
     ];
     for (name, slot) in unused {
         if slot.is_some() {
@@ -354,6 +380,9 @@ fn recomputed_cmd(flags: &Flags) -> Result<(i32, String), String> {
         ("--min-anchor", &flags.min_anchor),
         ("--profile", &flags.profile),
         ("--manifest", &flags.manifest),
+        ("--key", &flags.key),
+        ("--namespace", &flags.namespace),
+        ("--sig", &flags.sig),
     ];
     for (name, slot) in unused {
         if slot.is_some() {
@@ -413,6 +442,120 @@ fn render_verdict(verdict: &Verdict, table: &str, id: &str, root: &Hash, anchor:
             (3, out)
         }
     }
+}
+
+/// Most bytes read from `--key`.
+const MAX_KEY_FILE_LEN: usize = 64 * 1024;
+/// Most bytes read from `--sig`.
+const MAX_SIG_FILE_LEN: usize = 64 * 1024;
+/// Most bytes of the signed file.
+const MAX_SIGNED_FILE_LEN: usize = 256 * 1024 * 1024;
+
+fn file_cmd(flags: &Flags) -> Result<(i32, String), String> {
+    use cretula::sshsig::{self, Error as SigError, KeyKind};
+
+    let unused = [
+        ("--root", &flags.root),
+        ("--version", &flags.version),
+        ("--level", &flags.level),
+        ("--anchor", &flags.anchor),
+        ("--state", &flags.state),
+        ("--scope", &flags.scope),
+        ("--role", &flags.role),
+        ("--view", &flags.view),
+        ("--table", &flags.table),
+        ("--id", &flags.id),
+        ("--tree", &flags.tree),
+        ("--trust", &flags.trust),
+        ("--genesis", &flags.genesis),
+        ("--min-anchor", &flags.min_anchor),
+        ("--profile", &flags.profile),
+        ("--manifest", &flags.manifest),
+    ];
+    for (name, slot) in unused {
+        if slot.is_some() {
+            return Err(format!("file does not take {name}"));
+        }
+    }
+    let key_path = flags.key.as_deref().ok_or_else(|| "missing --key".to_owned())?;
+    let namespace = flags.namespace.as_deref().ok_or_else(|| "missing --namespace (there is no default)".to_owned())?;
+    if namespace.is_empty() {
+        return Err("empty --namespace".to_owned());
+    }
+    let sig_path = flags.sig.as_deref().ok_or_else(|| "missing --sig".to_owned())?;
+    let path = file_of(flags)?;
+    let key_file = match read_bounded(key_path, MAX_KEY_FILE_LEN) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Limit) => return Err(format!("--key file exceeds {MAX_KEY_FILE_LEN} bytes")),
+        Err(ReadError::Message(message)) => return Err(format!("--key: {message}")),
+    };
+    let key_line = one_key_line(&key_file)?;
+    let armored = match read_bounded(sig_path, MAX_SIG_FILE_LEN) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Limit) => {
+            let reason = format!("signature file exceeds {MAX_SIG_FILE_LEN} bytes");
+            return Ok((2, file_report("bad-signature", namespace, None, Some(&reason))));
+        }
+        Err(ReadError::Message(message)) => return Err(format!("--sig: {message}")),
+    };
+    let message = match read_bounded(path, MAX_SIGNED_FILE_LEN) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Limit) => {
+            let reason = format!("signed file exceeds {MAX_SIGNED_FILE_LEN} bytes");
+            return Ok((2, file_report("bad-signature", namespace, None, Some(&reason))));
+        }
+        Err(ReadError::Message(message)) => return Err(message),
+    };
+    match sshsig::verify_armored_key(key_line, namespace.as_bytes(), &message, &armored) {
+        Ok(kind) => {
+            let key = match kind {
+                KeyKind::Ed25519 => "ed25519",
+                KeyKind::Rsa4096 => "rsa-4096",
+            };
+            Ok((0, file_report("accepted", namespace, Some(key), None)))
+        }
+        Err(SigError::BadPublicKey) => {
+            Err("--key does not hold an OpenSSH public key line or an allowed_signers line".to_owned())
+        }
+        Err(err) => {
+            let (code, verdict) = match err {
+                SigError::NamespaceMismatch | SigError::KeyMismatch => (3, "untrusted"),
+                SigError::UnsupportedKey | SigError::UnsupportedSignerOption => (5, "unsupported"),
+                _ => (2, "bad-signature"),
+            };
+            Ok((code, file_report(verdict, namespace, None, Some(&err.to_string()))))
+        }
+    }
+}
+
+/// The one key line of a `--key` file: blank lines and `#` comments are
+/// skipped, and exactly one line must remain.
+fn one_key_line(bytes: &[u8]) -> Result<&[u8], String> {
+    let mut found = None;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        if found.is_some() {
+            return Err("--key holds more than one key line; give a file with the one key to check against".to_owned());
+        }
+        found = Some(line);
+    }
+    found.ok_or_else(|| "--key holds no key line".to_owned())
+}
+
+fn file_report(verdict: &str, namespace: &str, key: Option<&str>, reason: Option<&str>) -> String {
+    let mut out = String::from("cretula-verify 1\ninput file\n");
+    out.push_str(&format!("verdict: {verdict}\n"));
+    if let Some(key) = key {
+        out.push_str(&format!("key: {key}\n"));
+    }
+    out.push_str(&format!("namespace: {}\n", namespace.escape_debug()));
+    if let Some(reason) = reason {
+        out.push_str(&format!("reason: {}\n", reason.escape_debug()));
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {

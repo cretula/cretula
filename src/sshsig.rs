@@ -45,15 +45,27 @@
 //! either accepted type (Ed25519, RSA-4096 with `rsa-sha2-512`, checked by
 //! [`crate::rsa`]) go through it by way of `evidence::Sig`, and that is
 //! also how `_grants` reads its `sigs` (`systables::grant_sig`).
+//!
+//! [`verify_armored_key`] checks a signature over a file against one
+//! public key line and a namespace the caller names, for either accepted
+//! type. The key rules are those of `evidence::Sig`: an `ssh-ed25519` key,
+//! or an `ssh-rsa` key whose exponent is 65537 and whose modulus is exactly
+//! 4096 bits and odd. The frame rules are too: empty reserved string,
+//! `sha512`, signature type `ssh-ed25519` or `rsa-sha2-512` of exactly 64
+//! or 512 bytes.
 
 use crate::base64;
 use crate::ed25519;
 use crate::hash::sha512;
+use crate::rsa;
 
 const ARMOR_BEGIN: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
 const ARMOR_END: &[u8] = b"-----END SSH SIGNATURE-----";
 const MAGIC: &[u8] = b"SSHSIG";
 const KEY_TYPE: &[u8] = b"ssh-ed25519";
+const RSA_KEY_TYPE: &[u8] = b"ssh-rsa";
+const RSA_SIG_TYPE: &[u8] = b"rsa-sha2-512";
+const RSA_EXPONENT: &[u8] = &[1, 0, 1];
 
 /// Why an SSH signature or public key line was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +86,12 @@ pub enum Error {
     EmptyNamespace,
     /// The hash name is not `sha512`.
     UnsupportedHash,
-    /// A key or signature type is not `ssh-ed25519`.
+    /// A key or signature type is not `ssh-ed25519` (for
+    /// [`verify_armored_key`] with an RSA key, the signature type is not
+    /// `rsa-sha2-512`).
     UnexpectedKeyType,
-    /// The public key line or the key blob is not an Ed25519 key.
+    /// The public key line or the key blob is not an Ed25519 key (for
+    /// [`verify_armored_key`], not a well-formed key line or blob).
     BadPublicKey,
     /// The signature blob is not a 64-byte Ed25519 signature.
     BadSignature,
@@ -86,6 +101,16 @@ pub enum Error {
     NamespaceMismatch,
     /// The Ed25519 check failed.
     Signature(ed25519::Error),
+    /// The key is neither Ed25519 nor RSA with a 4096-bit modulus and
+    /// exponent 65537.
+    UnsupportedKey,
+    /// An allowed_signers line has an option other than
+    /// `namespaces="..."` listing plain names.
+    UnsupportedSignerOption,
+    /// The reserved string in the signature is not empty.
+    ReservedNotEmpty,
+    /// The RSA-4096 check failed.
+    RsaSignature,
 }
 
 impl std::fmt::Display for Error {
@@ -99,12 +124,18 @@ impl std::fmt::Display for Error {
             Self::BadVersion(v) => write!(f, "SSH signature version {v} is not supported"),
             Self::EmptyNamespace => f.write_str("SSH signature namespace is empty"),
             Self::UnsupportedHash => f.write_str("SSH signature hash algorithm is not sha512"),
-            Self::UnexpectedKeyType => f.write_str("SSH key type is not ssh-ed25519"),
-            Self::BadPublicKey => f.write_str("SSH Ed25519 public key is invalid"),
+            Self::UnexpectedKeyType => f.write_str("SSH key or signature type is not the expected one"),
+            Self::BadPublicKey => f.write_str("SSH public key is invalid"),
             Self::BadSignature => f.write_str("SSH Ed25519 signature blob is invalid"),
             Self::KeyMismatch => f.write_str("SSH signature was made by a different key"),
             Self::NamespaceMismatch => f.write_str("SSH signature namespace does not match"),
             Self::Signature(err) => write!(f, "SSH signature: {err}"),
+            Self::UnsupportedKey => {
+                f.write_str("SSH key is not Ed25519 or RSA with a 4096-bit modulus and exponent 65537")
+            }
+            Self::UnsupportedSignerOption => f.write_str("allowed_signers option is not supported"),
+            Self::ReservedNotEmpty => f.write_str("SSH signature reserved field is not empty"),
+            Self::RsaSignature => f.write_str("SSH signature: RSA-4096 signature does not verify"),
         }
     }
 }
@@ -288,6 +319,260 @@ pub fn verify_armored(
 ) -> Result<(), Error> {
     let signature = parse_armored(armored)?;
     verify(public_key, namespace, message, &signature)
+}
+
+/// The kind of key [`verify_armored_key`] accepted a signature from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// Ed25519: `ssh-ed25519` key and signature.
+    Ed25519,
+    /// RSA with a 4096-bit modulus and exponent 65537: `ssh-rsa` key,
+    /// `rsa-sha2-512` signature, checked by [`crate::rsa`].
+    Rsa4096,
+}
+
+/// Checks armored SSHSIG text over `message` against one public key line
+/// and `namespace`, as `ssh-keygen -Y verify` does for a single signer.
+///
+/// `public_key_line` is either an OpenSSH public key line (`<type> <base64>
+/// [comment]`, a `.pub` file) or one allowed_signers line (`<principals>
+/// [options] <type> <base64> [comment]`). The principals are not compared
+/// with anything, but the field must be principals: a line whose first
+/// field is an option (`cert-authority`, `name=value`) or has options run
+/// into a quoted principal is refused as [`Error::BadPublicKey`], so no
+/// option is ever skipped. The only option taken is `namespaces="a,b"` with plain
+/// names, and then `namespace` must be one of them; `cert-authority`,
+/// `valid-after`, `valid-before`, patterns, and unknown options are
+/// refused. `namespace` has no default and must not be empty.
+///
+/// The signature must carry exactly the key of the line, `namespace`, an
+/// empty reserved string, `sha512`, and the signature type of the key.
+///
+/// # Errors
+///
+/// [`Error::EmptyNamespace`] for an empty `namespace`;
+/// [`Error::BadPublicKey`] for a line that is not a key line;
+/// [`Error::UnsupportedKey`] or [`Error::UnsupportedSignerOption`] for a
+/// key or option this does not take; [`Error::NamespaceMismatch`] or
+/// [`Error::KeyMismatch`] when the signature is not by this key in this
+/// namespace; any other variant when the armor, the frame, or the
+/// signature itself is wrong.
+pub fn verify_armored_key(
+    public_key_line: &[u8],
+    namespace: &[u8],
+    message: &[u8],
+    armored: &[u8],
+) -> Result<KeyKind, Error> {
+    if namespace.is_empty() {
+        return Err(Error::EmptyNamespace);
+    }
+    let signer = parse_signer_line(public_key_line)?;
+    if let Some(allowed) = &signer.namespaces
+        && !allowed.iter().any(|ns| ns.as_slice() == namespace)
+    {
+        return Err(Error::NamespaceMismatch);
+    }
+    let frame = parse_frame(&dearmor(armored)?)?;
+    if frame.namespace.is_empty() {
+        return Err(Error::EmptyNamespace);
+    }
+    if !frame.reserved.is_empty() {
+        return Err(Error::ReservedNotEmpty);
+    }
+    if frame.hash_algorithm != b"sha512" {
+        return Err(Error::UnsupportedHash);
+    }
+    if frame.namespace != namespace {
+        return Err(Error::NamespaceMismatch);
+    }
+    if frame.key_blob != signer.blob {
+        return Err(Error::KeyMismatch);
+    }
+    match &signer.key {
+        SignerKey::Ed25519(key) => {
+            if frame.sig_type != KEY_TYPE {
+                return Err(Error::UnexpectedKeyType);
+            }
+            let sig: [u8; 64] = frame.sig.as_slice().try_into().map_err(|_| Error::BadSignature)?;
+            verify_raw(key, namespace, message, &sig)?;
+            Ok(KeyKind::Ed25519)
+        }
+        SignerKey::Rsa4096(n) => {
+            if frame.sig_type != RSA_SIG_TYPE {
+                return Err(Error::UnexpectedKeyType);
+            }
+            let sig: [u8; rsa::LEN] = frame.sig.as_slice().try_into().map_err(|_| Error::BadSignature)?;
+            rsa::verify_sshsig(n, namespace, message, &sig).map_err(|err| match err {
+                rsa::Error::SignedData(err) => err,
+                rsa::Error::BadModulus => Error::UnsupportedKey,
+                rsa::Error::SignatureNotBelowModulus | rsa::Error::EncodingMismatch => Error::RsaSignature,
+            })?;
+            Ok(KeyKind::Rsa4096)
+        }
+    }
+}
+
+enum SignerKey {
+    Ed25519([u8; 32]),
+    Rsa4096(Box<[u8; rsa::LEN]>),
+}
+
+struct Signer {
+    /// OpenSSH public key blob, as framed in a signature by this key.
+    blob: Vec<u8>,
+    key: SignerKey,
+    /// `namespaces="..."` of an allowed_signers line.
+    namespaces: Option<Vec<Vec<u8>>>,
+}
+
+/// Reads an OpenSSH public key line or one allowed_signers line. The key
+/// is the first `<type> <base64>` pair whose blob starts with `<type>`:
+/// at field 0 (public key line), 1 (principals first), or 2 (principals
+/// and options first).
+fn parse_signer_line(line: &[u8]) -> Result<Signer, Error> {
+    let line = trim_ascii(line);
+    if line.is_empty() || line[0] == b'#' || line.iter().any(|&b| matches!(b, b'\n' | b'\r' | 0)) {
+        return Err(Error::BadPublicKey);
+    }
+    let fields = split_fields(line);
+    let (principal_field, options, blob) = if let Some(blob) = typed_blob(&fields, 0) {
+        (None, None, blob)
+    } else if let Some(blob) = typed_blob(&fields, 1) {
+        (Some(fields[0]), None, blob)
+    } else if let Some(blob) = typed_blob(&fields, 2) {
+        (Some(fields[0]), Some(fields[1]), blob)
+    } else {
+        return Err(Error::BadPublicKey);
+    };
+    // An allowed_signers line: field 0 must be principals, never options
+    // standing where the principals belong (those would be ignored).
+    if let Some(field) = principal_field {
+        principals(field)?;
+    }
+    let key = signer_key(&blob)?;
+    let namespaces = options.map(signer_namespaces).transpose()?;
+    Ok(Signer { blob, key, namespaces })
+}
+
+/// Checks the principals field of an allowed_signers line: one quoted
+/// string with nothing after its closing quote, or an unquoted run with no
+/// `"` and no `=` that is not an option name. Anything else is an option
+/// in the principals' place, or options run into the principals.
+fn principals(field: &[u8]) -> Result<(), Error> {
+    const OPTION_NAMES: [&[u8]; 3] = [b"cert-authority", b"no-touch-required", b"verify-required"];
+    let ok = if let Some(inner) = field.strip_prefix(b"\"") {
+        matches!(inner.strip_suffix(b"\""), Some(text) if !text.is_empty() && !text.contains(&b'"'))
+    } else {
+        !field.contains(&b'"')
+            && !field.contains(&b'=')
+            && !OPTION_NAMES.iter().any(|name| field.eq_ignore_ascii_case(name))
+    };
+    if ok { Ok(()) } else { Err(Error::BadPublicKey) }
+}
+
+/// The blob of `fields[at + 1]` when it is canonical Base64 of a blob
+/// whose first string is `fields[at]`.
+fn typed_blob(fields: &[&[u8]], at: usize) -> Option<Vec<u8>> {
+    let ty = fields.get(at)?;
+    let blob = base64::decode(fields.get(at + 1)?).ok()?;
+    let mut pos = 0;
+    let matches = read_string(&blob, &mut pos).ok()? == *ty;
+    matches.then_some(blob)
+}
+
+/// The accepted key in an OpenSSH public key blob.
+fn signer_key(blob: &[u8]) -> Result<SignerKey, Error> {
+    let mut pos = 0;
+    let ty = read_string(blob, &mut pos).map_err(|_| Error::BadPublicKey)?;
+    if ty == KEY_TYPE {
+        return Ok(SignerKey::Ed25519(parse_key_blob(blob)?));
+    }
+    if ty != RSA_KEY_TYPE {
+        return Err(Error::UnsupportedKey);
+    }
+    let e = read_string(blob, &mut pos).map_err(|_| Error::BadPublicKey)?;
+    let n = read_string(blob, &mut pos).map_err(|_| Error::BadPublicKey)?;
+    if pos != blob.len() {
+        return Err(Error::BadPublicKey);
+    }
+    // mpint n of a 4096-bit modulus: a zero sign byte, then 512 bytes with
+    // the top bit set; odd.
+    let modulus = match n {
+        [0, rest @ ..] if rest.len() == rsa::LEN => rest,
+        _ => return Err(Error::UnsupportedKey),
+    };
+    if e != RSA_EXPONENT || modulus[0] & 0x80 == 0 || modulus[rsa::LEN - 1] & 1 == 0 {
+        return Err(Error::UnsupportedKey);
+    }
+    let mut out = Box::new([0u8; rsa::LEN]);
+    out.copy_from_slice(modulus);
+    Ok(SignerKey::Rsa4096(out))
+}
+
+/// The names of an allowed_signers options field that holds exactly one
+/// `namespaces="a,b"` option (name in any case) listing plain names.
+fn signer_namespaces(options: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    const NAME: &[u8] = b"namespaces=";
+    let options = split_outside_quotes(options, b',');
+    let [option] = options.as_slice() else {
+        return Err(Error::UnsupportedSignerOption);
+    };
+    if option.len() < NAME.len() || !option[..NAME.len()].eq_ignore_ascii_case(NAME) {
+        return Err(Error::UnsupportedSignerOption);
+    }
+    let value = &option[NAME.len()..];
+    let Some(list) = value.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")) else {
+        return Err(Error::UnsupportedSignerOption);
+    };
+    let names: Vec<Vec<u8>> = list.split(|b| *b == b',').map(<[u8]>::to_vec).collect();
+    let plain = |name: &Vec<u8>| {
+        !name.is_empty() && !name.iter().any(|&b| matches!(b, b'"' | b'*' | b'?' | b'!' | b' ' | b'\t'))
+    };
+    if names.iter().all(plain) {
+        Ok(names)
+    } else {
+        Err(Error::UnsupportedSignerOption)
+    }
+}
+
+/// Fields separated by spaces or tabs; a double-quoted run is part of its
+/// field even when it holds a space. An unclosed quote runs to the end.
+fn split_fields(line: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == b' ' || line[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut quoted = false;
+        while i < line.len() && (quoted || (line[i] != b' ' && line[i] != b'\t')) {
+            if line[i] == b'"' {
+                quoted = !quoted;
+            }
+            i += 1;
+        }
+        out.push(&line[start..i]);
+    }
+    out
+}
+
+/// `input` split at each `sep` outside double quotes.
+fn split_outside_quotes(input: &[u8], sep: u8) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (i, &b) in input.iter().enumerate() {
+        if b == b'"' {
+            quoted = !quoted;
+        } else if b == sep && !quoted {
+            out.push(&input[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&input[start..]);
+    out
 }
 
 /// Checks a bare Ed25519 signature as if it came in an SSHSIG blob with
