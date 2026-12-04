@@ -44,8 +44,11 @@
 //! (the report's, and those of claim bodies, confirmations, signatures,
 //! grant limits, and seal states) when the map decodes whole; or a code
 //! the engine fills in at a fixed place: the `kind` of a session header;
-//! an engine claim kind (`purge`, `confirm`, `retract`, `void`), a reserved
-//! actor, and the subject tag of a claim; and in a report body that
+//! an engine claim kind (`purge`, `confirm`, `retract`, `void`), the
+//! subject tag of a claim, and a confirmation's `max_severity`; the `kind`
+//! of a suspension or adoption; a reserved actor as a session header's,
+//! a claim's, or a grant's `actor`, a grant's `issued_by`, or a
+//! suspension's or adoption's `by`; and in a report body that
 //! decodes as a report, the op kind and entry, the verdict, the grant
 //! status, and each reason row's code and severities, export kind,
 //! unverified cause, invariant status, and disabled detector. Keys are
@@ -90,13 +93,15 @@ use std::collections::BTreeSet;
 
 use super::codes::ReasonInstance;
 use super::report::{REPORT_KEYS, Report};
-use super::{CONFIRM_KEYS, OpKind, bad, ce_bytes, decode_report, sha};
+use super::{CONFIRM_KEYS, OpKind, Severity, bad, ce_bytes, decode_report, sha};
 use crate::ce::{self, Value};
 use crate::digest::Hash;
 use crate::error::{Error, Result};
 use crate::evidence::RESERVED_ACTORS;
 use crate::record::{Field, Nonce, Record};
-use crate::systables::{APPEND_ONLY_TABLES, CLAIMS_TABLE, REPORTS_TABLE, REVERTS_TABLE, SESSIONS_TABLE};
+use crate::systables::{
+    ADOPTS_TABLE, APPEND_ONLY_TABLES, CLAIMS_TABLE, GRANTS_TABLE, REPORTS_TABLE, REVERTS_TABLE, SESSIONS_TABLE, SUSPENDS_TABLE,
+};
 use crate::text;
 
 /// Domain of credential digests.
@@ -228,15 +233,44 @@ const ENGINE_CLAIM_KINDS: [&str; 4] = ["purge", "confirm", "retract", "void"];
 /// The tags of a claim subject.
 const SUBJECT_TAGS: [&str; 5] = ["version", "key", "claim", "batch", "change"];
 
-/// A field value with its engine-filled code positions set to `Null`
-/// (module docs), or `None` when the field has none. In `_sessions` the
-/// `kind`; in `_claims` an engine claim `kind`, a reserved `actor`, and the
-/// subject tag; in `_reports` the codes of a body that decodes as a report.
-fn without_engine_codes(table: &str, field: &str, v: &Value) -> Option<Value> {
-    match (table, field, v) {
+/// Kinds of a `_suspends` record.
+const SUSPEND_KINDS: [&str; 2] = ["suspend", "lift"];
+/// Kinds of an `_adopts` record.
+const ADOPT_KINDS: [&str; 2] = ["write", "delete"];
+
+/// A field value of `rec` with its engine-filled code positions set to
+/// `Null` (module docs), or `None` when the field has none. In `_sessions`
+/// the `kind` and a reserved `actor`; in `_claims` an engine claim `kind`,
+/// a reserved `actor`, the subject tag, and a confirmation's
+/// `max_severity`; in `_grants` a reserved `actor` or `issued_by`; in
+/// `_suspends` and `_adopts` the `kind` and a reserved `by`; in `_reports`
+/// the codes of a body that decodes as a report.
+fn without_engine_codes(rec: &Record, f: &Field) -> Option<Value> {
+    let reserved = |s: &String| RESERVED_ACTORS.contains(&s.as_str());
+    match (rec.table.as_str(), f.name.as_str(), &f.value) {
         (SESSIONS_TABLE, "kind", Value::Str(s)) if OpKind::of_code(s).is_some() => Some(Value::Null),
+        (SESSIONS_TABLE, "actor", Value::Str(s))
+        | (CLAIMS_TABLE, "actor", Value::Str(s))
+        | (GRANTS_TABLE, "actor" | "issued_by", Value::Str(s))
+        | (SUSPENDS_TABLE | ADOPTS_TABLE, "by", Value::Str(s))
+            if reserved(s) =>
+        {
+            Some(Value::Null)
+        }
+        (SUSPENDS_TABLE, "kind", Value::Str(s)) if SUSPEND_KINDS.contains(&s.as_str()) => Some(Value::Null),
+        (ADOPTS_TABLE, "kind", Value::Str(s)) if ADOPT_KINDS.contains(&s.as_str()) => Some(Value::Null),
         (CLAIMS_TABLE, "kind", Value::Str(s)) if ENGINE_CLAIM_KINDS.contains(&s.as_str()) => Some(Value::Null),
-        (CLAIMS_TABLE, "actor", Value::Str(s)) if RESERVED_ACTORS.contains(&s.as_str()) => Some(Value::Null),
+        (CLAIMS_TABLE, "body", Value::Map(m))
+            if rec.fields.iter().any(|k| k.name == "kind" && k.value == Value::Str("confirm".to_owned())) =>
+        {
+            let mut m = m.clone();
+            for (k, x) in &mut m {
+                if k == "max_severity" && matches!(x, Value::Str(s) if Severity::of_code(s).is_some()) {
+                    *x = Value::Null;
+                }
+            }
+            Some(Value::Map(m))
+        }
         (CLAIMS_TABLE, "subject", Value::List(items))
             if items.first().is_some_and(|t| matches!(t, Value::Str(s) if SUBJECT_TAGS.contains(&s.as_str()))) =>
         {
@@ -1069,21 +1103,21 @@ impl ScanCredential {
         }
     }
 
-    /// Whether field `f` of a record of `table` hits. The engine-filled
+    /// Whether field `f` of `rec` hits. The engine-filled
     /// code positions of the field ([`without_engine_codes`]) are key
     /// positions; a report body is still compared whole as bytes.
-    fn field_hits(&self, table: &str, f: &Field) -> Result<bool> {
+    fn field_hits(&self, rec: &Record, f: &Field) -> Result<bool> {
         let mut hit = self.hits_nonce(&f.nonce);
         if hit {
             return Ok(true);
         }
         let mut visit = |s: ScalarRef<'_>| -> Result<bool> {
-            if !hit && !self.key_position(table, s) && self.matches_scalar(s)? {
+            if !hit && !self.key_position(&rec.table, s) && self.matches_scalar(s)? {
                 hit = true;
             }
             Ok(hit)
         };
-        match (without_engine_codes(table, &f.name, &f.value), &f.value) {
+        match (without_engine_codes(rec, f), &f.value) {
             (Some(stripped), Value::Bytes(b)) => {
                 visit(ScalarRef::Bytes(b))?;
                 if let Ok(s) = std::str::from_utf8(b) {
@@ -1109,7 +1143,7 @@ impl ScanCredential {
     pub fn hit_fields(&self, rec: &Record) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for f in &rec.fields {
-            if self.field_hits(&rec.table, f)? {
+            if self.field_hits(rec, f)? {
                 out.push(f.name.clone());
             }
         }
@@ -1129,7 +1163,7 @@ impl ScanCredential {
     pub fn residue_fields(&self, rec: &Record) -> Result<(Vec<String>, Vec<String>)> {
         let (mut hits, mut unproven) = (Vec::new(), Vec::new());
         for f in &rec.fields {
-            match self.field_hits(&rec.table, f) {
+            match self.field_hits(rec, f) {
                 Ok(false) => {}
                 Ok(true) => hits.push(f.name.clone()),
                 Err(e) if is_scan_work_limit(&e) => {

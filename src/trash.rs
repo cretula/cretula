@@ -2583,15 +2583,25 @@ fn target_keys(cred: &mut ScanCredential, full: &[Record]) -> Result<()> {
 fn products_gate(cred: &ScanCredential, products: &[&Record], req: &PurgeRequest) -> Result<()> {
     for rec in products {
         if let Some(field) = cred.hit_fields(rec)?.first() {
-            return Err(erase::output_hit_in(&rec.table, field, &output_hit_cause(cred, req)?));
+            return Err(erase::output_hit_in(&rec.table, field, &output_hit_cause(cred, req, rec, field)?));
         }
     }
     Ok(())
 }
 
-/// What a P1 product hit comes from, as advice: a value of the purge's own
-/// header or request equal to a target value, or else a value P1 makes.
-fn output_hit_cause(cred: &ScanCredential, req: &PurgeRequest) -> Result<String> {
+/// What a P1 product hit in `field` of `rec` comes from, as advice: a
+/// confirmation's signed value, a value of the purge's own header or
+/// request equal to a target value, or else a value P1 makes.
+fn output_hit_cause(cred: &ScanCredential, req: &PurgeRequest, rec: &Record, field: &str) -> Result<String> {
+    let confirmation = rec.table == CLAIMS_TABLE
+        && rec.fields.iter().any(|f| f.name == "kind" && f.value == Value::Str("confirm".to_owned()));
+    if confirmation {
+        return Ok(if field == "actor" {
+            "the target equals the actor of a confirmation P1 writes; have another actor confirm".to_owned()
+        } else {
+            format!("a confirmation P1 writes holds a target value in its {field}; sign the confirmation again with other values")
+        });
+    }
     let hd = Session::from_record(&req.header)?;
     if cred.hits_text(&hd.actor)? {
         return Ok("the target equals the actor id of the purge's session header; run the purge as another actor".to_owned());
@@ -2610,7 +2620,7 @@ fn output_hit_cause(cred: &ScanCredential, req: &PurgeRequest) -> Result<String>
             return Ok(format!("the target equals the {name} of the purge's session header; use another {name}"));
         }
     }
-    Ok("a value P1 writes itself (a time, a count, or a hash) equals a target value; keeping other positions does not change it".to_owned())
+    Ok("a value P1 writes itself in this field (a time, a count, or a hash) equals a target value; no keep list or reason avoids it".to_owned())
 }
 
 /// The `purge` claim record a preview expects P1 to write: the request's
