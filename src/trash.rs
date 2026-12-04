@@ -2773,7 +2773,11 @@ fn finish(
     // after its new file is written and synced and the file in force
     // checked, immediately before the rename.
     let out = match git {
-        Some(g) => m.rewrite_bound(&plan, &replay::WALKER, &mut || g.source()),
+        Some(g) => {
+            let mut check = || g.source();
+            let mut gate = crate::storage::BoundGate::new(&mut check);
+            m.rewrite_bound(&plan, &replay::WALKER, &mut gate)
+        }
         None => m.rewrite(&plan, &replay::WALKER),
     };
     match out {
@@ -3038,7 +3042,7 @@ pub fn purge_apply_git_os(
         guard::gate::writes_here()?;
         let local = &intent.local;
         guard::gate::check_report_material(local.report_body, local.report_hash).map_err(PurgeRefusal::Malformed)?;
-        let mut b = crate::storage::open_controlled_writer(at).map_err(|e| open_refusal(e, at, local.base))?;
+        let mut b = crate::storage::log::open_git_apply_writer_on(crate::storage::vfs::OsVfs, at).map_err(|e| open_refusal(e, at, local.base))?;
         apply_git(&mut b, req, intent, claim, confirmations, None, &PurgeOptions::new(0), git, &mut call)
     })();
     PurgeReceipt { result, call }
@@ -3067,7 +3071,7 @@ pub fn purge_apply_git_on<V: crate::storage::vfs::Vfs>(
     let result = (|| -> std::result::Result<PurgeProgress, GitPurgeStop> {
         let local = &intent.local;
         guard::gate::check_report_material(local.report_body, local.report_hash).map_err(PurgeRefusal::Malformed)?;
-        let mut b = crate::storage::log::open_controlled_writer_on(vfs, at).map_err(|e| open_refusal(e, at, local.base))?;
+        let mut b = crate::storage::log::open_git_apply_writer_on(vfs, at).map_err(|e| open_refusal(e, at, local.base))?;
         apply_git(&mut b, req, intent, claim, confirmations, Some(opts.now_ms), opts, git, &mut call)
     })();
     PurgeReceipt { result, call }
@@ -3373,7 +3377,9 @@ fn git_recover(
     if let Err(r) = ready {
         return Some(Err(r.into()));
     }
-    match m.adopt_bound_pending(&mut || gate.source()) {
+    let mut check = || gate.source();
+    let mut bound_gate = crate::storage::BoundGate::new(&mut check);
+    match m.adopt_bound_pending(&mut bound_gate) {
         Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation })) => {
             call.renamed = true;
             call.head = m.snapshot().ok().map(|s| s.head());
@@ -3610,6 +3616,9 @@ fn apply_with(
     let known = if same {
         None
     } else {
+        if m.candidate_kept()? {
+            return Err(PurgeRefusal::NeedsRecovery(crate::storage::log::candidate_kept()).into());
+        }
         // A purge that finished between the estimate and the lock leaves
         // this one without one.
         let prep = prep.ok_or(PurgeRefusal::Stale { at: None })?;

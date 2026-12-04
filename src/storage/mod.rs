@@ -1332,10 +1332,15 @@ pub struct RewriteReport {
 /// # Errors
 ///
 /// [`Error::Invalid`] naming `purge-mark-table-in-use`.
-pub(crate) fn check_mark_table(cfg: &BackendConfig, purpose: &RewritePurpose) -> Result<()> {
-    if matches!(purpose, RewritePurpose::Purge { .. }) && cfg.upper.iter().any(|t| t.id == log::PURGE_DONE_UPPER_ID) {
+pub(crate) fn check_mark_table(cfg: &BackendConfig, local: &LocalState, proven: Option<(Hash, (u64, u64))>) -> Result<()> {
+    let table = log::PURGE_DONE_UPPER_ID;
+    if cfg.upper.iter().any(|t| t.id == table)
+        || local.upper.keys().any(|(id, key)| {
+            *id == table && (key != log::PURGE_DONE_KEY || proven.is_none() || log::finished_purge(local) != proven)
+        })
+    {
         return Err(Error::invalid(
-            "purge-mark-table-in-use: the store declares upper table 0x0E5E, where a purge's rewrite records its completion",
+            "purge-mark-table-in-use: upper table 0x0E5E is declared or contains data of unproven ownership",
         ));
     }
     Ok(())
@@ -1350,23 +1355,33 @@ pub(crate) const PURGE_GIT_RECORD: &[u8] = b"cretula/v1/purge-git-p1-record\0";
 /// Whether the purge in progress in `r` (`Masked` or `Rewriting`) is bound to
 /// a Git plan, read from its durable masking-phase record. Only the Git
 /// resume may rename such a purge's rewrite into place. A Git-bound purge
-/// writes its record in the same commit as the state, so a state without
-/// a stored blob record is no Git purge (the storage layer's own rewrites
-/// of a bare state); the purge layer refuses to finish such a purge for
-/// want of its credential.
+/// writes its record in the same commit as the state. Bare storage states
+/// are accepted by low-level rewrites, but discarding a Git candidate
+/// requires a recognizable local credential or no purge in progress.
 ///
 /// # Errors
 ///
 /// Read errors (nothing is renamed or removed on them).
-pub(crate) fn purge_bound(r: &dyn BackendRead) -> Result<bool> {
+pub(crate) fn purge_bound(r: &dyn BackendRead, require_credential: bool) -> Result<bool> {
     let purge_id = match &r.local().rewrite {
         RewriteState::None => return Ok(false),
         RewriteState::Masked { purge_id, .. } | RewriteState::Rewriting { purge_id, .. } => *purge_id,
     };
-    Ok(match r.object(&purge_id)? {
-        Some(o) => o.kind == ObjKind::BLOB && o.bytes.starts_with(PURGE_GIT_RECORD),
-        None => false,
-    })
+    if let Some(o) = r.object(&purge_id)?.filter(|o| o.kind == ObjKind::BLOB) {
+        if o.bytes.starts_with(PURGE_GIT_RECORD) {
+            return Ok(true);
+        }
+        if require_credential
+            && let Ok(cred) = crate::guard::erase::ScanCredential::decode(&o.bytes)
+            && !matches!(r.local().rewrite, RewriteState::Masked { plan_hash, .. } if plan_hash != cred.plan_hash)
+        {
+            return Ok(false);
+        }
+    }
+    if require_credential {
+        return Err(Error::invalid("purge-p1-unproven: the purge in progress has no recognizable P1 record"));
+    }
+    Ok(false)
 }
 
 /// The allowed [`RewriteState`] changes inside a maintenance transaction:
@@ -1608,6 +1623,24 @@ pub trait BackendTxn: BackendRead {
 }
 
 raw_pub! {
+/// Crate-only witness that a Git-bound rewrite gate comes from the engine's
+/// formal Git purge entry points. Public with `raw` only; cannot be
+/// constructed outside this crate.
+#[doc(hidden)]
+pub struct BoundGate<'a>(&'a mut dyn FnMut() -> Result<()>);
+}
+
+impl<'a> BoundGate<'a> {
+    pub(crate) fn new(check: &'a mut dyn FnMut() -> Result<()>) -> Self {
+        Self(check)
+    }
+
+    pub(crate) fn check(&mut self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+raw_pub! {
 /// A maintenance session: holds the writer lock and the exclusive open
 /// lock until dropped. Public with `raw` only.
 pub trait Maintenance {
@@ -1628,7 +1661,7 @@ pub trait Maintenance {
     /// before the rename. An error of `gate` renames nothing and returns as
     /// it is, the complete new file left as the pending file.
     #[doc(hidden)]
-    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut dyn FnMut() -> Result<()>) -> Result<RewriteReport>;
+    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut BoundGate<'_>) -> Result<RewriteReport>;
     /// Under the session's locks, renames into place the complete
     /// rewrite of the Git-bound purge in progress left as the pending file:
     /// synced, its identity judged against the file in force, and `gate`
@@ -1637,7 +1670,7 @@ pub trait Maintenance {
     /// rewrite is removed. `None` when nothing was renamed. Backends
     /// without files have nothing to do.
     #[doc(hidden)]
-    fn adopt_bound_pending(&mut self, gate: &mut dyn FnMut() -> Result<()>) -> Result<Option<log::Recovered>> {
+    fn adopt_bound_pending(&mut self, gate: &mut BoundGate<'_>) -> Result<Option<log::Recovered>> {
         let _ = gate;
         Ok(None)
     }

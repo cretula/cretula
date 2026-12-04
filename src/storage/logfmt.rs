@@ -990,11 +990,19 @@ impl<F: VfsFile + ?Sized> Chunks<'_, F> {
 pub(crate) fn parse<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check) -> ParseOut {
     let mut out = ParseOut::default();
     if to > base.log_len
-        && let Err(e) = parse_into(f, hasher, base, to, check, &mut out)
+        && let Err(e) = parse_into(f, hasher, base, to, check, false, &mut out)
     {
         out.err = Some(e);
     }
     out
+}
+
+/// The first committed transaction's checkpoint, read without the sidecar.
+pub(crate) fn first_checkpoint<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, to: u64) -> Result<Option<ParsedTxn>> {
+    let base = Index { log_len: LOG_START, ..Index::default() };
+    let mut out = ParseOut::default();
+    parse_into(f, hasher, &base, to, Check::Hashes, true, &mut out)?;
+    Ok(out.txns.pop().filter(|t| t.commit.checkpoint))
 }
 
 #[derive(Default)]
@@ -1006,7 +1014,7 @@ struct Pending {
     log: Vec<StepRecord>,
 }
 
-fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check, out: &mut ParseOut) -> Result<()> {
+fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check, first_only: bool, out: &mut ParseOut) -> Result<()> {
     let mut rd = Chunks {
         f,
         to,
@@ -1142,6 +1150,9 @@ fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Inde
                         log: done.log,
                         local,
                     });
+                    if first_only {
+                        return Ok(());
+                    }
                     t.start = end;
                 }
                 _ => return Err(corrupt("frame type")),

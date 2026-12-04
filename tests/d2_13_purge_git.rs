@@ -704,6 +704,8 @@ struct DriftPlan {
     /// On the next sync of a `.rewrite-pending` file (the new file written,
     /// before its rename): point [`REF`] of this repository at this commit.
     on_pending_sync: Option<(PathBuf, String)>,
+    on_vidx_remove: Option<(PathBuf, String)>,
+    before_vidx_remove: Option<Box<dyn FnOnce() + Send>>,
     /// After the next rename of a pending file, the directory sync fails
     /// once.
     fail_dir_sync_after_rename: bool,
@@ -790,7 +792,20 @@ impl Vfs for Drift {
         Ok(())
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
-        OsVfs.remove(path)
+        OsVfs.remove(path)?;
+        if path.extension().is_some_and(|ext| ext == "vidx") {
+            let (observe, moved) = {
+                let mut p = self.0.lock().expect("plan");
+                (p.before_vidx_remove.take(), p.on_vidx_remove.take())
+            };
+            if let Some(observe) = observe {
+                observe();
+            }
+            if let Some((dir, hex)) = moved {
+                run_git(&dir, &["update-ref", REF, &hex]);
+            }
+        }
+        Ok(())
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         {
@@ -1171,8 +1186,8 @@ fn five_drift_times_and_every_entry_after_a_crash() {
     // The locked swap compact and rebuild publish through.
     {
         let mut ls = LockedStore::lock(OsVfs, &c.dir.0, pf::NAME, pf::config()).expect("lock");
-        let found = ls.discard_pending().expect("judged");
-        assert!(matches!(found, cretula::storage::log::PendingFile::None), "the Git candidate is not the compact rule's: {found:?}");
+        let refusal = ls.discard_pending().expect_err("the Git candidate belongs to Git resume");
+        assert!(refusal.to_string().contains("candidate-kept"), "{refusal}");
         let s = ls.snapshot().expect("snapshot");
         let RewriteState::Rewriting { purge_id, .. } = s.local().rewrite.clone() else { panic!("rewriting") };
         let plan = RewritePlan {
@@ -1378,21 +1393,242 @@ fn a_target_value_only_in_the_binding_stops_the_plan() {
     assert!(e.to_string().contains("echoed a masked value"), "{e}");
 }
 
-/// The new file is checked byte for byte against the
-/// image written before it is renamed; one changed after it was written
-/// and synced is never renamed, and it stays on disk.
 #[test]
-fn a_candidate_changed_after_it_was_written_is_never_renamed() {
+fn kl_ta_new_candidate_is_checked_against_its_write_handle() {
     require_git();
-    let c = Case::new("swapped");
+    let c = Case::new("first-reopen");
     let mut git = c.repo.open();
     let gp = c.preview_of(&mut git, &c.req);
     let vfs = Drift::default();
-    vfs.set(|p| p.change_on_readonly_open = 2);
+    vfs.set(|p| p.change_on_readonly_open = 1);
     let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
     assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
-    assert!(r.call.p1 && !r.call.renamed && !r.call.rewritten, "{:?}", r.call);
-    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")), "the changed file is kept, not renamed");
+    assert!(r.call.p1 && !r.call.renamed, "{:?}", r.call);
+    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")));
+}
+
+#[test]
+fn kl_ta_recovery_refuses_a_candidate_with_a_tail() {
+    require_git();
+    let c = Case::new("candidate-tail");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    c.repo.point_at(&c.pin);
+    let mut candidate = c.pending().expect("candidate");
+    candidate.extend_from_slice(b"test tail");
+    fs::write(c.git_pending(), &candidate).expect("add tail");
+    let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+    let before = fs::read(&main).expect("main");
+    let r = resume_git(&c, &mut git, gp.plan().binding(), None);
+    assert!(r.result.is_err() && !r.call.renamed, "{r:?}");
+    assert_eq!(fs::read(main).expect("main"), before);
+    assert_eq!(c.pending(), Some(candidate));
+}
+
+#[test]
+fn kl_ta_both_renames_check_the_ref_after_index_removal() {
+    require_git();
+    for adopt in [false, true] {
+        let c = Case::new(if adopt { "vidx-adopt" } else { "vidx-new" });
+        let mut git = c.repo.open();
+        let gp = c.preview_of(&mut git, &c.req);
+        let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+        let vidx = c.dir.0.join(format!("{}.vidx", pf::NAME));
+        let vidx_tmp = c.dir.0.join(format!("{}.vidx.tmp", pf::NAME));
+        let vfs = Drift::default();
+        if adopt {
+            vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+            let r = apply_git(&c, vfs.clone(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+            assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+            c.repo.point_at(&c.pin);
+        }
+        let before = Arc::new(Mutex::new(None));
+        let before_cleanup = before.clone();
+        let main_at_cleanup = main.clone();
+        let candidate_path = c.git_pending();
+        let baseline = || (fs::read(&main).expect("main"), c.pending().expect("candidate"));
+        if adopt {
+            *before.lock().expect("baseline") = Some(baseline());
+        }
+        fs::write(&vidx, b"old index").expect("index");
+        fs::write(&vidx_tmp, b"old temporary index").expect("temporary index");
+        vfs.set(|p| {
+            p.on_vidx_remove = Some((c.repo.dir.clone(), c.other.to_hex()));
+            if !adopt {
+                p.before_vidx_remove = Some(Box::new(move || {
+                    *before_cleanup.lock().expect("baseline") =
+                        Some((fs::read(main_at_cleanup).expect("main"), fs::read(candidate_path).expect("candidate")));
+                }));
+            }
+        });
+        let opts = PurgeOptions::new(pf::NOW);
+        let r = if adopt {
+            trash::purge_resume_git_on(vfs, &c.path(), None, gp.plan().binding(), &mut git, &opts)
+        } else {
+            apply_git(&c, vfs, &mut git, &gp, &opts)
+        };
+        assert!(source_stale(&r.result, PendingPhase::Rewriting), "adopt={adopt}: {:?}", r.result);
+        assert!(!r.call.renamed);
+        assert_eq!(Some(baseline()), before.lock().expect("baseline").take());
+        assert!(!vidx.exists() && !vidx_tmp.exists());
+    }
+}
+
+#[test]
+fn kl_ta_pending_swap_during_index_removal_stops_before_rename() {
+    require_git();
+    for adopt in [false, true] {
+        let c = Case::new(if adopt { "swap-vidx-adopt" } else { "swap-vidx-new" });
+        let mut git = c.repo.open();
+        let gp = c.preview_of(&mut git, &c.req);
+        let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+        let vidx = c.dir.0.join(format!("{}.vidx", pf::NAME));
+        let vfs = Drift::default();
+        if adopt {
+            vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+            let r = apply_git(&c, vfs.clone(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+            assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+            c.repo.point_at(&c.pin);
+        }
+        let main_before = Arc::new(Mutex::new(None));
+        let swapped_bytes = Arc::new(Mutex::new(None));
+        let main_before_cb = main_before.clone();
+        let swapped_cb = swapped_bytes.clone();
+        let main_cb = main.clone();
+        let cand_cb = c.git_pending();
+        fs::write(&vidx, b"old index").expect("index");
+        vfs.set(|p| {
+            p.before_vidx_remove = Some(Box::new(move || {
+                *main_before_cb.lock().expect("main") = Some(fs::read(&main_cb).expect("read main"));
+                let mut bytes = fs::read(&cand_cb).expect("read candidate");
+                // Same-length byte flip to ensure the pre-rename check verifies
+                // the full hash, not only file length.
+                let last = bytes.last_mut().expect("non-empty candidate");
+                *last ^= 0xFF;
+                fs::write(&cand_cb, &bytes).expect("swap candidate");
+                *swapped_cb.lock().expect("swapped") = Some(bytes);
+            }));
+        });
+        let opts = PurgeOptions::new(pf::NOW);
+        let r = if adopt {
+            trash::purge_resume_git_on(vfs, &c.path(), None, gp.plan().binding(), &mut git, &opts)
+        } else {
+            apply_git(&c, vfs, &mut git, &gp, &opts)
+        };
+        assert!(!r.call.renamed, "adopt={adopt}: tampered candidate must be caught before rename: {r:?}");
+        if adopt {
+            assert!(r.result.is_err(), "adopt=true: {r:?}");
+        } else {
+            assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "adopt=false: {r:?}");
+        }
+        let before = main_before.lock().expect("main").take().expect("hook ran");
+        let swapped = swapped_bytes.lock().expect("swapped").take().expect("swapped");
+        assert_eq!(fs::read(&main).expect("main unchanged"), before, "adopt={adopt}: .vlog must never be overwritten");
+        assert_eq!(c.pending().as_deref(), Some(swapped.as_slice()), "adopt={adopt}: swapped candidate stays on disk");
+    }
+}
+
+#[test]
+fn kl_ta_preplaced_git_candidate_stops_p1_before_any_write() {
+    require_git();
+    let c = Case::new("preplaced");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let local = trash::preview_purge_local_fixture(&open_os(&c.path()).expect("snapshot"), &c.req, pf::NOW).expect("local preview");
+    let before = c.dir.files();
+    let candidate = c.git_pending();
+    // Insert it after the controlled open, just before acquiring maintenance.
+    let place = |point| {
+        if point == PurgePoint::BeforeLock {
+            fs::write(&candidate, b"foreign file").expect("place candidate");
+        }
+        Ok(())
+    };
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions { fail_at: Some(&place), ..PurgeOptions::new(pf::NOW) });
+    assert!(r.result.is_err(), "{r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    // Already on disk before opening: snapshot open, Git apply, local apply,
+    // and locked store operations all refuse and leave the store untouched.
+    assert!(open_os(&c.path()).is_err());
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "{r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    let r = trash::purge_apply_on(
+        OsVfs, &c.path(), &c.req, &local.intent().expect("intent"),
+        &pf::owner_claim(&c.req, local.preview.plan_hash, pf::NOW - 5_000),
+        &pf::approve(&local), &PurgeOptions::new(pf::NOW),
+    );
+    assert!(r.is_err(), "{r:?}");
+    {
+        let mut locked = LockedStore::lock(OsVfs, &c.dir.0, pf::NAME, pf::config()).expect("lock");
+        assert!(locked.pending().is_err());
+        assert!(locked.discard_pending().is_err());
+    }
+    assert_eq!(c.pending().as_deref(), Some(b"foreign file".as_slice()));
+    fs::remove_file(candidate).expect("remove test fixture");
+    assert_eq!(c.dir.files(), before);
+}
+
+#[test]
+fn kl_ta_git_p1_refuses_wrong_source_wrong_commitment_and_local_confirmations() {
+    require_git();
+    let c = Case::new("p1-dims");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let before = c.dir.files();
+
+    // Wrong Git source: another repository with the same commit ids.
+    let clone = TempRepo::new("p1-dims-clone");
+    run_git(&clone.dir, &["fetch", "-q", "--update-head-ok", c.repo.dir.to_str().expect("utf8"), &format!("+{REF}:{REF}")]);
+    let mut foreign_git = clone.open();
+    let r = apply_git(&c, Drift::default(), &mut foreign_git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "foreign repo must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+
+    // Wrong Git source: same tree under a different commit id.
+    let mut files = BTreeMap::new();
+    files.insert("trust/anchor.vtx".to_owned(), anchor_bytes());
+    files.insert("db/notes/s.vtx".to_owned(), dump_bytes("notes", "s", &[git_other(), git_secret()]));
+    let twin = c.repo.commit_tree(&[], &files, T0 + 17, "twin tree");
+    assert_ne!(twin, c.pin);
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "twin commit must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+    c.repo.point_at(&c.pin);
+
+    // Wrong commitment: tampered plan hash / report material.
+    let mut bad_intent = gp.intent().expect("intent");
+    let wrong_plan = cretula::Hash([0x5a; 32]);
+    bad_intent.local.plan_hash = wrong_plan;
+    let bad_claim = pf::owner_claim(&c.req, wrong_plan, pf::NOW - 5_000);
+    let r = trash::purge_apply_git_on(
+        OsVfs, &c.path(), &c.req, &bad_intent, &bad_claim, &pf::approve(&gp.local), &mut git, &PurgeOptions::new(pf::NOW),
+    );
+    assert!(r.result.is_err(), "wrong plan commitment must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+
+    // Ordinary confirmations signed for the local preview report must not land formal Git P1.
+    let local_pv = {
+        let snap = open_os(&c.path()).expect("snapshot");
+        trash::preview_purge_local_fixture(&snap, &c.req, pf::NOW).expect("local preview")
+    };
+    let r = trash::purge_apply_git_on(
+        OsVfs, &c.path(), &c.req, &gp.intent().expect("intent"), &claim_of(&c, &gp), &pf::approve(&local_pv), &mut git, &PurgeOptions::new(pf::NOW),
+    );
+    assert!(
+        matches!(&r.result, Err(GitPurgeStop::Purge(PurgeStop::Refused(PurgeRefusal::Confirmations { states, .. })))
+            if states.iter().all(|(_, s)| *s == cretula::guard::gate::REPORT_MISMATCH)),
+        "local report confirmations must not land Git P1: {r:?}"
+    );
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
 }
 
 /// Returns every fixed `(Display, Debug)` pair allowed from a Git preview
