@@ -1,0 +1,104 @@
+# Verifying a release
+
+From 0.2.0 on, every release is signed by the maintainer before it is published. The signature covers a list of files, `release-v<version>.txt`, that GitHub Actions built from the release commit. This page shows how to check a release yourself and what the check does and does not prove.
+
+## What is signed
+
+`release-signatures/v<version>/` on the `main` branch holds two files:
+
+- `release-v<version>.txt`, the signed list:
+
+  ```
+  cretula release manifest v1
+  version: 0.2.0
+  commit: <the release commit>
+  ci-run: <the ci run that passed on that commit>
+  artifact: <sha256> cretula-0.2.0.crate
+  artifact: <sha256> sbom.md
+  file: <sha256> <every file inside the .crate, sorted by path>
+  ```
+
+  The format is strict; `sh scripts/release_manifest.sh check <list> [<version> <commit>]` enforces it, and a signing tool must refuse anything else:
+
+  - The file is ASCII text with LF line endings (no CR), ends with exactly one newline, and has no BOM, no blank lines and no other kinds of lines. Fields are separated by exactly one space. Sign the file's exact bytes; never re-save it or convert its line endings.
+  - Line 1 is exactly `cretula release manifest v1`.
+  - Line 2 is `version: ` and the version (`X.Y.Z` or `X.Y.Z-pre`, where the pre-release part uses `0-9 A-Z a-z .`).
+  - Line 3 is `commit: ` and the full 40-character commit SHA in lowercase hex.
+  - Line 4 is `ci-run: ` and the id of the `ci` run (a positive decimal number, no leading zero).
+  - Then one or more `artifact: <sha256> <name>` lines, all before any `file:` line. The first artifact is the `.crate` and its name ends in `-<version>.crate`; the next is the SBOM, `sbom.md` or `sbom.cdx.json`. Names use `A-Z a-z 0-9 . _ + -` and start with a letter or digit; none repeats.
+  - Then one or more `file: <sha256> <path>` lines, one for every file in the `.crate`, sorted by path in byte order with no duplicates. Paths are relative, use `A-Z a-z 0-9 . _ + - /`, and have no empty, `.` or `..` segments.
+  - Every `<sha256>` is 64 lowercase hex digits.
+
+- `release-v<version>.txt.sig`, an SSH signature (`ssh-keygen -Y sign`) over that list with the namespace `cretula-release`.
+
+The keys allowed to sign are in `release-signatures/allowed_signers` (OpenSSH allowed_signers format).
+
+## Check a release
+
+You need `git`, `ssh-keygen` from OpenSSH 8.2 or later, and `sha256sum` or `shasum -a 256`.
+
+1. Get the keys and the signature files:
+
+   ```
+   git clone https://github.com/cretula/cretula
+   cd cretula
+   ```
+
+   Take `allowed_signers` from a release you already trust, not from the one you are checking (see [Where the keys come from](#where-the-keys-come-from)).
+
+2. Check the signature:
+
+   ```
+   ssh-keygen -Y find-principals -f allowed_signers -s release-signatures/v0.2.0/release-v0.2.0.txt.sig
+   ssh-keygen -Y verify -f allowed_signers -I <principal printed above> -n cretula-release \
+       -s release-signatures/v0.2.0/release-v0.2.0.txt.sig < release-signatures/v0.2.0/release-v0.2.0.txt
+   ```
+
+   The second command must print `Good "cretula-release" signature for ...`.
+
+3. Check the crate against the list. Download it from crates.io and compare its hash with the `artifact:` line:
+
+   ```
+   curl -fsSLO https://static.crates.io/crates/cretula/cretula-0.2.0.crate
+   sha256sum cretula-0.2.0.crate        # or: shasum -a 256 cretula-0.2.0.crate
+   ```
+
+   The hash must equal the `.crate`'s `artifact:` line; the release workflow checked the same thing right after publishing. `cargo package` writes the same `.crate` for the same commit and toolchain: measured identical on Linux and macOS (RELEASING.md, "The `.crate` is reproducible"). To check file by file instead, unpack it (`tar -xzf cretula-0.2.0.crate`) and compare each file's SHA-256 with its `file:` line.
+
+4. Check that the commit in the list is the tag: `git rev-parse v0.2.0^{commit}` prints the same SHA as the `commit:` line.
+
+With a clone of the repository, `sh scripts/recompute_manifest.sh <commit> release-v0.2.0.txt` packages that commit again (no build) and compares every file, the `.crate` and the SBOM with the list; it prints `manifest match N/N`.
+
+## Where the keys come from
+
+The keys are in `release-signatures/allowed_signers`, and each release's notes list their fingerprints; README.md and SECURITY.md (which ship in the `.crate`, so crates.io shows them) may repeat the fingerprints. All of these live under the same GitHub account. They are **not independent sources**: whoever controls that account can replace all of them in one commit. So:
+
+- **The first check is trust on first use.** The first time you verify a release, you are trusting that the keys you got were the right ones at that moment.
+- **After that, rely on key continuity.** Keep the `allowed_signers` from a release you already checked, and use it to check the next one. A release that changes `allowed_signers` must also carry `release-signatures/allowed_signers.sig`, made with a key from the previous file and the namespace `cretula-release-signers`. Check it with your old file before accepting the new one:
+
+  ```
+  ssh-keygen -Y verify -f <your old allowed_signers> -I <principal> -n cretula-release-signers \
+      -s release-signatures/allowed_signers.sig < release-signatures/allowed_signers
+  ```
+
+  If that signature is missing or does not verify, do not trust the new keys.
+- **Get the fingerprint from a release you trusted before, or from a channel outside this repository and GitHub account**, never from the release you are checking.
+
+The release workflow applies the same rule: it checks each release against the `allowed_signers` of the previous release on crates.io (the highest lower version, by SemVer order). 0.2.0 is the first signed release, so it has no previous file and its check is first use. Once any release at or above 0.2.0 is on crates.io, the workflow never falls back to first use.
+
+## Later changes to the signatures
+
+When releases move to the `.sig5` signature format, check them with a `cretula-verify` you already trust, or one you built yourself from a tag you already verified. Do not use a binary attached to the release you are checking to check that same release.
+
+When prebuilt binaries are attached (planned from 0.5), only the Linux build can be reproduced. For the macOS and Windows binaries, the signature proves only that GitHub Actions built them from the signed commit, not that you could rebuild the same bytes.
+
+## What the release workflow checks
+
+Before anything is published, the `release` workflow:
+
+1. checks that the tagged commit is on `main`, and through the GitHub API that the `ci` workflow (`.github/workflows/ci.yml`) passed on it for a push to `main`, with all 18 matrix cells and `agent-boundary`, in the run named on the list's `ci-run:` line;
+2. checks the signature as above, and that the list names this version and the tagged commit;
+3. rebuilds the `.crate` and the SBOM from the commit and compares every hash with the signed list;
+4. after the maintainer approves the `release` environment, publishes to crates.io, downloads the crate back, and compares it with the list again.
+
+The GitHub release attaches only files built by that workflow.

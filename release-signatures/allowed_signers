@@ -1,0 +1,20 @@
+# Keys that sign cretula releases (OpenSSH allowed_signers format).
+#
+# The release workflow and VERIFYING.md check each release manifest,
+# release-signatures/v<version>/release-v<version>.txt, against this file
+# with the namespace "cretula-release". No key is listed yet: the
+# maintainer's release keys are added here before the first signed
+# release (0.2.0), and until then every release check fails.
+#
+# One line per key:
+#   <principal> <key type> <base64 public key>
+# for example
+#   cretula-release-1 ssh-ed25519 AAAA...
+#
+# Do not add a namespaces="..." option: the same keys also sign changes to
+# this file (allowed_signers.sig, namespace "cretula-release-signers").
+#
+# Key continuity: once a release has shipped with this file, a later
+# release that changes it must also add release-signatures/allowed_signers.sig,
+# made with a key listed in the previous release's copy:
+#   ssh-keygen -Y sign -f <old key> -n cretula-release-signers allowed_signers

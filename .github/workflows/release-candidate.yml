@@ -1,0 +1,69 @@
+name: release-candidate
+
+# Builds a release candidate from a commit on main after `ci` passed on it
+# for a push: the .crate, the SBOM (sbom.cdx.json after the schema check
+# has passed, sbom.md before), and the list to sign,
+# release-v<version>.txt (version, commit, ci run, and the SHA-256 of every
+# artifact and of every file in the .crate). They are kept only as an
+# Actions artifact; nothing is published or written to the repository.
+# Runs of `ci` for pull requests, for forks or for other branches never
+# start it. RELEASING.md describes the whole release.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+# Actions are pinned to full commit SHAs:
+#   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
+#   dtolnay/rust-toolchain 1.97.0              fa51344246423bb1896f389ae2a83b9784ddb363
+#   actions/upload-artifact v7.0.2             cf430e030ddbb5b0abf93d22962f4752f3646cd9
+
+jobs:
+  candidate:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: Build the candidate and the list to sign
+        id: candidate
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          cargo package
+          out="$RUNNER_TEMP/candidate"
+          mkdir -p "$out"
+          cp "target/package/cretula-$version.crate" "$out/"
+          # sbom.cdx.json once docs/security/SBOM_VALIDATION.md records the
+          # schema check as passed, docs/security/sbom.md until then.
+          sbom="$(sh scripts/release_manifest.sh sbom "$out/cretula-$version.crate" "$out")"
+          sh scripts/release_manifest.sh build "$out/cretula-$version.crate" "$HEAD_SHA" "$CI_RUN" \
+            "$sbom" > "$out/release-v$version.txt"
+          sh scripts/release_manifest.sh check "$out/release-v$version.txt" "$version" "$HEAD_SHA"
+          cat "$out/release-v$version.txt"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-v${{ steps.candidate.outputs.version }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error

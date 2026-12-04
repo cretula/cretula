@@ -1,0 +1,11 @@
+# A small package for scripts/test_release_scripts.sh: the test copies it
+# into a throwaway git repository and packages it there.
+[package]
+name = "release-fixture"
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Fixture for the release scripts"
+publish = false
+
+[workspace]
