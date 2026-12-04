@@ -202,6 +202,14 @@ pub(crate) const HOT_RAW_RATIO: u64 = 64;
 /// at most this many times the file length. No fixed cap: cold text is
 /// meant to be loaded a part at a time.
 pub(crate) const COLD_RAW_RATIO: u64 = 64;
+/// One proof pass (full open, self-test, release binding, one record hash)
+/// may copy at most this many times the file length out of it: names, ids,
+/// bodies, proofs, and every string a value names, each time it is named.
+/// Many 13-byte references to one string would otherwise each copy it.
+pub(crate) const PROOF_COPY_RATIO: u64 = 256;
+/// Largest `REQM` payload decoded, in bytes. It is checked before the
+/// profile is decoded; a real profile is a few KiB.
+pub(crate) const REQM_MAX: u64 = 1 << 20;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }
@@ -383,4 +391,23 @@ pub(crate) fn read_u64_at(data: &[u8], at: usize) -> Result<u64> {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(bytes);
     Ok(u64::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+
+    #[test]
+    fn fits_counts_every_byte_of_each_item() {
+        let data = [0u8; 24];
+        let mut reader = Reader::new(&data);
+        assert!(reader.fits(3, 8).is_ok());
+        assert!(reader.fits(4, 8).is_err(), "one item past the end");
+        assert!(reader.fits(1, 25).is_err(), "one byte past the end");
+        assert!(reader.fits(usize::MAX, 2).is_err(), "overflow");
+        assert!(reader.fits(0, usize::MAX).is_ok());
+        reader.take(8).expect("take");
+        assert!(reader.fits(2, 8).is_ok());
+        assert!(reader.fits(3, 8).is_err(), "counts only the rest");
+    }
 }

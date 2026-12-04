@@ -598,7 +598,12 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
     let source = Source::decode(file.get(start..end).ok_or_else(|| corrupt("source section"))?)?;
     let state_hash = source.state().hash()?;
     let state_root = source.selected_root()?;
-    let bound = bind_release(file, &candidate, &trusted.profile);
+    let bound = match bind_release(file, &candidate, &trusted.profile) {
+        // A size cap is not a slice mismatch: stop before the self-test
+        // decodes the same pack again.
+        Err(err @ Error::Limit { .. }) => return Err(err),
+        other => other,
+    };
     let (slice_ok, delivered) = (bound.is_ok(), bound.is_ok());
     let mut tables = Vec::new();
     if let Ok(bound) = &bound {
@@ -624,6 +629,7 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
             });
         }
     }
+    drop(bound);
     let (selftest_claimed, selftest_recomputed) = selftest_digests(file, &candidate)?;
     verify(Admission {
         source: EvidenceSource::Formal,

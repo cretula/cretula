@@ -3,8 +3,9 @@
 //! A short block or section cannot make a reader reserve the length or
 //! count it declares.
 //!
-//! The allocator records the largest single request. Each test holds one
-//! lock for its whole run, so only one test measures at a time.
+//! The allocator records the largest single request and the peak of the
+//! bytes live at once. Each test holds one lock for its whole run, so only
+//! one test measures at a time.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,9 +17,10 @@ use cretula::build::{
     BundleKey, BundlePick, BundleSpec, DumpSource, FreezeProfile, GroupSpec, LetterSpec, PoolSpec, TrieSpec,
     build_pack,
 };
-use cretula::ce::Value;
+use cretula::ce::{self, Value};
 use cretula::crc32c::crc32c;
-use cretula::frozen::pack::{Frozen, OpenCheck, PartKey};
+use cretula::frozen::pack::{Candidate, Frozen, OpenCheck, PartKey, bind_release, selftest_formal};
+use cretula::frozen_profile::{ProfileTree, ReleaseProfile};
 use cretula::hash::sha256::sha256;
 use cretula::record::Field;
 use cretula::vlz;
@@ -27,26 +29,47 @@ use cretula::vtx::{Dump, Record};
 struct PeakAlloc;
 
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
+
+fn grew(size: usize) {
+    let live = LIVE.fetch_add(size, Ordering::SeqCst) + size;
+    PEAK.fetch_max(live, Ordering::SeqCst);
+}
 
 unsafe impl GlobalAlloc for PeakAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         LARGEST.fetch_max(layout.size(), Ordering::SeqCst);
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         LARGEST.fetch_max(layout.size(), Ordering::SeqCst);
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         LARGEST.fetch_max(new_size, Ordering::SeqCst);
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+            grew(new_size);
+        }
+        out
     }
 }
 
@@ -83,6 +106,14 @@ fn largest_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
     LARGEST.store(0, Ordering::SeqCst);
     let out = run();
     (out, LARGEST.load(Ordering::SeqCst))
+}
+
+/// The most bytes live at once during `run`, above what was live before.
+fn peak_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let base = LIVE.load(Ordering::SeqCst);
+    PEAK.store(base, Ordering::SeqCst);
+    let out = run();
+    (out, PEAK.load(Ordering::SeqCst).saturating_sub(base))
 }
 
 fn read_u32(buf: &[u8], at: usize) -> u32 {
@@ -322,6 +353,112 @@ fn with_block_runs(pack: &[u8], want: u8, raw: u32) -> Vec<u8> {
     replace_section(pack, SEC_STRB, &strb)
 }
 
+fn put_u16(buf: &mut [u8], at: usize, value: u16) {
+    buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(buf: &mut [u8], at: usize, value: u32) {
+    buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8], at: usize, value: u64) {
+    buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// A trailer seal that is only well formed: `Candidate::open` checks its
+/// shape, not its signature.
+fn loose_seal(scope: &str, sig: u8) -> Vec<u8> {
+    ce::encode(&Value::Map(vec![
+        ("scope".to_owned(), Value::Str(scope.to_owned())),
+        ("root".to_owned(), Value::Bytes(vec![0x11; 32])),
+        ("state".to_owned(), Value::Null),
+        ("chain".to_owned(), Value::Str("cretula/v1/seal".to_owned())),
+        ("prev".to_owned(), Value::Null),
+        ("seq".to_owned(), Value::Int(1)),
+        ("actor".to_owned(), Value::Str("owner".to_owned())),
+        ("time_ms".to_owned(), Value::Int(1)),
+        ("alg".to_owned(), Value::Str("ed25519".to_owned())),
+        ("public_key".to_owned(), Value::Bytes(vec![0x22; 32])),
+        ("signature".to_owned(), Value::Bytes(vec![sig; 64])),
+    ]))
+    .expect("trailer seal")
+}
+
+fn push_item(out: &mut Vec<u8>, kind: u16, bytes: &[u8]) {
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// A formal 1.1 file holding the 1.0 sections of `pack`, a source section,
+/// opaque `SLCW`, the given `REQM`, and loose seals.
+fn formal_from(pack: &[u8], reqm: Vec<u8>) -> Vec<u8> {
+    let srcs = ce::encode(&Value::Map(vec![
+        ("version".to_owned(), Value::Int(1)),
+        ("tree".to_owned(), Value::List(vec![Value::Str("db".to_owned())])),
+        (
+            "state".to_owned(),
+            Value::Map(vec![
+                ("db_root".to_owned(), Value::Bytes(vec![0; 32])),
+                ("level_roots".to_owned(), Value::List(vec![])),
+            ]),
+        ),
+        ("git".to_owned(), Value::Bytes(vec![0x33; 20])),
+        ("policy".to_owned(), Value::Bytes(vec![0x44; 32])),
+    ]))
+    .expect("source section");
+    let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
+    for kind in [1u16, 2, 3, 4, 5, 7, 12] {
+        let (_, off, len) = section(pack, kind);
+        sections.push((kind, pack[off..off + len].to_vec()));
+    }
+    sections.push((13, srcs));
+    sections.push((14, vec![0xff]));
+    sections.push((15, reqm));
+    let mut body = vec![0u8; PACK_HEADER + sections.len() * PACK_DIR];
+    let mut cursor = body.len();
+    for (index, (kind, bytes)) in sections.iter().enumerate() {
+        let at = PACK_HEADER + index * PACK_DIR;
+        put_u16(&mut body, at, *kind);
+        put_u16(&mut body, at + 2, 1);
+        put_u64(&mut body, at + 8, cursor as u64);
+        put_u64(&mut body, at + 16, bytes.len() as u64);
+        put_u32(&mut body, at + 24, crc32c(bytes));
+        cursor += bytes.len();
+    }
+    for (_, bytes) in &sections {
+        body.extend_from_slice(bytes);
+    }
+    body[..4].copy_from_slice(b"VPK1");
+    put_u16(&mut body, 4, 1);
+    put_u16(&mut body, 6, 1);
+    put_u32(&mut body, 8, 3);
+    put_u64(&mut body, 12, 7);
+    // root zero, the source's db_root
+    body[52..84].copy_from_slice(&[0x51; 32]);
+    put_u32(&mut body, 84, sections.len() as u32);
+    let header = crc32c(&body[..88]);
+    put_u32(&mut body, 88, header);
+    let body_len = body.len() as u32;
+    put_u32(&mut body, 92, body_len);
+    let digest = sha256(&body);
+    let mut file = body;
+    file.extend_from_slice(&digest);
+    let release = loose_seal("release", 0x09);
+    let snapshot = loose_seal("snapshot", 0x0a);
+    let total = 12 + 6 + release.len() + 6 + snapshot.len() + 4;
+    let mut trailer = b"VTRL".to_vec();
+    trailer.extend_from_slice(&1u16.to_le_bytes());
+    trailer.extend_from_slice(&2u16.to_le_bytes());
+    trailer.extend_from_slice(&(total as u32).to_le_bytes());
+    push_item(&mut trailer, 1, &release);
+    push_item(&mut trailer, 2, &snapshot);
+    let crc = crc32c(&trailer);
+    trailer.extend_from_slice(&crc.to_le_bytes());
+    file.extend_from_slice(&trailer);
+    file
+}
+
 fn cold_pack() -> Vec<u8> {
     let mut profile = FreezeProfile::default();
     profile.cold = vec![("cards".to_owned(), "main".to_owned())];
@@ -448,13 +585,12 @@ fn cold_bomb_selftest_is_refused() {
     assert!(largest < LARGE, "cold bomb selftest asked for {largest} bytes");
 }
 
+const RUN: usize = 1 << 20;
+
 /// Four cold partitions, each one record holding a 1 MiB run of one letter.
-/// The builder writes consistent hashes, so a full open reaches every row;
+/// The builder writes consistent hashes, so proof work reaches every row;
 /// each block fits the cold total alone but not all four together.
-#[test]
-fn cold_blocks_add_up_across_rows() {
-    const RUN: usize = 1 << 20;
-    let _serial = serial();
+fn four_cold_runs() -> Vec<u8> {
     let mut src = DumpSource::new();
     let mut profile = FreezeProfile::default();
     for (index, scope) in ["p0", "p1", "p2", "p3"].into_iter().enumerate() {
@@ -473,6 +609,35 @@ fn cold_blocks_add_up_across_rows() {
     let bomb = build_pack(&src, &profile).expect("four cold parts");
     let budget = COLD_RAW_RATIO * bomb.len() as u64;
     assert!((RUN as u64) < budget && 4 * RUN as u64 > budget, "run {RUN}, budget {budget}");
+    bomb
+}
+
+/// The self-test asks for three of the four rows. Each query used to start
+/// a new cache, so no single query reached the cold total.
+#[test]
+fn cold_blocks_add_up_across_selftest_queries() {
+    let _serial = serial();
+    let bomb = four_cold_runs();
+    let opened = Frozen::from_bytes(&bomb, OpenCheck::Crc).expect("cold blocks are not decoded at open");
+    let got = opened.selftest().err();
+    assert!(cold_limit(got.as_ref(), bomb.len()), "four cold blocks, selftest: {got:?}");
+}
+
+/// The same pack as a formal 1.1 file: `selftest_formal` shares the cache.
+#[test]
+fn cold_blocks_add_up_in_formal_selftest() {
+    let _serial = serial();
+    let bomb = four_cold_runs();
+    let file = formal_from(&bomb, vec![0xff]);
+    let candidate = Candidate::open(&file).expect("formal frame");
+    let got = selftest_formal(&file, &candidate).err();
+    assert!(cold_limit(got.as_ref(), file.len()), "four cold blocks, formal selftest: {got:?}");
+}
+
+#[test]
+fn cold_blocks_add_up_across_rows() {
+    let _serial = serial();
+    let bomb = four_cold_runs();
 
     let (got, largest) = largest_during(|| Frozen::from_bytes(&bomb, OpenCheck::Full).err());
     assert!(cold_limit(got.as_ref(), bomb.len()), "four cold blocks, full open: {got:?}");
@@ -585,4 +750,182 @@ fn trie_node_count_is_checked() {
 #[test]
 fn groups_count_is_checked() {
     count_is_checked(SEC_GRP, 0, BIG_COUNT, "groups");
+}
+
+const SEC_PROOF: u16 = 7;
+const SEC_SELFTEST: u16 = 12;
+const PROOF_COPY_RATIO: u64 = 256;
+const REQM_MAX: u64 = 1 << 20;
+
+fn default_pack() -> Vec<u8> {
+    build_pack(&source(), &FreezeProfile::default()).expect("pack")
+}
+
+fn copy_limit(got: Option<&Error>, file_len: usize) -> bool {
+    matches!(got, Some(Error::Limit { what: "proof copies", max }) if *max == PROOF_COPY_RATIO * file_len as u64)
+}
+
+/// A pack with one record `x` whose fields are `fields`, hot and uncompressed.
+fn one_record_pack(fields: Vec<Field>) -> Vec<u8> {
+    let mut src = DumpSource::new();
+    src.add_dump(Dump {
+        table: "cards".to_owned(),
+        scope: "main".to_owned(),
+        records: vec![Record::Live { id: "x".to_owned(), fields }],
+    })
+    .expect("dump");
+    build_pack(&src, &FreezeProfile::default()).expect("pack")
+}
+
+/// `len` bytes of text that do not repeat in short runs.
+fn varied_text(len: usize) -> String {
+    (0..len).map(|i| char::from(b'a' + ((i * 7 + i / 26) % 26) as u8)).collect()
+}
+
+/// Every table points at the same row entries. Each table fits the section
+/// alone; together they would reserve `TABLES * ROWS` entries.
+#[test]
+fn tables_cannot_share_rows() {
+    const TABLES: usize = 2000;
+    const ROWS: usize = 2000;
+    let _serial = serial();
+    let header = 12 + 12 * TABLES;
+    let len = header + 24 * ROWS;
+    let mut recs = vec![0u8; len];
+    put_u32(&mut recs, 0, TABLES as u32);
+    put_u32(&mut recs, 4, len as u32);
+    put_u32(&mut recs, 8, len as u32);
+    for table in 0..TABLES {
+        put_u32(&mut recs, 12 + 12 * table + 4, ROWS as u32);
+        put_u32(&mut recs, 12 + 12 * table + 8, header as u32);
+    }
+    for row in 0..ROWS {
+        // empty id and body at the end of the section
+        put_u32(&mut recs, header + 24 * row, len as u32);
+        put_u32(&mut recs, header + 24 * row + 8, len as u32);
+    }
+    let bad = replace_section(&default_pack(), SEC_RECS, &recs);
+    let (got, peak) = peak_during(|| catch_unwind(|| Frozen::from_bytes(&bad, OpenCheck::Crc).err()));
+    let got = got.unwrap_or_else(|_| panic!("open panicked"));
+    assert!(got.is_some(), "shared rows opened");
+    assert!(peak < bad.len() + (4 << 20), "shared rows held {peak} bytes at once");
+}
+
+/// One list of 1000 references to the same 12 KiB string: about 25 KiB of
+/// file that a proof pass would copy into 12 MiB of values.
+#[test]
+fn aliased_strings_are_counted() {
+    let _serial = serial();
+    let text = varied_text(12 << 10);
+    let pack = one_record_pack(vec![field("tags", 1, Value::List(vec![Value::Str(text); 1000]))]);
+    let budget = PROOF_COPY_RATIO as usize * pack.len();
+    assert!(budget < 1000 * (12 << 10), "pack is {} bytes", pack.len());
+
+    let (got, peak) = peak_during(|| catch_unwind(|| Frozen::from_bytes(&pack, OpenCheck::Full).err()));
+    let got = got.unwrap_or_else(|_| panic!("open panicked"));
+    assert!(copy_limit(got.as_ref(), pack.len()), "aliased strings, full open: {got:?}");
+    assert!(peak < pack.len() + budget + (4 << 20), "full open held {peak} bytes at once");
+
+    let opened = Frozen::from_bytes(&pack, OpenCheck::Crc).expect("crc open");
+    let got = opened.selftest().err();
+    assert!(copy_limit(got.as_ref(), pack.len()), "aliased strings, selftest: {got:?}");
+}
+
+/// A self-test section asking for the same 32 KiB record 2000 times. One
+/// query fits; the copies of all of them do not.
+#[test]
+fn repeated_selftest_queries_are_counted() {
+    let _serial = serial();
+    let pack = one_record_pack(vec![field("body", 1, Value::Str(varied_text(32 << 10)))]);
+    let mut tests = 1u32.to_le_bytes().to_vec();
+    tests.extend_from_slice(&2000u32.to_le_bytes());
+    for _ in 0..2000 {
+        for text in ["cards", "x"] {
+            tests.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            tests.extend_from_slice(text.as_bytes());
+        }
+    }
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&0u32.to_le_bytes());
+    tests.extend_from_slice(&[0; 32]);
+    let bad = replace_section(&pack, SEC_SELFTEST, &tests);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("crc open");
+    let got = opened.selftest().err();
+    assert!(copy_limit(got.as_ref(), bad.len()), "repeated queries: {got:?}");
+}
+
+/// Packs whose rows share long text still verify: the copy ratio is far
+/// above what shared text produces.
+#[test]
+fn shared_long_text_still_verifies() {
+    let _serial = serial();
+    let terms = varied_text(4 << 10);
+    let records = (0..2000usize)
+        .map(|i| Record::Live {
+            id: format!("r{i:05}"),
+            fields: vec![
+                field("title", (i % 200) as u8, Value::Str(format!("item {i}"))),
+                field("terms", (i % 200) as u8, Value::Str(terms.clone())),
+            ],
+        })
+        .collect();
+    let mut src = DumpSource::new();
+    src.add_dump(Dump { table: "cards".to_owned(), scope: "main".to_owned(), records }).expect("dump");
+    for cold in [false, true] {
+        let mut profile = FreezeProfile::default();
+        if cold {
+            profile.cold = vec![("cards".to_owned(), "main".to_owned())];
+        }
+        let pack = build_pack(&src, &profile).expect("pack");
+        let opened = Frozen::from_bytes(&pack, OpenCheck::Full).expect("full open");
+        opened.selftest().expect("selftest");
+    }
+}
+
+/// The first proof record claims 2^24 fields.
+#[test]
+fn proof_field_count_is_checked() {
+    let _serial = serial();
+    let pack = default_pack();
+    let mut bad = pack.clone();
+    let (dir, off, _) = section(&bad, SEC_PROOF);
+    let first = off + read_u32(&bad, off + 4) as usize;
+    put_u32(&mut bad, first + 32, BIG_COUNT);
+    reseal(&mut bad, dir);
+    let opened = Frozen::from_bytes(&bad, OpenCheck::Crc).expect("proof records are read on demand");
+    let mut refused = 0;
+    for id in ["a1", "a2"] {
+        let rec = opened.get("cards", id).expect("lookup").expect("row");
+        let proof = rec.proof().expect("proof").expect("proof section");
+        let (got, largest) = largest_during(|| proof.fields().map(|fields| fields.len()));
+        refused += usize::from(got.is_err());
+        assert!(largest < LARGE, "{id}: proof fields asked for {largest} bytes");
+    }
+    assert_eq!(refused, 1, "one proof record was patched");
+}
+
+/// A part count one past what the section holds, in a 1 MiB section.
+/// `from_static` copies nothing, so a reservation for the count stands out.
+#[test]
+fn parts_count_one_past_the_section() {
+    const PARTS: usize = 128 << 10;
+    let _serial = serial();
+    let mut parts = ((PARTS + 1) as u32).to_le_bytes().to_vec();
+    parts.resize(4 + 8 * PARTS, 0);
+    let bad = replace_section(&default_pack(), SEC_PART, &parts);
+    let leaked: &'static [u8] = Box::leak(bad.into_boxed_slice());
+    let (got, largest) = largest_during(|| Frozen::from_static(leaked, OpenCheck::Crc).err());
+    assert!(got.is_some(), "one part too many opened");
+    assert!(largest < 4 * PARTS, "parts asked for {largest} bytes");
+}
+
+#[test]
+fn reqm_over_cap_is_refused() {
+    let _serial = serial();
+    let file = formal_from(&default_pack(), vec![0; REQM_MAX as usize + 1]);
+    let candidate = Candidate::open(&file).expect("formal frame");
+    let trusted = ReleaseProfile { tree: ProfileTree::Level(1), tables: Vec::new() };
+    let (got, largest) = largest_during(|| bind_release(&file, &candidate, &trusted).err());
+    assert!(matches!(got, Some(Error::Limit { what: "reqm", max: REQM_MAX })), "large REQM: {got:?}");
+    assert!(largest < LARGE, "REQM check asked for {largest} bytes");
 }
