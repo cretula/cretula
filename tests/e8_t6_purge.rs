@@ -513,6 +513,54 @@ fn three_targets_one_purge() {
     assert!(commit::verify_commit(&*s, &c, false).is_ok(), "the P1 commit passes the publish check");
 }
 
+/// A target value equal to a fixed map key of the report (`actor`,
+/// `policy`, `version`, `budget`, and `Actor` by its normal form) purges:
+/// P1's own report and an earlier report hold the word as schema, not as
+/// a value (Hydrogen recheck, residue 3).
+#[test]
+fn a_target_equal_to_a_report_schema_key_purges() {
+    for word in ["actor", "policy", "Actor", "version", "budget"] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        let sysrow = report_row(plain_report(0x51), "r1");
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", &sysrow.id, Some(&sysrow))], &["S", "T"], None);
+        let vx = x.hash().expect("h");
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", vx)], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{word}: hits {:?}, refusal {:?}", pv.hits, pv.refusal);
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(done(&out), "{word}: {out:?}");
+        let s = b.snapshot().expect("s");
+        assert_eq!(repr(&*s, &vx), Some(Repr::Masked), "{word}: the target is masked");
+        assert_eq!(leaf(&*s, "t", "x"), None, "{word}");
+    }
+}
+
+/// The same word as a map key of a user record is a value of that record:
+/// the preview lists it.
+#[test]
+fn a_user_map_key_equal_to_the_target_still_hits() {
+    let mut b = mem();
+    let x = t("x", "actor", "alpha");
+    let m = Record {
+        table: "o".to_owned(),
+        id: "m".to_owned(),
+        fields: vec![Field {
+            name: "v".to_owned(),
+            nonce: nonce_of("o/m/v"),
+            value: Value::Map(vec![("actor".to_owned(), Value::Int(1))]),
+        }],
+    };
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("o", "m", Some(&m))], &["S", "T"], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let at: Vec<(&str, &str, &str)> = pv.hits.iter().map(|p| (p.table.as_str(), p.id.as_str(), p.field.as_str())).collect();
+    assert_eq!(at, vec![("o", "m", "v")]);
+    assert!(!done(&purge(&mut b, &req, &j, &opts())), "a hit outside the targets stops P1");
+}
+
 fn header_at(r: &dyn BackendRead, c: &Commit) -> Session {
     let v = leaf(r, "_sessions", &c.session.to_hex()).expect("header row");
     Session::from_record(&Record::decode(&r.object(&v).expect("o").expect("s").bytes).expect("rec")).expect("header")

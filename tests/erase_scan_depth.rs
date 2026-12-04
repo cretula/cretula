@@ -832,3 +832,146 @@ fn s1_large_16mib_tag_dense_and_random_stay_within_budget_and_time() {
     assert!(is_work_limit(&e), "expected work limit, got {e:?}");
     assert!(d_flood.as_secs_f64() < 1.0, "0x80 flood took {d_flood:?}");
 }
+
+/// `CE(v)` with its last byte (the last map value, `Null`) turned into
+/// `0xFF`: no tag follows the last key.
+fn last_byte_ff(v: &Value) -> Vec<u8> {
+    let mut b = ce::encode(v).expect("inner value encodes");
+    *b.last_mut().expect("not empty") = 0xFF;
+    b
+}
+
+/// An untagged map key: `varint(len) || utf8`.
+fn untagged_key(s: &str) -> Vec<u8> {
+    let mut out = overlong_u64(s.len() as u64, 0);
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn map_of(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+
+/// Hydrogen recheck H3: a map key after the first, or after the header of
+/// an empty map, followed by a byte that is no tag. Each offset stands on
+/// its own: the key is found whatever the earlier keys and values are.
+#[test]
+fn h3_later_untagged_map_keys_followed_by_any_byte_are_scanned() {
+    let cred = credential();
+    let upper = SECRET.to_uppercase();
+
+    // Recheck probe H3_map_2nd_key_0xFF.
+    let second_key = last_byte_ff(&map_of(vec![("a", Value::Null), (SECRET, Value::Null)]));
+    // Recheck probe H3_map0_key_0xFF: [0x08, 0x00, varint(len), SECRET, 0xFF].
+    let mut map0_key = vec![0x08, 0x00];
+    map0_key.extend_from_slice(&untagged_key(SECRET));
+    map0_key.push(0xFF);
+    // The map says 1 entry; a second one follows anyway.
+    let mut count_lies = vec![0x08, 0x01, 0x01, b'a', 0x00];
+    count_lies.extend_from_slice(&untagged_key(SECRET));
+    count_lies.push(0xFF);
+    // The first key is not UTF-8: the second key does not depend on it.
+    let mut bad_first_key = vec![0x08, 0x02, 0x01, 0xFF, 0x00];
+    bad_first_key.extend_from_slice(&untagged_key(SECRET));
+    bad_first_key.push(0xFF);
+    // The byte after the key is 0x0A, the first byte above the tags.
+    let mut before_0a = second_key.clone();
+    *before_0a.last_mut().expect("not empty") = 0x0A;
+
+    let cases: Vec<(&str, Value)> = vec![
+        ("map-2nd-key-0xff", Value::Bytes(second_key.clone())),
+        ("map0-key-0xff", Value::Bytes(map0_key)),
+        ("map-count-lies", Value::Bytes(count_lies)),
+        ("map-bad-first-key", Value::Bytes(bad_first_key)),
+        ("map-2nd-key-0x0a", Value::Bytes(before_0a)),
+        (
+            "map-3rd-key",
+            Value::Bytes(last_byte_ff(&map_of(vec![
+                ("a", Value::Int(1)),
+                ("b", Value::Str("zz".to_owned())),
+                (SECRET, Value::Null),
+            ]))),
+        ),
+        (
+            "after-list-value",
+            Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::List(vec![Value::Str("q".to_owned())])), (SECRET, Value::Null)]))),
+        ),
+        ("after-empty-list", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::List(vec![])), (SECRET, Value::Null)])))),
+        ("after-empty-map", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Map(vec![])), (SECRET, Value::Null)])))),
+        ("after-bool", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Bool(true)), (SECRET, Value::Null)])))),
+        ("after-num", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Num("1.5".to_owned())), (SECRET, Value::Null)])))),
+        ("after-ref", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Ref("r-1".to_owned())), (SECRET, Value::Null)])))),
+        (
+            "after-large-bytes",
+            Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Bytes(vec![0xAB; 300])), (SECRET, Value::Null)]))),
+        ),
+        (
+            "nested-map-in-list",
+            Value::Bytes(last_byte_ff(&Value::List(vec![map_of(vec![("a", Value::Null), (SECRET, Value::Null)])]))),
+        ),
+        ("normalized-key", Value::Bytes(last_byte_ff(&map_of(vec![("A", Value::Null), (upper.as_str(), Value::Null)])))),
+        ("inside-legal-list", Value::List(vec![Value::Str("ok".to_owned()), Value::Bytes(second_key)])),
+    ];
+    for (label, val) in cases {
+        if let Value::Bytes(b) = &val {
+            assert!(ce::decode(b).is_err(), "{label}: must be malformed CE");
+        }
+        let rec = stored("other", label, val);
+        assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{label}");
+        assert!(cred.hits_value(&rec.fields[0].value).expect("hits_value"), "{label}");
+        let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("must block the later map key");
+        assert!(reintroduced(&e), "{label}: {e:?}");
+    }
+
+    // The same shapes with a harmless key pass.
+    let harmless = last_byte_ff(&map_of(vec![("a", Value::Null), ("harmless_key_text", Value::Null)]));
+    let mut harmless0 = vec![0x08, 0x00];
+    harmless0.extend_from_slice(&untagged_key("harmless_key_text"));
+    harmless0.push(0xFF);
+    for (label, blob) in [("harmless-2nd", harmless), ("harmless-map0", harmless0)] {
+        let rec = stored("other", label, Value::Bytes(blob));
+        assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{label}");
+        erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect("a harmless key passes");
+    }
+}
+
+/// A target equal to a fixed schema map key of the engine's own records
+/// (`actor`, `policy`, `version`, `budget` of the report) is no hit in a
+/// record the engine alone writes; a user record, a control table, and
+/// malformed bytes still hit on it.
+#[test]
+fn engine_schema_map_keys_are_key_positions_only_in_engine_tables() {
+    for word in ["actor", "policy", "Actor", "version", "budget"] {
+        let cred = credential_over(Value::Str(word.to_owned()));
+        let key = word.to_lowercase();
+        let schema_map = map_of(vec![(key.as_str(), Value::Int(1))]);
+        // The engine's own records: no hit, the write gate passes.
+        for table in ["_reports", "_claims", "_sessions", "_grants", "_reverts"] {
+            for val in [schema_map.clone(), bytes_of(&schema_map)] {
+                let rec = stored(table, "sys", val);
+                assert!(cred.hit_fields(&rec).expect("scans").is_empty(), "{word} in {table}");
+                erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect("a schema key of an engine record passes");
+            }
+        }
+        // A user record, a control table a local write may change: hit.
+        for table in ["other", "_policy", "_guard", "_schema", "_actors"] {
+            let rec = stored(table, "user", schema_map.clone());
+            assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()], "{word} in {table}");
+            let e = erase::write_gate(&cred, std::slice::from_ref(&rec), None).expect_err("a user map key hits");
+            assert!(reintroduced(&e), "{word} in {table}: {e:?}");
+        }
+        // A string value equal to the word still hits in an engine record.
+        let value_rec = stored("_reports", "value", map_of(vec![("note", Value::Str(key.clone()))]));
+        assert_eq!(cred.hit_fields(&value_rec).expect("scans"), vec!["x".to_owned()], "{word} as a value");
+        // A key read from malformed bytes is no schema key: hit.
+        let malformed = stored("_reports", "malformed", Value::Bytes(last_byte_ff(&map_of(vec![("a", Value::Null), (key.as_str(), Value::Null)]))));
+        assert_eq!(cred.hit_fields(&malformed).expect("scans"), vec!["x".to_owned()], "{word} in malformed bytes");
+        // Without a table, a map key is compared like any string.
+        assert!(cred.hits_value(&schema_map).expect("hits_value"), "{word}");
+    }
+
+    // A key outside the fixed schema hits even in an engine record.
+    let cred = credential();
+    let rec = stored("_reports", "other-key", map_of(vec![(SECRET, Value::Int(1))]));
+    assert_eq!(cred.hit_fields(&rec).expect("scans"), vec!["x".to_owned()]);
+}

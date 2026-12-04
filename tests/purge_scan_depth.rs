@@ -555,3 +555,58 @@ fn preview_and_erase_gate_catch_h1_h2_h3_h5_probes() {
     trash::erase_gate(&*snap, &[other("ok-01", Value::Bytes(lead_01), "g1"), other("ok-64k", deep_rand64k, "g2")], None)
         .expect("clean binary and deep 64k pass erase_gate");
 }
+
+/// Hydrogen recheck H3: a map key after the first, or after the header of
+/// an empty map, followed by a byte that is no tag.
+fn h3_later_key_probes() -> Vec<(&'static str, Vec<u8>)> {
+    let ff_last = |v: &Value| {
+        let mut b = ce::encode(v).expect("enc");
+        *b.last_mut().expect("not empty") = 0xFF;
+        b
+    };
+    let mut key = overlong_u64(SECRET.len() as u64, 0);
+    key.extend_from_slice(SECRET.as_bytes());
+    let mut map0 = vec![0x08, 0x00];
+    map0.extend_from_slice(&key);
+    map0.push(0xFF);
+    let mut bad_first = vec![0x08, 0x02, 0x01, 0xFF, 0x00];
+    bad_first.extend_from_slice(&key);
+    bad_first.push(0xFF);
+    vec![
+        ("h3-map-2nd-key", ff_last(&Value::Map(vec![("a".to_owned(), Value::Null), (SECRET.to_owned(), Value::Null)]))),
+        ("h3-map0-key", map0),
+        ("h3-bad-first-key", bad_first),
+        (
+            "h3-after-list",
+            ff_last(&Value::Map(vec![("a".to_owned(), Value::List(vec![Value::Int(7)])), (SECRET.to_owned(), Value::Null)])),
+        ),
+    ]
+}
+
+#[test]
+fn preview_and_erase_gate_catch_later_untagged_map_keys() {
+    let probes = h3_later_key_probes();
+    let current: Vec<Record> = probes.iter().map(|(l, blob)| other(l, Value::Bytes(blob.clone()), "k")).collect();
+    let history = [other("h3-old-map0", Value::Bytes(probes[1].1.clone()), "k-old")];
+    let mut b = store(&current, &history);
+    let pv = trash::preview_purge(&b, &request(&b), &J).expect("preview");
+    let ids: BTreeSet<&str> = pv.hits.iter().map(|p| p.id.as_str()).collect();
+    let mut expected: BTreeSet<&str> = probes.iter().map(|(l, _)| *l).collect();
+    expected.insert("h3-old-map0");
+    assert_eq!(ids, expected, "unexpected preview hits: {:?}", pv.hits);
+
+    let cred = ScanCredential::new(Hash([0x45; 32]), [0x46; 32], &[target_row()], &["name".to_owned()], BTreeSet::new()).expect("cred");
+    {
+        let mut m = b.maintain().expect("maintain");
+        let mut txn = m.begin(WriteClass::Remedy, SpaceBudget::new(1 << 30)).expect("begin");
+        let purge_id = txn.put_object(ObjKind::BLOB, &cred.encode().expect("encode cred")).expect("put cred");
+        txn.set_local(LocalChange::SetRewrite(RewriteState::Masked { purge_id, plan_hash: cred.plan_hash })).expect("set local");
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let snap = b.snapshot().expect("snapshot");
+    for (label, blob) in probes {
+        let e = trash::erase_gate(&*snap, &[other(label, Value::Bytes(blob), "g")], None).expect_err("erase_gate must refuse");
+        assert!(matches!(&e, Error::Invalid { what } if what.starts_with(PURGE_TARGET_REINTRODUCED)), "{label}: {e:?}");
+    }
+}

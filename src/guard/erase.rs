@@ -19,25 +19,52 @@
 //! [`Error::Limit`]: building a credential, the residue scan, and the write
 //! gate all fail closed on it.
 //!
+//! In malformed `CE` bytes, an untagged map key `varint(len) || utf8` is
+//! read at every offset where a key can start or end: right after a map or
+//! list header, after any value read at an earlier offset, at the start of
+//! the bytes, or right before the end of the bytes or a `CE` tag. Whether
+//! an earlier key of the same map reads does not matter.
+//!
 //! A value hits when any of its contents does, except a key position: a
 //! string of a system record (table name starting with `_`) that is
-//! exactly a table name or record id equal to a target value. Keys are
-//! outside the purge and the preview lists them; a data value of a
-//! user record still hits. The credential never holds
-//! a value or an unsalted digest; it lives in the local store only and the
-//! purge rewrite drops it with the old file.
+//! exactly a table name or record id equal to a target value; or a map
+//! key of a record the engine writes itself (the append-only system tables
+//! and `_reverts`) that is one of the engine's fixed schema keys (the
+//! report's, and those of claim bodies, confirmations, signatures, grant
+//! limits, and seal states), when the map decodes whole. Keys are outside the
+//! purge and the preview lists them; a data value of a user record, a map
+//! key of a user record or of a control table (`_actors`, `_guard`,
+//! `_policy`, `_schema`), and a key read from malformed bytes still hit.
+//! The credential never holds a value or an unsalted digest; it lives in
+//! the local store only and the purge rewrite drops it with the old file.
+//!
+//! # Known limit: large binary targets inside malformed bytes
+//!
+//! The credential holds salted digests only, not the lengths of the target
+//! values. Inside malformed `CE` bytes, a `TAG_BYTES` slice of 128 bytes or
+//! more that does not start the bytes is hashed only when what follows it
+//! looks like a `CE` value boundary (`large_bytes_boundary_plausible`):
+//! hashing every such slice of an ordinary 16 MiB random, encrypted, or
+//! compressed blob would cost far more than the linear work budget. A
+//! writer can therefore wrap an erased non-UTF-8 binary target of 128
+//! bytes or more in malformed bytes with junk after it and pass the write
+//! gate and the residue scan. Closing this needs the target lengths in the
+//! credential, a persistent format change planned for format 0.3. String,
+//! number, reference, and integer targets, binary targets under 128 bytes,
+//! and any target in canonical `CE` are not affected.
 //!
 //! Everything here is pure; storage glue is in `crate::trash`.
 
 use std::collections::BTreeSet;
 
 use super::codes::ReasonInstance;
-use super::report::Report;
-use super::{bad, ce_bytes, sha};
+use super::report::{REPORT_KEYS, Report};
+use super::{CONFIRM_KEYS, bad, ce_bytes, sha};
 use crate::ce::{self, Value};
 use crate::digest::Hash;
 use crate::error::{Error, Result};
 use crate::record::{Nonce, Record};
+use crate::systables::{APPEND_ONLY_TABLES, REVERTS_TABLE};
 use crate::text;
 
 /// Domain of credential digests.
@@ -143,6 +170,95 @@ enum ScalarRef<'a> {
     Str(&'a str),
     Bytes(&'a [u8]),
     Ref(&'a str),
+    /// A key of a map that decoded whole: compared as [`ScalarRef::Str`].
+    Key(&'a str),
+}
+
+/// Map keys of the engine's own system records, each fixed by the layout
+/// that decodes it: the report ([`REPORT_KEYS`] and the nested maps
+/// `decode_report` reads), the `purge` and `retract` claim bodies,
+/// confirmation bodies ([`CONFIRM_KEYS`]), signatures, grant limits, and
+/// seal states.
+const ENGINE_NESTED_MAP_KEYS: [&str; 36] = [
+    // report `op`, `policy`, `roots`, `verdict`, `budget`
+    "kind",
+    "params",
+    "entry",
+    "args",
+    "guard",
+    "policy",
+    "schema",
+    "db",
+    "levels",
+    "severity",
+    "objects",
+    "bytes",
+    // report `trust`
+    "loss_weight",
+    "records_dropped",
+    "audits_invalidated",
+    "claims_gained",
+    "claims_lost",
+    "a1_score",
+    // report `grant`
+    "id",
+    "status",
+    "used_before",
+    "used_after",
+    "limits",
+    // report `drift` and `rate`
+    "baseline",
+    "groups",
+    "window_sum",
+    "events",
+    // `purge` and `retract` claim bodies
+    "reason",
+    "targets",
+    // signatures
+    "key",
+    "sig",
+    // `_grants` limits
+    "insert",
+    "modify",
+    "delete",
+    // `_seals` state
+    "db_root",
+    "level_roots",
+];
+
+/// Whether `key` is a fixed schema map key of a record the engine writes
+/// itself (module docs).
+fn engine_map_key(key: &str) -> bool {
+    REPORT_KEYS.contains(&key) || ENGINE_NESTED_MAP_KEYS.contains(&key) || CONFIRM_KEYS.contains(&key)
+}
+
+/// Whether `table` holds only records the engine writes itself: no local
+/// write reaches it (the control tables a local write may change are not
+/// among them).
+fn engine_table(table: &str) -> bool {
+    APPEND_ONLY_TABLES.contains(&table) || table == REVERTS_TABLE
+}
+
+/// Offsets of malformed bytes where an untagged map key may start: after a
+/// map or list header or after a value read at an earlier offset.
+struct KeyStarts(Vec<u64>);
+
+impl KeyStarts {
+    fn new(len: usize) -> Self {
+        let mut s = KeyStarts(vec![0; len.div_ceil(64)]);
+        s.set(0);
+        s
+    }
+
+    fn set(&mut self, at: usize) {
+        if let Some(w) = self.0.get_mut(at / 64) {
+            *w |= 1u64 << (at % 64);
+        }
+    }
+
+    fn get(&self, at: usize) -> bool {
+        self.0.get(at / 64).is_some_and(|&w| w & (1u64 << (at % 64)) != 0)
+    }
 }
 
 struct WorkBudget {
@@ -284,6 +400,8 @@ fn checked_utf8<'a>(slice: &'a [u8], budget: &mut WorkBudget) -> Result<Option<&
 /// For large `TAG_BYTES` payloads (`len >= 128`), require structural
 /// plausibility at the slice boundary so random binary blobs do not hash
 /// accidental multi-byte varint slices (`O(N^(13/7))` expected work).
+/// A large binary target placed where this check fails is not hashed: the
+/// known limit in the module docs.
 fn large_bytes_boundary_plausible(b: &[u8], i: usize, de: usize, len: usize) -> bool {
     if len < 128 {
         return true;
@@ -343,6 +461,13 @@ fn large_bytes_boundary_plausible(b: &[u8], i: usize, de: usize, len: usize) -> 
 /// truncated containers, duplicate or fake map keys, non-canonical varints,
 /// and arbitrarily deep malformed nesting.
 ///
+/// Untagged map keys `varint(len) || utf8` are probed at every offset that
+/// either starts where a key can start ([`KeyStarts`]: the start of `b`,
+/// right after a map or list header, or right after a value read at an
+/// earlier offset) or ends where a value can start (the end of `b` or a
+/// byte `<= TAG_REF`). Each offset stands on its own: an earlier key of the
+/// same map need not read.
+///
 /// Only scalars whose canonical CE encoding is at least
 /// [`MIN_TOLERANT_CE_LEN`] bytes are emitted. Total UTF-8/number validation
 /// and hashing work is bounded by [`WorkBudget`], failing closed with
@@ -352,12 +477,20 @@ where
     F: FnMut(ScalarRef<'_>) -> Result<bool>,
 {
     let mut budget = WorkBudget::for_len(b.len());
+    let mut key_starts = KeyStarts::new(b.len());
     for i in 0..b.len() {
         let tag = b[i];
         let next = i + 1;
         match tag {
+            ce::TAG_NULL | ce::TAG_FALSE | ce::TAG_TRUE => key_starts.set(next),
+            ce::TAG_LIST | ce::TAG_MAP => {
+                if let Some((_, used)) = decode_u64_relaxed(&b[next..], &mut budget)? {
+                    key_starts.set(next + used);
+                }
+            }
             ce::TAG_INT => {
-                if let Some((n, _)) = decode_i64_relaxed(&b[next..], &mut budget)? {
+                if let Some((n, used)) = decode_i64_relaxed(&b[next..], &mut budget)? {
+                    key_starts.set(next + used);
                     let canon_len = 1 + canonical_varint_len(crate::varint::zigzag_encode(n));
                     if canon_len >= MIN_TOLERANT_CE_LEN {
                         budget.charge(HASH_FIXED_WORK + canon_len as u64)?;
@@ -369,6 +502,7 @@ where
             }
             ce::TAG_NUM => {
                 if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    key_starts.set(de);
                     let len = de - ds;
                     let canon_len = 1 + canonical_varint_len(len as u64) + len;
                     if canon_len >= MIN_TOLERANT_CE_LEN {
@@ -386,6 +520,7 @@ where
             }
             ce::TAG_STR | ce::TAG_REF => {
                 if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    key_starts.set(de);
                     let len = de - ds;
                     let canon_len = 1 + canonical_varint_len(len as u64) + len;
                     if canon_len >= MIN_TOLERANT_CE_LEN
@@ -407,6 +542,7 @@ where
             }
             ce::TAG_BYTES => {
                 if let Some((ds, de)) = take_len_range(b, next, &mut budget)? {
+                    key_starts.set(de);
                     let len = de - ds;
                     let canon_len = 1 + canonical_varint_len(len as u64) + len;
                     if canon_len >= MIN_TOLERANT_CE_LEN {
@@ -426,34 +562,15 @@ where
                     }
                 }
             }
-            ce::TAG_MAP => {
-                // Also probe the first untagged key immediately after TAG_MAP + count
-                // when followed by a non-tag trailing byte (e.g. truncated map key + 0xFF).
-                if let Some((count, used)) = decode_u64_relaxed(&b[next..], &mut budget)?
-                    && count > 0
-                    && let Some((ks, ke)) = take_len_range(b, next + used, &mut budget)?
-                {
-                    let klen = ke - ks;
-                    let canon_len = 1 + canonical_varint_len(klen as u64) + klen;
-                    if canon_len >= MIN_TOLERANT_CE_LEN
-                        && ke < b.len()
-                        && b[ke] > ce::TAG_REF
-                        && let Some(text) = checked_utf8(&b[ks..ke], &mut budget)?
-                    {
-                        budget.charge(2 * HASH_FIXED_WORK + 2 * (klen as u64))?;
-                        if f(ScalarRef::Str(text))? {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
             _ => {}
         }
 
         // Probe an untagged CE map-key string `varint(len) || utf8` at offset `i`
-        // when followed by EOF (truncated map) or a CE value tag (`0x00..=0x09`).
-        // Skip when `b[i - 1]` is TAG_STR or TAG_BYTES, because offset `i - 1`
-        // already checked and emitted the exact same `ScalarRef::Str` slice.
+        // when a key can start here (after a container header or any value) or
+        // when it is followed by EOF (truncated map) or a CE value tag
+        // (`0x00..=0x09`). Skip when `b[i - 1]` is TAG_STR or TAG_BYTES, because
+        // offset `i - 1` already checked and emitted the exact same
+        // `ScalarRef::Str` slice, whatever the boundaries.
         let already_emitted_as_str = i > 0 && matches!(b[i - 1], ce::TAG_STR | ce::TAG_BYTES);
         if !already_emitted_as_str
             && let Some((ks, ke)) = take_len_range(b, i, &mut budget)?
@@ -461,7 +578,7 @@ where
             let klen = ke - ks;
             let canon_len = 1 + canonical_varint_len(klen as u64) + klen;
             if canon_len >= MIN_TOLERANT_CE_LEN
-                && (ke == b.len() || b[ke] <= ce::TAG_REF)
+                && (key_starts.get(i) || ke == b.len() || b[ke] <= ce::TAG_REF)
                 && let Some(text) = checked_utf8(&b[ks..ke], &mut budget)?
             {
                 budget.charge(2 * HASH_FIXED_WORK + 2 * (klen as u64))?;
@@ -477,7 +594,8 @@ where
 /// Visits every scalar of `v`, which sits under `depth` levels. A list, a
 /// map, and bytes opened as canonical `CE` are one level each, sharing one
 /// budget of [`ce::MAX_DEPTH`] across the outer value and everything opened
-/// inside it. Map keys are visited as string scalars alongside map values.
+/// inside it. Map keys are visited as [`ScalarRef::Key`] alongside map
+/// values.
 ///
 /// Bytes rejected by strict [`ce::decode`] for reasons other than
 /// [`ce::Error::DepthLimit`] are passed to the bounded per-offset scanner
@@ -499,7 +617,7 @@ where
         }
         Value::Map(entries) => {
             for (k, i) in entries {
-                let _ = f(ScalarRef::Str(k))?;
+                let _ = f(ScalarRef::Key(k))?;
                 visit_scalars(i, depth + 1, f)?;
             }
         }
@@ -576,7 +694,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
         }
-        ScalarRef::Str(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) => {
             c.push(ce::TAG_STR);
             crate::varint::encode_u64(t.len() as u64, &mut c);
             c.extend_from_slice(t.as_bytes());
@@ -593,7 +711,7 @@ fn push_scalar_contents(s: ScalarRef<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> 
         }
     }
     out.push(c);
-    if let ScalarRef::Str(t) = s {
+    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s {
         let n = text::normalize(t);
         if !n.is_empty() {
             let mut nc = Vec::with_capacity(1 + n.len());
@@ -625,7 +743,7 @@ fn scalar_value_digest(salt: &[u8; 32], s: ScalarRef<'_>) -> Result<Hash> {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_NUM], &vb[..vl], t.as_bytes()])
         }
-        ScalarRef::Str(t) => {
+        ScalarRef::Str(t) | ScalarRef::Key(t) => {
             let vl = write_u64_varint(t.len() as u64, &mut vb);
             sha(&[DOMAIN_PURGE_SCAN, salt, &[b'v', ce::TAG_STR], &vb[..vl], t.as_bytes()])
         }
@@ -668,7 +786,7 @@ impl ScanCredential {
             for f in rec.fields.iter().filter(|f| fields.contains(&f.name)) {
                 visit_scalars(&f.value, 0, &mut |s| {
                     c.digests.insert(scalar_value_digest(&c.salt, s)?);
-                    if let ScalarRef::Str(t) = s
+                    if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
                         && let Some(nd) = scalar_norm_digest(&c.salt, t)
                     {
                         c.digests.insert(nd);
@@ -685,7 +803,7 @@ impl ScanCredential {
         if self.digests.contains(&scalar_value_digest(&self.salt, s)?) {
             return Ok(true);
         }
-        if let ScalarRef::Str(t) = s
+        if let ScalarRef::Str(t) | ScalarRef::Key(t) = s
             && let Some(nd) = scalar_norm_digest(&self.salt, t)
             && self.digests.contains(&nd)
         {
@@ -744,18 +862,24 @@ impl ScanCredential {
     }
 
     /// Whether string `s` in a record of `table` is a key position: the
-    /// table is a system table and `s` is exactly a recorded key.
+    /// table is a system table and `s` is exactly a recorded key, or the
+    /// table is one the engine alone writes and `s` is a map key of its
+    /// fixed schema.
     fn key_position(&self, table: &str, s: ScalarRef<'_>) -> bool {
         match s {
-            ScalarRef::Str(t) if table.starts_with('_') && !self.keys.is_empty() => self.keys.contains(&self.key_digest(t)),
+            ScalarRef::Key(t) if engine_table(table) && engine_map_key(t) => true,
+            ScalarRef::Str(t) | ScalarRef::Key(t) if table.starts_with('_') && !self.keys.is_empty() => {
+                self.keys.contains(&self.key_digest(t))
+            }
             _ => false,
         }
     }
 
     /// The fields of `rec` whose value or nonce hits, in record order. A
-    /// string of a system record that is exactly a recorded key is a key
-    /// position and does not hit; the same text in a user record is a
-    /// data value and does.
+    /// string of a system record that is exactly a recorded key, and a
+    /// fixed schema map key of a record the engine alone writes, are key
+    /// positions and do not hit; the same text in a user record is a data
+    /// value and does.
     ///
     /// # Errors
     ///
