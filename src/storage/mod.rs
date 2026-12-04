@@ -1320,6 +1320,10 @@ pub struct RewriteReport {
     pub bytes_before: u64,
     /// Size after.
     pub bytes_after: u64,
+    /// Head of the file the rewrite published, transaction included.
+    /// A log rewrite checks it against the file read back before returning
+    /// this report, so a caller does not sample the head again.
+    pub head: Head,
 }
 
 /// A purge's rewrite writes its completion mark into upper table
@@ -1658,10 +1662,34 @@ pub trait Maintenance {
     /// [`Maintenance::rewrite`] for a purge bound to a Git plan. The
     /// new file is written and synced and the file in force checked to be
     /// the one it copies; `gate` (the Git source check) runs immediately
-    /// before the rename. An error of `gate` renames nothing and returns as
-    /// it is, the complete new file left as the pending file.
+    /// before the rename. An error after that sync that leaves the new file
+    /// in place (the Git check, the check of the file, or the rename)
+    /// returns as it is. On a log store [`Self::rewrite_kept_candidate`]
+    /// is then true.
     #[doc(hidden)]
     fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut BoundGate<'_>) -> Result<RewriteReport>;
+    /// Whether the last [`Self::rewrite`] or [`Self::rewrite_bound`] of this
+    /// session wrote and synced the new file and then left it in place: the
+    /// Git check refused the rename, or the check of that file or the rename
+    /// itself failed. False when the rewrite did not get that far, or the
+    /// failure removed the file. A memory backend runs its check before it
+    /// changes anything, so this stays false.
+    ///
+    /// A wrapper must forward this method (包裝器必須轉發). A wrapper that
+    /// does not reports that no candidate was kept.
+    #[doc(hidden)]
+    fn rewrite_kept_candidate(&self) -> bool;
+    /// The purge rewrite this maintenance session itself renamed into place
+    /// and read back, head included. `None` when this session renamed
+    /// nothing: an earlier recovery stored on the backend is not this
+    /// session's. A caller still holding the session reads it here: the
+    /// session borrows the backend, so the backend method is not reachable
+    /// until the session is dropped.
+    ///
+    /// A wrapper must forward this method (包裝器必須轉發). A wrapper that
+    /// does not reports that this session renamed nothing.
+    #[doc(hidden)]
+    fn last_recovered(&self) -> Option<log::Recovered>;
     /// Under the session's locks, renames into place the complete
     /// rewrite of the Git-bound purge in progress left as the pending file:
     /// synced, its identity judged against the file in force, and `gate`
