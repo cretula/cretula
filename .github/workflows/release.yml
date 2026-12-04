@@ -1,23 +1,232 @@
 name: release
 
-# Publishes to crates.io when a tag vX.Y.Z is pushed. The job waits in the
-# `release` environment for the maintainer's approval, then gets a short-lived
-# crates.io token through Trusted Publishing; no token is stored in this repository.
+# Publishes a release when a tag vX.Y.Z is pushed on the candidate commit,
+# in four jobs (RELEASING.md has the whole procedure):
+#   gate           `ci` passed on the tagged commit for a push to main, with
+#                  all 18 matrix cells and agent-boundary.
+#   verify-signed  The maintainer's signature on release-v<version>.txt
+#                  (from main) checks out against the previous release's
+#                  allowed_signers, and rebuilding the package and SBOM from
+#                  the commit gives the same hashes.
+#   publish        Waits in the `release` environment for the maintainer's
+#                  approval, publishes through Trusted Publishing (no token
+#                  is stored here), and checks the crate crates.io serves.
+#   github-release Creates the GitHub release with only files built here.
+# Started by hand (workflow_dispatch), it is a rehearsal: gate and
+# verify-signed only, nothing is published.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to rehearse, such as 0.2.0"
+        required: true
+        type: string
+      commit:
+        description: "Full SHA of the candidate commit"
+        required: true
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
 #   dtolnay/rust-toolchain 1.97.0              fa51344246423bb1896f389ae2a83b9784ddb363
 #   rust-lang/crates-io-auth-action v1.0.6     3268eb413133e2960fa4ae0e963ca76380c54cd9
+#   actions/upload-artifact v7.0.2             cf430e030ddbb5b0abf93d22962f4752f3646cd9
+#   actions/download-artifact v8.0.2           9000827ccba6bdab643e8b6fd33ac0654aef8333
 
 jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.target.outputs.version }}
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Which release
+        id: target
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            [ "$REF_TYPE" = tag ] || { echo "not a tag push"; exit 1; }
+            version="${TAG#v}"
+            ref="refs/tags/$TAG"
+          else
+            version="$IN_VERSION"
+            ref="$IN_COMMIT"
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full SHA"; exit 1; }
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The commit matches Cargo.toml and is on main
+        id: commit
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ steps.target.outputs.version }}
+          IN_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          if [ "$EVENT" != push ] && [ "$commit" != "$IN_COMMIT" ]; then
+            echo "checked out $commit, not $IN_COMMIT"; exit 1
+          fi
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "Cargo.toml says $cargo_version, not $VERSION"; exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "$commit is not on main"; exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: ci passed on this commit for a push to main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          set -euo pipefail
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions"
+          get() {
+            curl -fsSL --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "$2" "$1"
+          }
+          get "$api/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" "$RUNNER_TEMP/runs.json"
+          run="$(sh scripts/ci_gate.sh select "$COMMIT" "$RUNNER_TEMP/runs.json")"
+          get "$api/runs/$run/jobs?filter=latest&per_page=100" "$RUNNER_TEMP/jobs.json"
+          sh scripts/ci_gate.sh check "$COMMIT" "$RUNNER_TEMP/runs.json" "$RUNNER_TEMP/jobs.json"
+
+  verify-signed:
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: Signature files from main
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          s="$RUNNER_TEMP/signed"
+          mkdir -p "$s"
+          git show "origin/main:release-signatures/v$VERSION/release-v$VERSION.txt" > "$s/release-v$VERSION.txt"
+          git show "origin/main:release-signatures/v$VERSION/release-v$VERSION.txt.sig" > "$s/release-v$VERSION.txt.sig"
+      - name: allowed_signers of the previous release
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The previous release is the highest version below this one that
+          # crates.io has, and its commit is the one recorded in the .crate
+          # crates.io serves (checked against the index checksum), so a tag
+          # moved or added on GitHub cannot choose the keys.
+          p="$RUNNER_TEMP/previous"
+          mkdir -p "$p"
+          code="$(curl -sS --retry 3 -o "$p/index" -w '%{http_code}' https://index.crates.io/cr/et/cretula)"
+          case "$code" in
+            200) ;;
+            404) : > "$p/index" ;;
+            *) echo "crates.io index: HTTP $code"; exit 1 ;;
+          esac
+          prev="$(sh scripts/verify_signed.sh previous "$VERSION" "$p/index")"
+          if [ -z "$prev" ]; then
+            echo "no earlier release on crates.io"
+            echo - > "$p/path"
+            exit 0
+          fi
+          read -r pv ck <<< "$prev"
+          curl -fsSL --retry 3 -o "$p/prev.crate" "https://static.crates.io/crates/cretula/cretula-$pv.crate"
+          echo "$ck  $p/prev.crate" | sha256sum -c -
+          pc="$(tar -xzOf "$p/prev.crate" "cretula-$pv/.cargo_vcs_info.json" | sed -n 's/^ *"sha1": *"\([0-9a-f]\{40\}\)",*$/\1/p')"
+          [ -n "$pc" ] || { echo "cretula $pv on crates.io names no commit"; exit 1; }
+          git merge-base --is-ancestor "$pc" origin/main || { echo "commit $pc of $pv is not on main"; exit 1; }
+          if git cat-file -e "$pc:release-signatures/allowed_signers" 2> /dev/null; then
+            git show "$pc:release-signatures/allowed_signers" > "$p/allowed_signers"
+            echo "$p/allowed_signers" > "$p/path"
+            echo "keys from cretula $pv (commit $pc)"
+          else
+            echo "cretula $pv (commit $pc) predates signed releases"
+            echo - > "$p/path"
+          fi
+      - name: Check the signatures
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/signed"
+          sig=-
+          if [ -f release-signatures/allowed_signers.sig ]; then sig=release-signatures/allowed_signers.sig; fi
+          sh scripts/verify_signed.sh verify "$(cat "$RUNNER_TEMP/previous/path")" \
+            release-signatures/allowed_signers "$sig" \
+            "$s/release-v$VERSION.txt" "$s/release-v$VERSION.txt.sig" "$VERSION" "$COMMIT"
+          mkdir -p "$RUNNER_TEMP/release"
+          awk '/^[[:space:]]*(#|$)/ { next } { sub(/^[^[:space:]]+[[:space:]]+/, ""); print }' \
+            release-signatures/allowed_signers | ssh-keygen -l -f /dev/stdin > "$RUNNER_TEMP/release/fingerprints.txt"
+      - name: Rebuild the package and the SBOM and compare
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/signed"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          cargo package --no-verify
+          cp "target/package/cretula-$VERSION.crate" "$out/"
+          sh scripts/sbom.sh "$out/cretula-$VERSION.crate" > "$out/sbom.cdx.json"
+          sh scripts/check_sbom.sh "$out/sbom.cdx.json"
+          run="$(sed -n 's/^ci-run: //p' "$s/release-v$VERSION.txt")"
+          sh scripts/release_manifest.sh build "$out/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$out/sbom.cdx.json" > "$RUNNER_TEMP/rebuilt.txt"
+          sh scripts/release_manifest.sh compare "$s/release-v$VERSION.txt" "$RUNNER_TEMP/rebuilt.txt"
+          cp "$s/release-v$VERSION.txt" "$out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
   publish:
+    needs: [gate, verify-signed]
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -26,25 +235,82 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.commit }}
           persist-credentials: false
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
-      - name: The tag matches Cargo.toml and is on main
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "$TAG" != "v$version" ]; then
-            echo "tag $TAG does not match Cargo.toml version $version"; exit 1
-          fi
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "tag $TAG is not on main"; exit 1
-          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - name: The crate on crates.io matches the signed list
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/crates-io"
+          mkdir -p "$d"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsSL -o "$d/cretula-$VERSION.crate" "https://static.crates.io/crates/cretula/cretula-$VERSION.crate"; then
+              break
+            fi
+            [ "$i" -lt 10 ] || { echo "cretula $VERSION is not downloadable from crates.io"; exit 1; }
+            sleep 30
+          done
+          sh scripts/sbom.sh "$d/cretula-$VERSION.crate" > "$d/sbom.cdx.json"
+          m="$RUNNER_TEMP/release/release-v$VERSION.txt"
+          run="$(sed -n 's/^ci-run: //p' "$m")"
+          sh scripts/release_manifest.sh build "$d/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$d/sbom.cdx.json" > "$RUNNER_TEMP/crates-io.txt"
+          sh scripts/release_manifest.sh compare "$m" "$RUNNER_TEMP/crates-io.txt"
+
+  github-release:
+    needs: [gate, publish]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release
+      - name: Create the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/release"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "cretula $VERSION, built from $COMMIT."
+            echo
+            echo "The maintainer's signature and the signed list of files are in"
+            echo "[release-signatures/v$VERSION]($url/tree/main/release-signatures/v$VERSION)."
+            echo "How to check them: [VERIFYING.md]($url/blob/main/VERIFYING.md)."
+            echo
+            echo "Release keys (release-signatures/allowed_signers at this commit):"
+            echo
+            echo '```'
+            cat "$r/fingerprints.txt"
+            echo '```'
+            echo
+            echo "SHA-256 of the attached files (built by GitHub Actions):"
+            echo
+            echo '```'
+            (cd "$r" && sha256sum "cretula-$VERSION.crate" sbom.cdx.json)
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "cretula $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$r/cretula-$VERSION.crate" "$r/sbom.cdx.json"

@@ -1,0 +1,5 @@
+{"name":"cretula","vers":"0.1.0","deps":[],"cksum":"1d16a46194f89c19050c2213a16f3fa62fb1ad681bfb0339ba6b49acfdf48764","features":{"accel":[],"admin":["store"],"build":["frozen"],"default":["frozen","build","store","admin"],"frozen":[],"store":["frozen","build"]},"yanked":false,"rust_version":"1.97"}
+{"name":"cretula","vers":"0.2.0","deps":[],"cksum":"2e27b57205f9ad792a161b3a24a40c37a28b2bc92c1d8a2e3f4b5c6d7e8f9a0b","features":{"default":["frozen","build","store","admin"],"frozen":[]},"yanked":false,"rust_version":"1.97"}
+{"name":"cretula","vers":"0.9.1","deps":[],"cksum":"3f38c68316a0be8a3b272c4b35b51d48b39c3cd03d2e9b3f4a5c6d7e8f9a0b1c","features":{},"yanked":true,"rust_version":"1.97"}
+{"name":"cretula","vers":"0.10.0-rc.1","deps":[],"cksum":"4049d79427b1cf9b4c383d5c46c62e59c4ad4de14e3fac405b6d7e8f9a0b1c2d","features":{},"yanked":false,"rust_version":"1.97"}
+{"name":"cretula","vers":"0.10.0","deps":[],"cksum":"515ae8a538c2d0ac5d494e6d57d73f6ad5be5ef25f40bd516c7e8f9a0b1c2d3e","features":{},"yanked":false,"rust_version":"1.97"}
