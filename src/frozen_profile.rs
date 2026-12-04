@@ -243,6 +243,7 @@ impl ReleaseProfile {
     ///
     /// [`Error::Corrupt`] or [`Error::Tampered`] for bytes that are not the map.
     /// [`Error::Invalid`] for a map that breaks a profile rule.
+    /// [`Error::Unsupported`] for a `version` other than 1.
     pub fn from_ce(bytes: &[u8]) -> Result<Self> {
         let value = ce::decode(bytes).map_err(ce_err)?;
         let profile = profile_from_value(&value)?;
@@ -768,7 +769,7 @@ fn profile_from_value(value: &Value) -> Result<ReleaseProfile> {
     expect_keys(pairs, &["version", "tree", "tables"])?;
     let version = expect_int(&pairs[0].1, "version")?;
     if version != PROFILE_VERSION {
-        return Err(Error::invalid("profile version is not 1"));
+        return Err(Error::Unsupported { found: (u16::try_from(version).unwrap_or(u16::MAX), 0), supported: (1, 0) });
     }
     Ok(ReleaseProfile {
         tree: tree_from(&pairs[1].1)?,

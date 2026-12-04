@@ -335,6 +335,36 @@ fn truncated_and_overlong_exit_nonzero() {
 }
 
 #[test]
+fn a_member_of_another_version_exits_five() {
+    let dir = work();
+    let fix = fix();
+    let mut bytes = fix.member.clone();
+    let header = cretula::frozen::member::HEADER.len();
+    assert_eq!(bytes[header - 2], b'1');
+    bytes[header - 2] = b'2';
+    let file = write_file(&dir, "two.member", &bytes);
+    let out = run(&dir, &owned(&member_args(&fix, &file)));
+    assert_eq!(out.code, 5, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("math fail\n"), "{}", out.stdout);
+    assert!(out.stdout.contains("not supported"), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn as_of_ms_is_a_usage_error() {
+    let dir = work();
+    let fix = fix();
+    let file = write_file(&dir, "one.member", &fix.member);
+    let mut args = member_args(&fix, &file);
+    args.insert(1, "--as-of-ms".to_owned());
+    args.insert(2, "0".to_owned());
+    let out = run(&dir, &owned(&args));
+    assert_eq!(out.code, 4, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pack_without_trust_material_is_a_usage_error() {
     let dir = work();
     let out = run(&dir, &["pack", "absent.vpk"]);

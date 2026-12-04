@@ -9,13 +9,15 @@
 //!
 //! Exit `0` when math and trust both pass, `2` when math or the framing
 //! fails, `3` when math passes and trust does not, `4` for usage, `5` when
-//! a version or an algorithm is not supported (`member`, `proof`, `slice`,
-//! `pack`).
+//! a version or an algorithm is not supported.
 //!
 //! `recomputed` prints an exact level only when the container rebuilds the
 //! caller's root under the caller's anchor and the engine finds no timed
 //! confirmation and no missing first-seen evidence. Anything else exits `3`
-//! without a level. `--as-of-ms` is accepted and has no effect on the report.
+//! without a level.
+//!
+//! No command has a time judgement, so none takes `--as-of-ms`; passing it
+//! is a usage error.
 //!
 //! `pack` checks a VPK 1.1 pack in three layers through
 //! `cretula::frozen::offline`: structure and hashes, the release chain from
@@ -27,8 +29,9 @@
 //! `--min-anchor 0:<genesis id>` pins the genesis only and prints
 //! `pin: genesis-only`. Compare the printed `anchor-head` and
 //! `release-seal` with what the publisher announces now: an offline check
-//! knows only the revocations in the trust bundle it was given. `pack` has
-//! no time judgement and does not take `--as-of-ms`.
+//! knows only the revocations in the trust bundle it was given. A trusted
+//! input file over its cap is a usage error and is not read (`--trust`
+//! included: the caller chose the file, as with `--profile`).
 
 #![forbid(unsafe_code)]
 
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: cretula-verify pack --trust <vtb> --genesis <64 hex> --min-anchor <seq>:<64 hex> --profile <file> --manifest <file> <pack>"
             );
-            eprintln!("pack has no --as-of-ms; recomputed accepts it and ignores it");
+            eprintln!("no command takes --as-of-ms");
             eprintln!("exit 0 accepted, 2 math, 3 trust or evidence, 4 usage, 5 unsupported");
             ExitCode::from(4)
         }
@@ -98,7 +101,6 @@ struct Flags {
     table: Option<String>,
     id: Option<String>,
     tree: Option<String>,
-    as_of_ms: Option<String>,
     trust: Option<String>,
     genesis: Option<String>,
     min_anchor: Option<String>,
@@ -123,7 +125,6 @@ where
         table: None,
         id: None,
         tree: None,
-        as_of_ms: None,
         trust: None,
         genesis: None,
         min_anchor: None,
@@ -156,7 +157,7 @@ where
             "table" => &mut flags.table,
             "id" => &mut flags.id,
             "tree" => &mut flags.tree,
-            "as-of-ms" => &mut flags.as_of_ms,
+            "as-of-ms" => return Err("--as-of-ms is not taken: no command has a time judgement".to_owned()),
             "trust" => &mut flags.trust,
             "genesis" => &mut flags.genesis,
             "min-anchor" => &mut flags.min_anchor,
@@ -239,9 +240,6 @@ fn slice_cmd(flags: &Flags) -> Result<(i32, String), String> {
 fn pack_cmd(flags: &Flags) -> Result<(i32, String), String> {
     use cretula::frozen::offline::{self, PackFault, PackInputs};
 
-    if flags.as_of_ms.is_some() {
-        return Err("pack has no time judgement and does not take --as-of-ms".to_owned());
-    }
     let unused = [
         ("--root", &flags.root),
         ("--version", &flags.version),
@@ -366,10 +364,6 @@ fn recomputed_cmd(flags: &Flags) -> Result<(i32, String), String> {
     let anchor = required_hash(flags.anchor.as_deref(), "--anchor")?;
     let table = flags.table.as_deref().ok_or_else(|| "missing --table".to_owned())?;
     let id = flags.id.as_deref().ok_or_else(|| "missing --id".to_owned())?;
-    let as_of_ms: i64 = match flags.as_of_ms.as_deref() {
-        None => 0,
-        Some(text) => text.parse().map_err(|_| "bad --as-of-ms".to_owned())?,
-    };
     let path = file_of(flags)?;
     let bytes = match read_bounded(path, MAX_CONTAINER_LEN) {
         Ok(bytes) => bytes,
@@ -384,13 +378,13 @@ fn recomputed_cmd(flags: &Flags) -> Result<(i32, String), String> {
         anchor_id: &anchor,
         table,
         id,
-        as_of_ms,
+        as_of_ms: 0,
     };
     match recomputed::recompute(&input) {
         Ok(verdict) => Ok(render_verdict(&verdict, table, id, &root, &anchor)),
         Err(err) => {
             let cols = Columns { math: Err(err), trust: TrustColumn::Unchecked };
-            Ok((cols.exit_code(), cols.render("recomputed")))
+            Ok((code_of(&cols), cols.render("recomputed")))
         }
     }
 }

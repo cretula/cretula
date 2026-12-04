@@ -15,17 +15,27 @@
 //!
 //! 1. [`PackLevel::Structure`], with no trust material: the 1.1 frame, the
 //!    hash copy, every checksum, the self-test, both seal encodings and
-//!    signatures, the Release seal bound to the pack hash, and the Snapshot
-//!    seal bound to the `SRCS` state and the header root.
+//!    signatures, the Release seal bound to the pack hash, the Snapshot seal
+//!    bound to the `SRCS` state and the header root, and the `REQM` and
+//!    `SLCW` sections decoded (`REQM` bound to the header profile hash).
 //! 2. [`PackLevel::Chain`]: the trust bundle verifies from the pinned
 //!    genesis through the lowest accepted anchor
 //!    ([`PackInputs::min_anchor`]; the anchor chain must contain exactly that
 //!    `(seq, anchor_id)`), the pack's Release seal is a seal of that bundle's
-//!    release chain and is not withdrawn under its newest anchor, and the
-//!    Snapshot key is a current owner or maintainer key there. A bundle whose
-//!    release chain a cut voids is refused whole.
+//!    release chain, is not withdrawn under its newest anchor, and is signed
+//!    by a key that is a release key there (a revoked or retired release key
+//!    no longer vouches for a pack, as on a device), and the Snapshot key is
+//!    a current owner or maintainer key there. A bundle whose release chain a
+//!    cut voids is refused whole.
 //! 3. [`PackLevel::Admitted`]: the pack delivers the trusted profile and the
-//!    trusted required list, through the engine's formal admission.
+//!    trusted required list, through the engine's formal admission. For a
+//!    slice anchored in a state, the slice root is the Snapshot state hash.
+//!
+//! A version this build does not read (the pack, a section, a seal scope,
+//! the trust bundle, the profile) is [`PackFault::Unsupported`]. A trusted
+//! input over its cap ([`MAX_TRUST_LEN`], [`MAX_PROFILE_LEN`],
+//! [`MAX_MANIFEST_LEN`]) is [`PackFault::Input`]: the caller chose that
+//! input, so it is a usage error, and it is not decoded.
 //!
 //! The lowest accepted anchor is not optional: a caller who pins only the
 //! genesis passes `(0, genesis)` and the report says so
@@ -66,16 +76,17 @@
 //! and [`TableNeed::try_new`](super::verified::TableNeed::try_new) require.
 //! A file with the first line only requires nothing.
 
-use super::format::{MAGIC, MAJOR, MINOR, SEC_SRCS, TRAILER};
-use super::pack::{Candidate, Frozen, OpenCheck, selftest_formal};
+use super::format::{MAGIC, MAJOR, MINOR, SEC_REQM, SEC_SLCW, SEC_SRCS, TRAILER};
+use super::pack::{Candidate, Frozen, OpenCheck, bind_release, selftest_formal};
 use super::source::Source;
 use super::trust::Adopted;
 use super::verified::{IndexNeed, PrefixNeed, RequiredManifest, TableNeed, TrustedInputs, verify_formal};
 use crate::digest::Hash;
 use crate::error::Error;
-use crate::evidence::trust_bundle::{MAX_TRUST_BUNDLE_LEN, TrustFloor, open_trust_bundle, seal_bytes, seal_from_bytes};
+use crate::evidence::trust_bundle::{BundleFault, MAX_TRUST_BUNDLE_LEN, TrustFloor, open_trust_bundle, seal_bytes, seal_from_bytes};
 use crate::evidence::{MAINTAINER, OWNER, Role, Scope, Seal};
-use crate::frozen_profile::ReleaseProfile;
+use crate::frozen_profile::{ReleaseProfile, SLCW_MAX, Skeleton};
+use crate::proof::Anchor;
 
 /// First line of a required list file.
 pub const MANIFEST_MAGIC: &str = "cretula-manifest 1";
@@ -228,14 +239,24 @@ impl PackFault {
 ///
 /// The first [`PackFault`]. The trusted inputs are read before the pack.
 pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, PackFault> {
+    if inputs.trust_bundle.len() > MAX_TRUST_LEN {
+        return Err(PackFault::Input(format!("trust bundle is over {MAX_TRUST_LEN} bytes")));
+    }
+    if inputs.profile.len() > MAX_PROFILE_LEN {
+        return Err(PackFault::Input(format!("profile is over {MAX_PROFILE_LEN} bytes")));
+    }
     let profile = ReleaseProfile::from_ce(inputs.profile).map_err(|err| PackFault::Input(format!("profile: {err}")))?;
+    let trusted_profile = profile.profile_hash().map_err(|err| PackFault::Input(format!("profile: {err}")))?;
     let manifest = parse_manifest(inputs.manifest).map_err(PackFault::Input)?;
     let opened = structure(file)?;
     let floor = TrustFloor {
         anchor: Some(inputs.min_anchor),
         release: None,
     };
-    let bundle = open_trust_bundle(inputs.trust_bundle, &inputs.genesis, &floor).map_err(|err| untrusted(PackLevel::Structure, err.fault.code()))?;
+    let bundle = open_trust_bundle(inputs.trust_bundle, &inputs.genesis, &floor).map_err(|err| match err.fault {
+        BundleFault::Version => PackFault::Unsupported(format!("trust bundle: {}", err.fault.code())),
+        fault => untrusted(PackLevel::Structure, fault.code()),
+    })?;
     let release_bytes = opened.candidate.release_seal();
     let listed = bundle.seals().iter().any(|seal| seal_bytes(seal).is_ok_and(|bytes| bytes == release_bytes));
     if !listed {
@@ -245,6 +266,9 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
     if view.is_withdrawn(opened.release.seq, &opened.release_id) {
         return Err(untrusted(PackLevel::Structure, "release-withdrawn"));
     }
+    if !view.may_sign(Role::Release, opened.release.sig.key()) {
+        return Err(untrusted(PackLevel::Structure, "release-endpoint-key"));
+    }
     let role = match opened.snapshot.actor.as_str() {
         OWNER => Role::Owner,
         MAINTAINER => Role::Maintainer,
@@ -252,6 +276,16 @@ pub fn verify_pack(file: &[u8], inputs: &PackInputs<'_>) -> Result<PackReport, P
     };
     if !view.may_sign(role, opened.snapshot.sig.key()) {
         return Err(untrusted(PackLevel::Structure, "pack-snapshot-role"));
+    }
+    if trusted_profile != opened.candidate.profile_hash() {
+        return Err(untrusted(PackLevel::Chain, "policy-profile"));
+    }
+    let bound = bind_release(file, &opened.candidate, &profile).map_err(|err| match err {
+        Error::Invalid { .. } => untrusted(PackLevel::Chain, "policy-delivery"),
+        other => frame_fault(other),
+    })?;
+    if matches!(bound.slice.anchor, Anchor::State { .. }) && bound.slice.root != opened.snapshot.root {
+        return Err(tampered("slice root"));
     }
     let adopted = Adopted {
         seq: opened.release.seq,
@@ -341,13 +375,22 @@ fn structure(file: &[u8]) -> Result<Opened, PackFault> {
     if state.hash().map_err(|_| tampered("snapshot seal state"))? != snapshot.root {
         return Err(tampered("snapshot seal state"));
     }
-    let source = Source::decode(srcs(file, &candidate)?).map_err(frame_fault)?;
+    let source = Source::decode(section(file, &candidate, SEC_SRCS, "source section")?).map_err(frame_fault)?;
     if source.state().hash().map_err(|_| tampered("snapshot seal state"))? != snapshot.root {
         return Err(tampered("snapshot seal state"));
     }
     if source.selected_root().map_err(frame_fault)? != candidate.root() {
         return Err(tampered("tree root"));
     }
+    let reported = ReleaseProfile::from_ce(section(file, &candidate, SEC_REQM, "manifest section")?).map_err(frame_fault)?;
+    if reported.profile_hash().map_err(frame_fault)? != candidate.profile_hash() {
+        return Err(tampered("profile hash"));
+    }
+    let slcw = section(file, &candidate, SEC_SLCW, "witness section")?;
+    if slcw.len() as u64 > SLCW_MAX {
+        return Err(frame_fault(Error::Limit { what: "slcw", max: SLCW_MAX }));
+    }
+    Skeleton::decode(slcw).map_err(frame_fault)?;
     let release_id = release.id().map_err(|err| seal_fault(err, "release seal"))?;
     Ok(Opened {
         candidate,
@@ -357,9 +400,9 @@ fn structure(file: &[u8]) -> Result<Opened, PackFault> {
     })
 }
 
-fn srcs<'a>(file: &'a [u8], candidate: &Candidate) -> Result<&'a [u8], PackFault> {
-    let missing = || PackFault::Corrupt("source section".to_owned());
-    let entry = candidate.sections().iter().find(|section| section.kind == SEC_SRCS).ok_or_else(missing)?;
+fn section<'a>(file: &'a [u8], candidate: &Candidate, kind: u16, what: &str) -> Result<&'a [u8], PackFault> {
+    let missing = || PackFault::Corrupt(what.to_owned());
+    let entry = candidate.sections().iter().find(|section| section.kind == kind).ok_or_else(missing)?;
     let start = usize::try_from(entry.offset).map_err(|_| missing())?;
     let len = usize::try_from(entry.length).map_err(|_| missing())?;
     let end = start.checked_add(len).ok_or_else(missing)?;
