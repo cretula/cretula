@@ -648,20 +648,27 @@ impl StagedStore {
         }
         let parent = parent_of(out).ok_or_else(|| Error::invalid("the output has no parent directory"))?;
         let stage = parent.join(format!(".ddpub-{}", scratch_tag()?));
-        crate::fsperm::create_private_dir(&stage)?;
-        let read = match self.fill_stage(&stage, body) {
+        self.land_pair_staged(out, &stage, body)
+    }
+
+    /// [`land_pair`](Self::land_pair) through the new directory `stage`:
+    /// anything already at that path (a directory, a file, a symbolic link)
+    /// is `AlreadyExists`, and nothing is written anywhere else.
+    fn land_pair_staged(&self, out: &Path, stage: &Path, body: &[u8]) -> Result<Vec<u8>> {
+        crate::fsperm::create_private_dir(stage)?;
+        let read = match self.fill_stage(stage, body) {
             Ok(read) => read,
-            Err(e) => return Err(discard_stage(&stage, e)),
+            Err(e) => return Err(discard_stage(stage, e)),
         };
         #[cfg(feature = "fault-injection")]
         if land_fault(LandFault::StopBeforeCommit) {
             return Err(Error::invalid("injected stop before the commit point"));
         }
         if fs::symlink_metadata(out).is_ok() {
-            return Err(discard_stage(&stage, Error::Io(io::Error::from(io::ErrorKind::AlreadyExists))));
+            return Err(discard_stage(stage, Error::Io(io::Error::from(io::ErrorKind::AlreadyExists))));
         }
-        if let Err(e) = fs::rename(&stage, out) {
-            return Err(discard_stage(&stage, Error::Io(e)));
+        if let Err(e) = fs::rename(stage, out) {
+            return Err(discard_stage(stage, Error::Io(e)));
         }
         #[cfg(feature = "fault-injection")]
         let synced = if land_fault(LandFault::ParentSyncFails) { Err(io::Error::other("injected")) } else { sync_parent(out) };
@@ -1349,6 +1356,13 @@ fn build_store(repo: &Path, oid: &Oid, out: &Path, now_ms: i64, genesis: Hash) -
         return Err(RefreshError::Publish);
     }
     let tmp = parent.join(format!(".j1ci-{}", scratch_tag().map_err(|_| RefreshError::Publish)?));
+    build_store_in(repo, oid, tmp, now_ms, genesis)
+}
+
+/// [`build_store`] in the new directory `tmp`: anything already at that
+/// path (a directory, a file, a symbolic link) is [`RefreshError::Publish`]
+/// and nothing is written anywhere else.
+fn build_store_in(repo: &Path, oid: &Oid, tmp: PathBuf, now_ms: i64, genesis: Hash) -> std::result::Result<(Rm, Judgment), RefreshError> {
     crate::fsperm::create_private_dir(&tmp).map_err(|_| RefreshError::Publish)?;
     let guard = Rm(tmp);
     let mut git = Git::open(repo).map_err(|_| RefreshError::Replay)?;
@@ -1641,6 +1655,50 @@ mod land_tests {
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A path someone put at the staging name before the landing (a
+    /// directory, a file, a symbolic link to a directory or a file) is never
+    /// written into or followed: the landing fails and leaves it as it was.
+    /// While the staging directory exists it is 0700 and what is written in
+    /// it 0600.
+    #[test]
+    fn a_staging_path_taken_beforehand_is_never_used() {
+        let dir = std::env::temp_dir().join(format!("cretula-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::fsperm::create_private_dir(&dir).expect("dir");
+        let staged = dir.join("staged");
+        crate::fsperm::create_private_dir(&staged).expect("staged");
+        crate::fsperm::create_private_file(&staged.join(format!("{STORE_NAME}.vlog"))).expect("store").write_all(b"store").expect("write");
+        let s = StagedStore(Rm(staged));
+        let elsewhere = dir.join("elsewhere");
+        crate::fsperm::create_private_dir(&elsewhere).expect("elsewhere");
+        let file = dir.join("file");
+        fs::write(&file, b"someone's file").expect("file");
+        let a_dir = dir.join("a-dir");
+        fs::create_dir(&a_dir).expect("a dir");
+        let to_dir = dir.join("to-dir");
+        symlink(&elsewhere, &to_dir).expect("link");
+        let to_file = dir.join("to-file");
+        symlink(&file, &to_file).expect("link");
+        for (n, taken) in [&file, &a_dir, &to_dir, &to_file].into_iter().enumerate() {
+            let out = dir.join(format!("out-{n}"));
+            assert!(s.land_pair_staged(&out, taken, b"body").is_err(), "{}", taken.display());
+            assert!(!out.exists(), "nothing landed");
+        }
+        assert_eq!(fs::read(&file).expect("file"), b"someone's file");
+        assert!(names(&a_dir).is_empty() && names(&elsewhere).is_empty(), "nothing written into them");
+        assert!(fs::symlink_metadata(&to_dir).expect("link").file_type().is_symlink());
+        assert!(fs::symlink_metadata(&to_file).expect("link").file_type().is_symlink());
+        // The staging directory and its files, as they stand before the rename.
+        let stage = dir.join(format!(".ddpub-{}", scratch_tag().expect("tag")));
+        crate::fsperm::create_private_dir(&stage).expect("stage");
+        assert_eq!(mode(&stage), 0o700);
+        s.fill_stage(&stage, b"body").expect("fill");
+        assert_eq!(mode(&stage.join(BODY_FILE)), 0o600);
+        assert_eq!(mode(&stage.join(format!("{STORE_NAME}.vlog"))), 0o600);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, feature = "admin", feature = "raw"))]
@@ -1830,6 +1888,48 @@ mod prepared_tests {
         assert_eq!(a.overlay_steps, b.overlay_steps);
         assert_eq!(a.report, b.report);
         assert_eq!(a.delivery, b.delivery);
+    }
+
+    /// The build directory of a refresh (`.j1ci-*`) is 0700 and what is built
+    /// in it 0600 while it exists; a path someone put there beforehand (a
+    /// directory, a file, a symbolic link) is refused, never written into
+    /// or followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_directory_is_private_and_never_a_path_taken_beforehand() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+        let arm = Arm::new(2, None);
+        let dir = arm.repo.dir.join("taken");
+        fs::create_dir(&dir).expect("dir");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("elsewhere");
+        let file = dir.join("file");
+        fs::write(&file, b"someone's file").expect("file");
+        let a_dir = dir.join("a-dir");
+        fs::create_dir(&a_dir).expect("a dir");
+        let to_dir = dir.join("to-dir");
+        symlink(&elsewhere, &to_dir).expect("link");
+        let to_file = dir.join("to-file");
+        symlink(&file, &to_file).expect("link");
+        for taken in [&file, &a_dir, &to_dir, &to_file] {
+            let got = build_store_in(&arm.repo.dir, &arm.base, taken.clone(), arm.now, arm.genesis);
+            assert!(matches!(got, Err(RefreshError::Publish)), "{}", taken.display());
+        }
+        assert_eq!(fs::read(&file).expect("file"), b"someone's file");
+        assert_eq!(fs::read_dir(&a_dir).expect("dir").count() + fs::read_dir(&elsewhere).expect("dir").count(), 0, "nothing written into them");
+        let tmp = dir.join(format!(".j1ci-{}", scratch_tag().expect("tag")));
+        let (guard, _) = build_store_in(&arm.repo.dir, &arm.base, tmp.clone(), arm.now, arm.genesis).expect("build");
+        assert_eq!(mode(&tmp), 0o700);
+        let mut built = 0;
+        for entry in fs::read_dir(&tmp).expect("dir") {
+            let p = entry.expect("entry").path();
+            assert_eq!(mode(&p), 0o600, "{}", p.display());
+            built += 1;
+        }
+        assert!(built > 0);
+        drop(guard);
+        assert!(!tmp.exists(), "the build directory goes with its guard");
     }
 
     #[test]

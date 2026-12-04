@@ -245,6 +245,20 @@ impl<V: Vfs> Shared<V> {
         local.limits.unwrap_or(self.cfg.limits)
     }
 
+    /// A writable open takes the group and other permissions off the log,
+    /// the index, and every file a rewrite or a create leaves beside them (a
+    /// store made by 0.1.0 or with a wide umask), before a pending rewrite
+    /// can be renamed over the log. A file that is not a regular file (a
+    /// symbolic link is never followed) or whose mode cannot be changed
+    /// (another account's) fails the open. A read-only open
+    /// ([`open_snapshot`]) never changes them.
+    fn tighten_files(&self) -> Result<()> {
+        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING] {
+            self.vfs.tighten(&self.path(ext))?;
+        }
+        Ok(())
+    }
+
     fn exists(&self, ext: &str) -> Result<bool> {
         match self.vfs.open(&self.path(ext), OpenMode::ReadOnly) {
             Ok(_) => Ok(true),
@@ -1145,16 +1159,7 @@ impl<V: Vfs> LogBackend<V> {
     }
 
     fn open_shared(shared: Arc<Shared<V>>, repair: bool, expect: Option<RenamedRewrite>, git_resume: bool) -> Result<Self> {
-        // A writable open takes the group and other permissions off the
-        // log, the index, and every file a rewrite or a create leaves beside
-        // them (a store made by 0.1.0 or with a wide umask), before a pending
-        // rewrite can be renamed over the log. A file that is not a regular
-        // file (a symbolic link is never followed) or whose mode cannot be
-        // changed (another account's) fails the open. A read-only open
-        // ([`open_snapshot`]) never changes them.
-        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING] {
-            shared.vfs.tighten(&shared.path(ext))?;
-        }
+        shared.tighten_files()?;
         let mode = if repair { OpenMode::Create } else { OpenMode::ReadWrite };
         // A read or a lock may create `<name>.open`; nothing else is created
         // without repair.
@@ -2629,6 +2634,7 @@ impl<V: Vfs> LockedStore<V> {
         if !shared.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
         }
+        shared.tighten_files()?;
         let open_lock = shared.vfs.open(&shared.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
             return Err(Error::Busy {

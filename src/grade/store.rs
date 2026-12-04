@@ -1099,12 +1099,18 @@ pub(crate) fn stored_row(r: &dyn BackendRead, table: &str, id: &str) -> Result<O
 /// ([`check_stamp`]), or a table found equal to a full regrade. Nothing the
 /// file holds is trusted across processes: anyone who can write it can
 /// write a stamp and its rows. The latest few are kept.
+///
+/// The entries belong to the process, not to the process id: a child made by
+/// `fork` inherits them with the memory, and a store handle it shares with
+/// its parent keeps the parent's trust. After a `fork`, open the store again
+/// in the child (a new open has a new number and trusts nothing).
 static CHECKED: Mutex<Vec<(u64, Hash)>> = Mutex::new(Vec::new());
 
 /// Stamps maintenance wrote in a transaction not known to be committed:
 /// `(open, transaction, stamp)`. Trusted inside that transaction only (its
 /// own writes); a later view whose committed state that transaction's
-/// commit made moves the entry to [`CHECKED`].
+/// commit made moves the entry to [`CHECKED`]. Like [`CHECKED`] it is not tied
+/// to the process id: after a `fork`, open the store again.
 static WRITTEN: Mutex<Vec<(u64, u64, Hash)>> = Mutex::new(Vec::new());
 
 /// Entries [`CHECKED`] and [`WRITTEN`] keep.

@@ -7,9 +7,14 @@ src/j1_ci.rs	fs::hard_link(self.0.0.join(format!("{STORE_NAME}.vlog")), stage.jo
 src/j1_ci.rs	fs::OpenOptions::new()	1	Opens the existing store file write-only to flush it (Windows flushes only through a writable handle); never creates a file.
 src/j1_ci.rs	fs::hard_link(tmp.0.join(format!("{STORE_NAME}.vlog")), out).map_err(|_| RefreshError::Publish)?;	1	Links the refreshed store file the engine created (0600) to the output name: the atomic no-overwrite step; a link has its target's mode.
 src/j1_ci.rs	use std::os::unix::fs::symlink;	1	Test only (scratch_tests): plants a symbolic link the scratch copy must refuse.
-src/j1_ci.rs	use std::os::unix::fs::{PermissionsExt, symlink};	1	Test only (land_tests): plants a symbolic link the publish output must refuse.
+src/j1_ci.rs	use std::os::unix::fs::{PermissionsExt, symlink};	2	Test only (land_tests, prepared_tests): plants a symbolic link the publish output and the build directory must refuse.
 src/j1_ci.rs	fs::create_dir_all(&dir).expect("dir");	1	Test only (scratch_tests): the test's own directory.
-src/j1_ci.rs	fs::create_dir(&elsewhere).expect("elsewhere");	1	Test only (scratch_tests): the target a planted symbolic link points to.
+src/j1_ci.rs	fs::create_dir(&elsewhere).expect("elsewhere");	2	Test only (scratch_tests, prepared_tests): the target a planted symbolic link points to.
 src/j1_ci.rs	fs::create_dir(&dir).expect("scratch");	1	Test only (prepared_tests): the test's own directory.
 src/j1_ci.rs	fs::write(&arm.file, &original[..8192]).expect("replace source");	1	Test only (prepared_tests): replaces a source file to simulate a change.
 src/storage/vfs.rs	fs::create_dir_all(&dir).expect("dir");	2	Test only (vfs tests): the directory of each of two tests.
+src/j1_ci.rs	fs::write(&file, b"someone's file").expect("file");	2	Test only (land_tests, prepared_tests): a file someone put at the staging name beforehand.
+src/j1_ci.rs	fs::create_dir(&a_dir).expect("a dir");	2	Test only (land_tests, prepared_tests): a directory someone put at the staging name beforehand.
+src/j1_ci.rs	fs::create_dir(&dir).expect("dir");	1	Test only (prepared_tests): the test's own directory.
+src/frozen/build.rs	use std::os::unix::fs::{PermissionsExt, symlink};	1	Test only (scratch_tests): plants a symbolic link the floor files must refuse.
+src/frozen/build.rs	std::fs::write(&victim, b"someone's file").expect("victim");	1	Test only (scratch_tests): the file the planted links point to.

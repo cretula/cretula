@@ -166,6 +166,29 @@ fn perms_5b_a_writable_open_refuses_a_link_and_narrows_leftovers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// (5), H3: the exclusive lock of a rewrite (`LockedStore::lock`) narrows
+/// what an older store left beside its log, a pending rewrite included,
+/// before it looks at any of it, whatever it then does with them.
+#[cfg(unix)]
+#[test]
+fn perms_5c_a_locked_store_narrows_leftovers_before_it_settles_them() {
+    use cretula::storage::log::LockedStore;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = s0::scratch("p5c");
+    s0::build(&dir, false);
+    let pending = dir.join(format!("{}.rewrite-pending", s0::NAME));
+    fs::write(&pending, b"left by 0.1.0").expect("pending");
+    let vlog = dir.join(format!("{}.vlog", s0::NAME));
+    for p in [&pending, &vlog] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    let locked = LockedStore::lock(OsVfs, &dir, s0::NAME, s0::config());
+    drop(locked);
+    assert_eq!(mode(&pending), 0o600, "the pending rewrite is narrowed");
+    assert_eq!(mode(&vlog), 0o600, "the log is narrowed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// (7) The copies a compare and a refresh make sit beside their store, under
 /// names no one can guess: a directory or a symbolic link put at the old
 /// predictable name stops nothing and is left as it was, two compares of one
