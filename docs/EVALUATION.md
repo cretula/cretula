@@ -72,7 +72,7 @@ Proofs and data structures rely only on hash functions. A quantum computer threa
 
 Signature checks in this repository are tested with the Wycheproof signature vectors. The cryptographic inventory and the software bill of materials are under `docs/security/`.
 
-A field value can be erased while its commitment stays, so the record hash does not change. The record id and the field names are not erased. Whether what remains counts as anonymized is a legal judgment. This library does not make that judgment.
+A field value can be erased while its commitment stays, so the record hash does not change. The table name, the record id, and the field names are not erased, so none of them should hold personal data. Erasure matches whole values only: a value inside a longer string, or stored in another encoding, is not found. In the store file the old bytes are gone only after the purge's whole-file rewrite finishes, and that rewrite does not wipe old disk blocks; see `docs/security/DISK_ENCRYPTION.md`. Backups, Git history, and other copies are the user's responsibility. Whether what remains counts as anonymized is a legal judgment. This library does not make that judgment.
 
 ## An agent build previews and does not write
 
