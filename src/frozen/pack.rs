@@ -1154,8 +1154,9 @@ impl<'a> ProofRef<'a> {
     pub fn fields(&self) -> Result<Vec<ProofField<'a>>> {
         let mut reader = Reader::new(self.bytes);
         let _hash = reader.take(32)?;
-        let count = reader.u32()?;
-        let mut out = Vec::with_capacity(count as usize);
+        let count = reader.u32()? as usize;
+        reader.fits(count, 8 + 16)?;
+        let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let kind = reader.u8()?;
             let _pad = reader.take(3)?;
@@ -1590,6 +1591,7 @@ fn parse_names(file: &[u8], dir: &DirEntry) -> Result<Vec<NameSpan>> {
     if count > MAX_ROWS {
         return Err(Error::Limit { what: "pack names", max: MAX_ROWS as u64 });
     }
+    reader.fits(count, 4)?;
     let mut names = Vec::with_capacity(count);
     for _ in 0..count {
         let len = reader.u32()? as usize;
@@ -1607,6 +1609,7 @@ fn parse_names(file: &[u8], dir: &DirEntry) -> Result<Vec<NameSpan>> {
 fn parse_parts(file: &[u8], dir: &DirEntry) -> Result<Vec<PartRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 8)?;
     let mut parts = Vec::with_capacity(count);
     for _ in 0..count {
         parts.push(PartRec {
@@ -1624,6 +1627,7 @@ fn parse_blocks(file: &[u8], dir: &DirEntry) -> Result<Vec<BlockMeta>> {
     if count > MAX_ROWS {
         return Err(Error::Limit { what: "string blocks", max: MAX_ROWS as u64 });
     }
+    reader.fits(count, 16)?;
     let mut blocks = Vec::with_capacity(count);
     for _ in 0..count {
         let part = reader.u32()?;
@@ -1654,6 +1658,7 @@ fn parse_tables(file: &[u8], dir: &DirEntry, _names: &[NameSpan]) -> Result<Vec<
     }
     let id_blob = reader.u32()? as usize;
     let body_blob = reader.u32()? as usize;
+    reader.fits(table_count, 12)?;
     let mut tables = Vec::with_capacity(table_count);
     for _ in 0..table_count {
         let name = reader.u32()?;
@@ -1661,6 +1666,14 @@ fn parse_tables(file: &[u8], dir: &DirEntry, _names: &[NameSpan]) -> Result<Vec<
         let rows_off = reader.u32()? as usize;
         if row_count > MAX_ROWS {
             return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
+        }
+        let rows_fit = row_count == 0
+            || row_count
+                .checked_mul(24)
+                .and_then(|need| rows_off.checked_add(need))
+                .is_some_and(|end| end <= bytes.len());
+        if !rows_fit {
+            return Err(corrupt("truncated header"));
         }
         let mut rows = Vec::with_capacity(row_count);
         let mut cursor = rows_off;
@@ -1726,6 +1739,7 @@ fn attach_slots(file: &[u8], dir: &DirEntry, mut tables: Vec<TableRec>) -> Resul
     let _count = reader.u32()?;
     for table in &mut tables {
         let capacity = reader.u32()? as usize;
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
@@ -1743,6 +1757,7 @@ fn parse_bundles(
 ) -> Result<Vec<BundleRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut bundles = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1755,11 +1770,13 @@ fn parse_bundles(
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 8)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1774,6 +1791,7 @@ fn parse_bundles(
             if item_count > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(item_count, 12)?;
             let mut items = Vec::with_capacity(item_count);
             for _ in 0..item_count {
                 let table = reader.u32()?;
@@ -1801,6 +1819,7 @@ fn parse_bundles(
 fn parse_letters(file: &[u8], dir: &DirEntry) -> Result<Vec<LetterRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 4 + 676 * 4)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1817,6 +1836,7 @@ fn parse_letters(file: &[u8], dir: &DirEntry) -> Result<Vec<LetterRec>> {
 fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut pools = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1829,11 +1849,13 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 8)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1848,6 +1870,7 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
             if n > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(n, 16)?;
             let mut entries = Vec::with_capacity(n);
             let mut prev = 0u64;
             for _ in 0..n {
@@ -1874,10 +1897,12 @@ fn parse_pools(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<PoolR
 fn parse_tries(file: &[u8], dir: &DirEntry) -> Result<Vec<TrieRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 8)?;
     let mut tries = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
         let node_count = reader.u32()? as usize;
+        reader.fits(node_count, 11 * 4)?;
         let mut nodes = Vec::with_capacity(node_count);
         for _ in 0..node_count {
             let mut child = [EMPTY; 10];
@@ -1895,6 +1920,7 @@ fn parse_tries(file: &[u8], dir: &DirEntry) -> Result<Vec<TrieRec>> {
 fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<GroupRec>> {
     let mut reader = Reader::new(&file[dir.off..dir.off + dir.len]);
     let count = reader.u32()? as usize;
+    reader.fits(count, 12)?;
     let mut groups = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.u32()?;
@@ -1907,11 +1933,13 @@ fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<Grou
                 corrupt("hash table capacity")
             });
         }
+        reader.fits(capacity, 4)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(reader.u32()?);
         }
         check_slots(&slots, key_count)?;
+        reader.fits(key_count, 8)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             let key_len = reader.u32()? as usize;
@@ -1925,6 +1953,7 @@ fn parse_groups(file: &[u8], dir: &DirEntry, max_rows: usize) -> Result<Vec<Grou
             if n > MAX_ROWS {
                 return Err(Error::Limit { what: "pack rows", max: MAX_ROWS as u64 });
             }
+            reader.fits(n, 4)?;
             let mut rows = Vec::with_capacity(n);
             for _ in 0..n {
                 let row = reader.u32()?;
@@ -1948,6 +1977,7 @@ fn parse_proof_index(file: &[u8], dir: &DirEntry, rows: usize) -> Result<Vec<u32
     if count != rows + 1 {
         return Err(corrupt("proof count"));
     }
+    reader.fits(count, 4)?;
     let mut offs = Vec::with_capacity(count);
     for _ in 0..count {
         let rel = reader.u32()? as usize;

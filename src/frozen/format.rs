@@ -305,6 +305,15 @@ impl<'a> Reader<'a> {
         self.data.len().saturating_sub(self.at)
     }
 
+    /// Fails like a short read when `count` items of at least `each` bytes
+    /// cannot fit in the rest, so a caller reserves only what the bytes back.
+    pub(crate) fn fits(&self, count: usize, each: usize) -> Result<()> {
+        match count.checked_mul(each) {
+            Some(need) if need <= self.rest() => Ok(()),
+            _ => Err(corrupt("truncated section")),
+        }
+    }
+
     pub(crate) fn u8(&mut self) -> Result<u8> {
         let byte = *self.data.get(self.at).ok_or(corrupt("truncated section"))?;
         self.at += 1;

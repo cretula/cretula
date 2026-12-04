@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 h4lo-void
-//! A short block cannot make a reader reserve the length it declares.
+//! A short block or section cannot make a reader reserve the length or
+//! count it declares.
 //!
 //! The allocator records the largest single request. Each test holds one
 //! lock for its whole run, so only one test measures at a time.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::panic::catch_unwind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use cretula::Error;
-use cretula::build::{DumpSource, FreezeProfile, build_pack};
+use cretula::build::{
+    BundleKey, BundlePick, BundleSpec, DumpSource, FreezeProfile, GroupSpec, LetterSpec, PoolSpec, TrieSpec,
+    build_pack,
+};
 use cretula::ce::Value;
 use cretula::crc32c::crc32c;
 use cretula::frozen::pack::{Frozen, OpenCheck};
@@ -53,9 +58,20 @@ const LARGE: usize = 64 * 1024;
 const PACK_HEADER: usize = 96;
 const PACK_DIR: usize = 32;
 const PACK_HASH: usize = 32;
+const SEC_PART: u16 = 2;
 const SEC_STRB: u16 = 3;
+const SEC_RECS: u16 = 4;
+const SEC_BNDL: u16 = 6;
+const SEC_LTR2: u16 = 8;
+const SEC_POOL: u16 = 9;
+const SEC_TRIE: u16 = 10;
+const SEC_GRP: u16 = 11;
 const HOT_COMPRESSED: u8 = 3;
 const BLOCK_RAW_MAX: u64 = 1 << 30;
+/// A count far past a small section that a lazy allocator still grants.
+const BIG_COUNT: u32 = 1 << 24;
+/// `MAX_ROWS`, the most tables a pack may declare.
+const MAX_ROWS: u32 = 1_000_000;
 
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
@@ -75,37 +91,131 @@ fn read_u64(buf: &[u8], at: usize) -> usize {
     usize::try_from(u64::from_le_bytes(buf[at..at + 8].try_into().expect("u64"))).expect("usize")
 }
 
-fn hot_compressed_pack() -> Vec<u8> {
+fn field(name: &str, byte: u8, value: Value) -> Field {
+    Field {
+        name: name.to_owned(),
+        nonce: [byte; 16],
+        value,
+    }
+}
+
+fn card(id: &str, byte: u8, cc: &str, digits: &str, bucket: &str, weight: i64) -> Record {
+    Record::Live {
+        id: id.to_owned(),
+        fields: vec![
+            field("title", byte, Value::Str(format!("card {id}"))),
+            field("cc", byte + 1, Value::Str(cc.to_owned())),
+            field("digits", byte + 2, Value::Str(digits.to_owned())),
+            field("bucket", byte + 3, Value::Str(bucket.to_owned())),
+            field("weight", byte + 4, Value::Int(weight)),
+        ],
+    }
+}
+
+fn source() -> DumpSource {
     let mut src = DumpSource::new();
     src.add_dump(Dump {
         table: "cards".to_owned(),
         scope: "main".to_owned(),
-        records: vec![Record::Live {
-            id: "a1".to_owned(),
-            fields: vec![Field {
-                name: "title".to_owned(),
-                nonce: [1; 16],
-                value: Value::Str("hello".to_owned()),
-            }],
-        }],
+        records: vec![card("a1", 10, "tw", "886", "east", 3), card("a2", 20, "us", "1", "west", 1)],
     })
     .expect("dump");
+    src
+}
+
+/// A pack with compressed hot blocks and every optional index section.
+fn shaped_pack() -> Vec<u8> {
     let mut profile = FreezeProfile::default();
     profile.compress_hot = true;
-    build_pack(&src, &profile).expect("pack")
+    profile.bundles = vec![BundleSpec {
+        name: "meal".to_owned(),
+        keys: vec![BundleKey {
+            key: "east".to_owned(),
+            items: vec![BundlePick {
+                table: "cards".to_owned(),
+                id: "a1".to_owned(),
+                field: "title".to_owned(),
+            }],
+        }],
+    }];
+    profile.letters = vec![LetterSpec {
+        name: "cc".to_owned(),
+        table: "cards".to_owned(),
+        field: "cc".to_owned(),
+    }];
+    profile.pools = vec![PoolSpec {
+        name: "draw".to_owned(),
+        table: "cards".to_owned(),
+        key_field: "bucket".to_owned(),
+        weight_field: "weight".to_owned(),
+    }];
+    profile.tries = vec![TrieSpec {
+        name: "nums".to_owned(),
+        table: "cards".to_owned(),
+        field: "digits".to_owned(),
+    }];
+    profile.groups = vec![GroupSpec {
+        name: "by".to_owned(),
+        table: "cards".to_owned(),
+        field: "bucket".to_owned(),
+    }];
+    build_pack(&source(), &profile).expect("pack")
+}
+
+/// Directory entry, offset, and length of the section of `kind`.
+fn section(file: &[u8], kind: u16) -> (usize, usize, usize) {
+    let sections = read_u32(file, 84) as usize;
+    let dir = (0..sections)
+        .map(|index| PACK_HEADER + index * PACK_DIR)
+        .find(|&at| u16::from_le_bytes([file[at], file[at + 1]]) == kind)
+        .unwrap_or_else(|| panic!("no section {kind}"));
+    (dir, read_u64(file, dir + 8), read_u64(file, dir + 16))
+}
+
+/// Repairs the section CRC at `dir` and the pack hash.
+fn reseal(file: &mut [u8], dir: usize) {
+    let off = read_u64(file, dir + 8);
+    let len = read_u64(file, dir + 16);
+    let crc = crc32c(&file[off..off + len]);
+    file[dir + 24..dir + 28].copy_from_slice(&crc.to_le_bytes());
+    let body = file.len() - PACK_HASH;
+    let digest = sha256(&file[..body]);
+    file[body..].copy_from_slice(&digest);
+}
+
+/// Writes `value` at `rel` inside the section of `kind`, then reseals.
+fn with_u32(pack: &[u8], kind: u16, rel: usize, value: u32) -> Vec<u8> {
+    let mut file = pack.to_vec();
+    let (dir, off, len) = section(&file, kind);
+    assert!(rel + 4 <= len, "section {kind} is shorter than {rel} + 4");
+    file[off + rel..off + rel + 4].copy_from_slice(&value.to_le_bytes());
+    reseal(&mut file, dir);
+    file
+}
+
+/// Opening `file` returns an error, does not panic, and makes no large request.
+fn refused_small(file: &[u8], what: &str) {
+    let (got, largest) = largest_during(|| catch_unwind(|| Frozen::from_bytes(file, OpenCheck::Crc).err()));
+    let err = got.unwrap_or_else(|_| panic!("{what}: open panicked"));
+    assert!(err.is_some(), "{what}: damaged pack opened");
+    assert!(largest < LARGE, "{what}: asked for {largest} bytes");
+}
+
+/// Sets the count at `rel` in the section of `kind` to a large value and to
+/// `u32::MAX`; both opens must fail without a large request.
+fn count_is_checked(kind: u16, rel: usize, big: u32, what: &str) {
+    let _serial = serial();
+    let pack = shaped_pack();
+    assert!(Frozen::from_bytes(&pack, OpenCheck::Full).is_ok(), "unpatched pack opens");
+    refused_small(&with_u32(&pack, kind, rel, big), what);
+    refused_small(&with_u32(&pack, kind, rel, u32::MAX), what);
 }
 
 /// Sets the first hot compressed block's stored `raw_len` and its VLZ
-/// header to `raw_len`, then repairs the section CRC and the pack hash.
+/// header to `raw_len`, then reseals.
 fn declare_block_len(pack: &[u8], raw_len: u32) -> Vec<u8> {
     let mut file = pack.to_vec();
-    let sections = read_u32(&file, 84) as usize;
-    let dir = (0..sections)
-        .map(|index| PACK_HEADER + index * PACK_DIR)
-        .find(|&at| u16::from_le_bytes([file[at], file[at + 1]]) == SEC_STRB)
-        .expect("string block section");
-    let off = read_u64(&file, dir + 8);
-    let len = read_u64(&file, dir + 16);
+    let (dir, off, _) = section(&file, SEC_STRB);
     let count = read_u32(&file, off);
     let mut at = off + 4;
     let mut patched = false;
@@ -123,11 +233,7 @@ fn declare_block_len(pack: &[u8], raw_len: u32) -> Vec<u8> {
         at = data + stored_len;
     }
     assert!(patched, "no hot compressed block");
-    let crc = crc32c(&file[off..off + len]);
-    file[dir + 24..dir + 28].copy_from_slice(&crc.to_le_bytes());
-    let body = file.len() - PACK_HASH;
-    let digest = sha256(&file[..body]);
-    file[body..].copy_from_slice(&digest);
+    reseal(&mut file, dir);
     file
 }
 
@@ -154,7 +260,7 @@ fn vlz_valid_block_still_decodes() {
 #[test]
 fn vpk_compressed_block_over_cap_is_refused() {
     let _serial = serial();
-    let pack = hot_compressed_pack();
+    let pack = shaped_pack();
     assert!(Frozen::from_bytes(&pack, OpenCheck::Full).is_ok(), "unpatched pack opens");
     let bad = declare_block_len(&pack, u32::MAX);
     let (got, largest) = largest_during(|| Frozen::from_bytes(&bad, OpenCheck::Crc).err());
@@ -163,4 +269,45 @@ fn vpk_compressed_block_over_cap_is_refused() {
         "huge raw_len: {got:?}"
     );
     assert!(largest < LARGE, "a 4 GiB string block asked for {largest} bytes");
+}
+
+#[test]
+fn parts_count_is_checked() {
+    count_is_checked(SEC_PART, 0, BIG_COUNT, "parts");
+}
+
+#[test]
+fn tables_count_is_checked() {
+    count_is_checked(SEC_RECS, 0, MAX_ROWS, "tables");
+}
+
+#[test]
+fn bundles_count_is_checked() {
+    count_is_checked(SEC_BNDL, 0, BIG_COUNT, "bundles");
+}
+
+#[test]
+fn letters_count_is_checked() {
+    count_is_checked(SEC_LTR2, 0, BIG_COUNT, "letters");
+}
+
+#[test]
+fn pools_count_is_checked() {
+    count_is_checked(SEC_POOL, 0, BIG_COUNT, "pools");
+}
+
+#[test]
+fn tries_count_is_checked() {
+    count_is_checked(SEC_TRIE, 0, BIG_COUNT, "tries");
+}
+
+#[test]
+fn trie_node_count_is_checked() {
+    // count, name, then the first trie's node count
+    count_is_checked(SEC_TRIE, 8, BIG_COUNT, "trie nodes");
+}
+
+#[test]
+fn groups_count_is_checked() {
+    count_is_checked(SEC_GRP, 0, BIG_COUNT, "groups");
 }
