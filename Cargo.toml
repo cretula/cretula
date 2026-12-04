@@ -472,3 +472,8 @@ required-features = ["raw", "admin"]
 name = "replay_reveal_regressions"
 path = "tests/replay_reveal_regressions.rs"
 required-features = ["raw", "admin"]
+
+[[test]]
+name = "robust_parsers"
+path = "tests/robust_parsers.rs"
+required-features = ["raw"]
