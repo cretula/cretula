@@ -2302,8 +2302,10 @@ fn release(c: &Case, claim: &SignedClaim) -> PurgeReceipt<GitPurgeStop> {
 
 /// Mythos C-2: the repository moves after P1 with the new file kept. The
 /// Git resume stays Stale even with the pin restored there, and no other
-/// entry may finish the purge. A release by a maintainer, the claim P1
-/// accepted, or a claim of another purpose is refused with nothing
+/// entry may finish the purge. A release by a maintainer, one that names
+/// the owner but is signed with a key the trust view does not let sign for
+/// the owner, the claim P1 accepted, or a claim of another purpose is
+/// refused with nothing
 /// written; the owner's release finishes the purge once without reading
 /// Git, and the receipt says the Git side was not handled.
 #[test]
@@ -2330,6 +2332,8 @@ fn mythos_c2_a_moved_repository_is_released_by_the_owner_only() {
     drop(git);
     for (claim, what) in [
         (release_by(&c, &binding, "maintainer", "purge", ci_common::MNT), "a maintainer"),
+        // Every field says owner; only the trust view refuses the key.
+        (release_by(&c, &binding, "owner", "purge", ci_common::MNT), "the owner's name on a maintainer key"),
         (claim_of(&c, &gp), "the claim P1 accepted"),
         (release_by(&c, &binding, "owner", "confirm", ci_common::OWN), "another purpose"),
     ] {

@@ -1720,8 +1720,9 @@ fn a_synced_candidate_whose_rename_fails_was_written() {
 }
 
 /// Mythos C-4: `rebuild` leaves the old store file beside the store
-/// (`<name>-backup-<txn>.vlog`), which a purge does not rewrite. The formal
-/// preview names it (names only), and names no other store's file.
+/// (`<name>-backup-<txn>.vlog`, or `.vlog.tmp` when the rebuild was cut
+/// short), which a purge does not rewrite. The formal preview names both
+/// (names only), and names no other store's file or extension.
 #[test]
 fn mythos_c4_the_formal_preview_names_the_engine_copies_beside_the_store() {
     let dir = pf::Dir::new("engine-copies");
@@ -1732,12 +1733,16 @@ fn mythos_c4_the_formal_preview_names_the_engine_copies_beside_the_store() {
     assert!(trash::preview_purge_local(&snap, &req).expect("preview").engine_copies.is_empty(), "none yet");
     drop(snap);
     let copy = format!("{}-backup-7.vlog", pf::NAME);
+    let left = format!("{}-backup-8.vlog.tmp", pf::NAME);
     let vlog = std::fs::read(dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
     std::fs::write(dir.0.join(&copy), &vlog).expect("the copy rebuild publishes");
+    std::fs::write(dir.0.join(&left), &vlog).expect("the copy an interrupted rebuild leaves");
+    std::fs::write(dir.0.join(format!("{}-backup-9.vidx", pf::NAME)), b"not a store copy").expect("another extension");
     std::fs::write(dir.0.join("other-backup-7.vlog"), b"another store").expect("another store's copy");
     let snap = open_os(&at).expect("snapshot");
     let pv = trash::preview_purge_local(&snap, &req).expect("preview");
-    assert_eq!(pv.engine_copies, vec![copy.clone()]);
+    assert_eq!(pv.engine_copies, vec![copy.clone(), left.clone()]);
     assert_eq!(trash::engine_copies(&dir.0, pf::NAME).expect("list"), pv.engine_copies);
-    assert!(dir.holding(pf::SECRET.as_bytes()).contains(&copy), "the copy holds the value the purge erases");
+    let holding = dir.holding(pf::SECRET.as_bytes());
+    assert!(holding.contains(&copy) && holding.contains(&left), "both copies hold the value the purge erases: {holding:?}");
 }
