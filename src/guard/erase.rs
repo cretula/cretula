@@ -37,8 +37,15 @@
 //! still is.
 //!
 //! A value hits when any of its contents does, except a key position: a
-//! string of a system record (table name starting with `_`) that is
-//! exactly a table name or record id equal to a target value; or, in a
+//! string equal to a table name or record id that equals a target value,
+//! at a place a system record's layout fixes for a table name or record
+//! id (a session header's `touched` and `deletes` keys, an adoption's
+//! `table` and `id`, a grant's `tables`, a `version` claim subject's table
+//! and id, a `purge` claim's `targets` keys, and in a report body that
+//! decodes as a report the keys of the `restore-at`, `undelete`, and
+//! `revert-sessions` arguments, the table of each groups, fields, and drift
+//! groups row, a reason object's table and, when that table is a system
+//! table, its target, and each sample's table and id); or, in a
 //! record the engine writes itself (the append-only system tables and
 //! `_reverts`), a map key that is one of the engine's fixed schema keys
 //! (the report's, and those of claim bodies, confirmations, signatures,
@@ -57,7 +64,8 @@
 //! (`_actors`, `_guard`, `_policy`, `_schema`), user-derived text in an
 //! engine record (report dimension values, actors, session scope,
 //! instruction references, claim bodies), and a string read from malformed
-//! bytes still hit.
+//! bytes still hit, also when the same text is a table name or record id
+//! elsewhere.
 //!
 //! # Values the scan cannot finish
 //!
@@ -169,8 +177,9 @@ pub struct ScanCredential {
     pub keep: BTreeSet<Position>,
     /// Salted digests (`"v" || CE(Str)`) of the table names and record ids
     /// equal to a target value: keys are outside the purge and the
-    /// preview lists them, so a string scalar of a system record equal to
-    /// one of them is a key position, not a hit.
+    /// preview lists them, so a string equal to one of them at a place a
+    /// system record's layout fixes for a table name or record id is a key
+    /// position, not a hit (module docs).
     pub keys: BTreeSet<Hash>,
 }
 
@@ -1090,29 +1099,166 @@ impl ScanCredential {
     }
 
     /// Whether string `s` in a record of `table` is a key position: the
-    /// table is a system table and `s` is exactly a recorded key, or the
     /// table is one the engine alone writes and `s` is a map key of its
-    /// fixed schema or a string value that is an engine constant.
-    fn key_position(&self, table: &str, s: ScalarRef<'_>) -> bool {
-        match s {
-            ScalarRef::Key(t) if engine_table(table) && engine_map_key(t) => true,
-            ScalarRef::Str(t) | ScalarRef::Key(t) if table.starts_with('_') && !self.keys.is_empty() => {
-                self.keys.contains(&self.key_digest(t))
+    /// fixed schema. Table names and record ids at their fixed places are
+    /// set to `Null` before the visit ([`ScanCredential::without_keys`]).
+    fn key_position(table: &str, s: ScalarRef<'_>) -> bool {
+        matches!(s, ScalarRef::Key(t) if engine_table(table) && engine_map_key(t))
+    }
+
+    /// `v` set to `Null` when it is exactly a recorded key.
+    fn null_key(&self, v: &mut Value) {
+        if matches!(v, Value::Str(t) if self.keys.contains(&self.key_digest(t))) {
+            *v = Value::Null;
+        }
+    }
+
+    /// [`ScanCredential::null_key`] on items `at` of the list `row`.
+    fn null_row(&self, row: &mut Value, at: &[usize]) {
+        if let Value::List(items) = row {
+            for &i in at {
+                if let Some(x) = items.get_mut(i) {
+                    self.null_key(x);
+                }
             }
-            _ => false,
+        }
+    }
+
+    /// [`ScanCredential::null_row`] on each row of the list `rows`.
+    fn null_rows(&self, rows: &mut Value, at: &[usize]) {
+        if let Value::List(rows) = rows {
+            for row in rows {
+                self.null_row(row, at);
+            }
+        }
+    }
+
+    /// Whether field `f` of `rec` has places that hold a table name or a
+    /// record id ([`ScanCredential::without_keys`]).
+    fn has_key_slots(&self, rec: &Record, f: &Field) -> bool {
+        !self.keys.is_empty()
+            && matches!(
+                (rec.table.as_str(), f.name.as_str()),
+                (SESSIONS_TABLE, "touched" | "deletes") | (ADOPTS_TABLE, "table" | "id") | (GRANTS_TABLE, "tables") | (CLAIMS_TABLE, "subject" | "body")
+            )
+    }
+
+    /// `v`, the value of field `f` of `rec` (its engine codes already set
+    /// to `Null` when it has any), with each place the layout fixes for a
+    /// table name or a record id set to `Null` when it holds exactly a
+    /// recorded key (module docs). Every other string stays.
+    fn without_keys(&self, rec: &Record, f: &Field, mut v: Value) -> Value {
+        if self.keys.is_empty() {
+            return v;
+        }
+        let claim_kind = |k: &str| rec.fields.iter().any(|x| x.name == "kind" && matches!(&x.value, Value::Str(s) if s == k));
+        match (rec.table.as_str(), f.name.as_str()) {
+            (SESSIONS_TABLE, "touched" | "deletes") => self.null_rows(&mut v, &[0, 1]),
+            (ADOPTS_TABLE, "table" | "id") => self.null_key(&mut v),
+            (GRANTS_TABLE, "tables") => self.null_rows_flat(&mut v),
+            (CLAIMS_TABLE, "subject")
+                if matches!(&f.value, Value::List(items) if items.len() == 4 && matches!(items.first(), Some(Value::Str(t)) if t == "version")) =>
+            {
+                self.null_row(&mut v, &[1, 2]);
+            }
+            (CLAIMS_TABLE, "body") if claim_kind("purge") => {
+                if let Value::Map(m) = &mut v {
+                    for (k, x) in m.iter_mut() {
+                        if k == "targets" {
+                            self.null_rows(x, &[0, 1]);
+                        }
+                    }
+                }
+            }
+            (REPORTS_TABLE, "body") => self.report_without_keys(&mut v),
+            _ => {}
+        }
+        v
+    }
+
+    /// [`ScanCredential::null_key`] on each item of the list `v`.
+    fn null_rows_flat(&self, v: &mut Value) {
+        if let Value::List(items) = v {
+            for x in items {
+                self.null_key(x);
+            }
+        }
+    }
+
+    /// The table names and record ids of a decoded report: the keys of the
+    /// `restore-at`, `undelete`, and `revert-sessions` arguments, the table
+    /// of each groups, fields, and drift groups row, and in each reason
+    /// row the object's table (and its target when that table is a system
+    /// table) and each sample's table and id.
+    fn report_without_keys(&self, report: &mut Value) {
+        let Value::Map(entries) = report else { return };
+        for (k, x) in entries.iter_mut() {
+            match (k.as_str(), x) {
+                ("op", Value::Map(m)) => {
+                    for (k, a) in m.iter_mut() {
+                        if k == "args" {
+                            self.args_without_keys(a);
+                        }
+                    }
+                }
+                ("groups" | "fields", rows) => self.null_rows(rows, &[0]),
+                ("drift", Value::Map(m)) => {
+                    for (k, g) in m.iter_mut() {
+                        if k == "groups" {
+                            self.null_rows(g, &[0]);
+                        }
+                    }
+                }
+                ("reasons", Value::List(rows)) => {
+                    for row in rows {
+                        let Value::List(items) = row else { continue };
+                        if let Some(Value::List(obj)) = items.get_mut(2)
+                            && let [table, _, target] = obj.as_mut_slice()
+                        {
+                            let system = matches!(table, Value::Str(t) if t.starts_with('_'));
+                            self.null_key(table);
+                            if system {
+                                self.null_key(target);
+                            }
+                        }
+                        if let Some(samples) = items.get_mut(7) {
+                            self.null_rows(samples, &[0, 1]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The keys of the report `op.args` of `restore-at`
+    /// (`[at, [[table, id]]]`), `revert-sessions` (`[1, sessions, [[table,
+    /// id]], last]`), and `undelete` (`[[table, id, version]]`).
+    fn args_without_keys(&self, args: &mut Value) {
+        let Value::List(items) = args else { return };
+        match items.as_mut_slice() {
+            [Value::Int(_), rows] | [Value::Int(_), Value::List(_), rows, Value::Bool(_)] => self.null_rows(rows, &[0, 1]),
+            rows if rows.iter().all(|r| matches!(r, Value::List(_))) => {
+                for row in rows {
+                    self.null_row(row, &[0, 1]);
+                }
+            }
+            _ => {}
         }
     }
 
     /// Whether field `f` of `rec` hits. The engine-filled
-    /// code positions of the field ([`without_engine_codes`]) are key
-    /// positions; a report body is still compared whole as bytes.
+    /// code positions of the field ([`without_engine_codes`]) and its
+    /// table names and record ids equal to a recorded key
+    /// ([`ScanCredential::without_keys`]) are key positions; a report body
+    /// is still compared whole as bytes.
     fn field_hits(&self, rec: &Record, f: &Field) -> Result<bool> {
         let mut hit = self.hits_nonce(&f.nonce);
         if hit {
             return Ok(true);
         }
         let mut visit = |s: ScalarRef<'_>| -> Result<bool> {
-            if !hit && !self.key_position(&rec.table, s) && self.matches_scalar(s)? {
+            if !hit && !Self::key_position(&rec.table, s) && self.matches_scalar(s)? {
                 hit = true;
             }
             Ok(hit)
@@ -1123,19 +1269,21 @@ impl ScanCredential {
                 if let Ok(s) = std::str::from_utf8(b) {
                     visit(ScalarRef::Str(s))?;
                 }
-                visit_scalars(&stripped, 1, &mut visit)?;
+                visit_scalars(&self.without_keys(rec, f, stripped), 1, &mut visit)?;
             }
-            (Some(stripped), _) => visit_scalars(&stripped, 0, &mut visit)?,
+            (Some(stripped), _) => visit_scalars(&self.without_keys(rec, f, stripped), 0, &mut visit)?,
+            (None, v) if self.has_key_slots(rec, f) => visit_scalars(&self.without_keys(rec, f, v.clone()), 0, &mut visit)?,
             (None, v) => visit_scalars(v, 0, &mut visit)?,
         }
         Ok(hit)
     }
 
     /// The fields of `rec` whose value or nonce hits, in record order. A
-    /// string of a system record that is exactly a recorded key, and a
-    /// fixed schema map key or engine constant value of a record the
-    /// engine alone writes, are key positions and do not hit; the same
-    /// text in a user record is a data value and does.
+    /// recorded key at a place a system record's layout fixes for a table
+    /// name or record id, and a fixed schema map key or engine constant
+    /// value of a record the engine alone writes, are key positions and do
+    /// not hit; the same text in any other place, or in a user record, is
+    /// a data value and does.
     ///
     /// # Errors
     ///

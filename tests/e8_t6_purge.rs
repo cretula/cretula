@@ -2208,3 +2208,143 @@ fn mythos_c6_a_damaged_p1_slot_is_not_undone_in_silence() {
         Ok(b) => panic!("opened at txn {} with P1 at txn {txn}", b.snapshot().expect("s").head().txn),
     }
 }
+
+// ---------------------------------------------------------------- key positions only at their places (0.2 attack round, purge A)
+
+const ATK_V: &str = "zq-atk-person-77";
+
+fn atk_report_by(actor: &str, n: u8) -> Vec<u8> {
+    let r = Report::new(Op::plain(OpKind::Work, Entry::Commit), h(n), actor, "test:ana", PolicyRoots::default(), h(0x32), h(0x33), h(0x34));
+    guard::encode_report(&r).expect("report")
+}
+
+fn atk_report_actor(r: &dyn BackendRead, v: &Hash) -> String {
+    let o = r.object(v).expect("o").expect("stored");
+    assert_eq!(o.repr, Repr::Full, "the report row is stored in full");
+    let rec = Record::decode(&o.bytes).expect("rec");
+    guard::decode_report(&systables::Report::from_record(&rec).expect("row").body).expect("body").actor
+}
+
+/// A record id equal to the target value (any user table) does not turn
+/// an equal data value of a system record into a key position: the report
+/// row whose actor is the target is a hit, listed by the preview, and P1
+/// refuses; the row keeps its actor because nothing was written.
+#[test]
+fn key_id_equal_to_the_target_does_not_hide_a_report_actor() {
+    for with_key in [false, true] {
+        let mut b = mem();
+        let x = t("x", ATK_V, "alpha");
+        let w = t("w", "w-public", "beta");
+        let rep = report_row(atk_report_by(ATK_V, 0x61), "atk");
+        let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+        let mut edits: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", rep.id.as_str(), Some(&rep))];
+        if with_key {
+            edits.push(("people", ATK_V, Some(&k)));
+        }
+        write(&mut b, "S", &edits, &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(
+            pv.hits.iter().any(|p| p.table == "_reports" && p.id == rep.id && p.field == "body"),
+            "with_key={with_key}: the report actor is a hit: {:?}",
+            pv.hits
+        );
+        assert_eq!(
+            pv.unerasable.iter().any(|u| matches!(u, Unerasable::Key { table, id } if table == "people" && id == ATK_V)),
+            with_key,
+            "{:?}",
+            pv.unerasable
+        );
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(!done(&out), "with_key={with_key}: P1 refuses: {out:?}");
+        let s = b.snapshot().expect("s");
+        assert_eq!(repr(&*s, &x.hash().expect("h")), Some(Repr::Full), "nothing was masked");
+        assert_eq!(atk_report_actor(&*s, &rep.hash().expect("h")), ATK_V);
+    }
+}
+
+/// The same in the write gate while the rewrite waits: a new `_reports`
+/// row whose actor is the target is `purge-target-reintroduced`, with or
+/// without a record id equal to the target.
+#[test]
+fn key_id_equal_to_the_target_does_not_open_the_write_gate() {
+    for with_key in [false, true] {
+        let vfs = MemVfs::new();
+        let mut b = log_create(&vfs);
+        let x = t("x", ATK_V, "alpha");
+        let w = t("w", "w-public", "beta");
+        let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+        let mut edits: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w))];
+        if with_key {
+            edits.push(("people", ATK_V, Some(&k)));
+        }
+        write(&mut b, "S", &edits, &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+        let o = PurgeOptions {
+            fail_at: Some(&stop),
+            ..opts()
+        };
+        let out = purge(&mut b, &req, &j, &o);
+        assert!(matches!(out, Ok(PurgeOutcome::MaskedPendingRewrite { .. })), "{out:?}");
+        let back = report_row(atk_report_by(ATK_V, 0x62), "atk-back");
+        let gate = {
+            let s = b.snapshot().expect("s");
+            trash::erase_gate(&*s, std::slice::from_ref(&back), None)
+        };
+        assert!(what(&gate).starts_with("purge-target-reintroduced"), "with_key={with_key}: {gate:?}");
+        let resumed = trash::purge_resume(&mut b, &opts());
+        assert!(done(&resumed), "with_key={with_key}: {resumed:?}");
+    }
+}
+
+/// A recorded key is a key position only at a place the layout fixes for
+/// a table name or record id: a session header's `touched` key and an
+/// adoption's `id` equal to the key are not hits; the same header's
+/// `scope` equal to it is.
+#[test]
+fn key_positions_are_the_fixed_key_places_only() {
+    let mut b = mem();
+    let x = t("x", ATK_V, "alpha");
+    let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+    let mut hd = headers::header("atk-scope");
+    hd.scope = Some(ATK_V.to_owned());
+    hd.touched = vec![("people".to_owned(), ATK_V.to_owned())];
+    let hd = sys(&hd, "atk-scope");
+    let adopt = sys(
+        &systables::Adopt {
+            from: h(0x41),
+            kind: systables::AdoptKind::Write,
+            table: "people".to_owned(),
+            id: ATK_V.to_owned(),
+            field: None,
+            to: h(0x42),
+            by: h(0x43),
+            reason: None,
+            supersedes: None,
+        },
+        "atk",
+    );
+    write(
+        &mut b,
+        "S",
+        &[
+            ("t", "x", Some(&x)),
+            ("people", ATK_V, Some(&k)),
+            ("_sessions", hd.id.as_str(), Some(&hd)),
+            ("_adopts", adopt.id.as_str(), Some(&adopt)),
+        ],
+        &["S", "T"],
+        None,
+    );
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let hits: BTreeSet<(String, String, String)> = pv.hits.iter().map(|p| (p.table.clone(), p.id.clone(), p.field.clone())).collect();
+    let at = |table: &str, id: &str, field: &str| hits.contains(&(table.to_owned(), id.to_owned(), field.to_owned()));
+    assert!(at("_sessions", &hd.id, "scope"), "the scope is a data value: {hits:?}");
+    assert!(!at("_sessions", &hd.id, "touched"), "the touched key is a key position: {hits:?}");
+    assert!(!hits.iter().any(|(t, _, _)| t == "_adopts"), "the adoption's table and id are key positions: {hits:?}");
+}

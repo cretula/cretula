@@ -1626,8 +1626,9 @@ fn entry_hits(cred: &ScanCredential, p: &replay::Pending) -> bool {
 ///
 /// A first pass records in `cred` every table name and record id equal to
 /// a target value (listed as [`Unerasable::Key`]); the second pass counts
-/// hits, where a string of a system record equal to such a key is a key
-/// position, not a hit. A field the scan cannot finish within its work
+/// hits, where such a key at a place a system record's layout fixes for a
+/// table name or record id is a key position, not a hit (the same text in
+/// a data value of a system record still hits). A field the scan cannot finish within its work
 /// budget cannot be proven clean: it is a hit too, also listed in
 /// `unproven`.
 fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -> Result<Found> {
