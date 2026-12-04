@@ -81,7 +81,7 @@ A program that should read, preview, and judge, and should not write, depends on
 
 ```toml
 [dependencies]
-cretula = { version = "0.1", default-features = false, features = ["agent"] }
+cretula = { version = "0.2", default-features = false, features = ["agent"] }
 ```
 
 That build can preview and judge. It has no write entry: the compiler removes that entry. The separate `agent_check` crate checks this from outside (`cd agent_check`, then `cargo test --release --doc`). The example above does not show that split, because a preview takes a store and the default build used by the example still has the write entry.

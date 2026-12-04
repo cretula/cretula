@@ -44,7 +44,7 @@ Every record, table, and version hashes into one root. Hand someone that root an
 
 ## Status
 
-Version 0.1.0, under development. Until 1.0 the byte formats and the public API may change between releases. Do not rely on it for data you cannot regenerate.
+Version 0.2.0, under development. Until 1.0 the byte formats and the public API may change between releases. Do not rely on it for data you cannot regenerate.
 
 The crate also ships one small binary, `cretula-verify`, an offline checker for a single member file, proof, slice, or recompute container. It does not open a database, run Git, or use the network. `cretula-verify pack` can check a formal data pack offline; the trust material and the minimum anchor have to be obtained separately.
 
@@ -52,7 +52,7 @@ The crate also ships one small binary, `cretula-verify`, an offline checker for 
 
 ```toml
 [dependencies]
-cretula = "0.1"
+cretula = "0.2"
 ```
 
 Build a table, take its root, prove one record, and check the proof with nothing but the root:
@@ -221,7 +221,7 @@ A program that should read, preview, and judge, but never write, depends on the 
 
 ```toml
 [dependencies]
-cretula = { version = "0.1", default-features = false, features = ["agent"] }
+cretula = { version = "0.2", default-features = false, features = ["agent"] }
 ```
 
 ## Build

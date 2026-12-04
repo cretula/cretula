@@ -8,7 +8,7 @@ CycloneDX 1.6 files are produced by the scripts when a package is built.
 |---|---|
 | Component | cretula |
 | Kind | Rust library |
-| Version | the `version` field in `Cargo.toml` (0.1.0 in this tree) |
+| Version | the `version` field in `Cargo.toml` (0.2.0 in this tree) |
 | Cargo dependencies | none |
 | Optional runtime component | `git`, invoked by the program, not linked |
 | Package hash | SHA-256 of the `.crate` file, written by `sh scripts/sbom.sh <file.crate>` |

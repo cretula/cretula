@@ -44,7 +44,7 @@
 
 ## 目前狀態
 
-版本 0.1.0，開發中。1.0 之前，位元組格式與公開 API 在版本之間可能變動。請不要用在無法重新產生的資料上。
+版本 0.2.0，開發中。1.0 之前，位元組格式與公開 API 在版本之間可能變動。請不要用在無法重新產生的資料上。
 
 本 crate 另附一支小工具 `cretula-verify`，離線檢查單一成員檔、證明、切片或重算容器。它不開資料庫、不呼叫 Git、不連網路。`cretula-verify pack` 已能離線檢查正式資料包；信任材料與最低錨要另外取得。
 
@@ -52,7 +52,7 @@
 
 ```toml
 [dependencies]
-cretula = "0.1"
+cretula = "0.2"
 ```
 
 建一張表、取得它的根、證明其中一筆紀錄，再只憑這個根檢查證明：
@@ -221,7 +221,7 @@ text ~ "clay seal" as of time 2026-11-30T00:00:00Z
 
 ```toml
 [dependencies]
-cretula = { version = "0.1", default-features = false, features = ["agent"] }
+cretula = { version = "0.2", default-features = false, features = ["agent"] }
 ```
 
 ## 建置

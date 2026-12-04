@@ -1,7 +1,5 @@
 # Roadmap to 1.0
 
-> **Draft — wording subject to maintainer approval**
-
 Advancement toward `cretula` `1.0` is governed strictly by technical, verification, and operational readiness conditions rather than calendar schedules. No release or format freeze occurs until every gate listed for that stage is satisfied.
 
 Until Verification Format 1 is frozen in `0.5` and Storage Format 1 and the public API are frozen in `1.0-rc`, wire/on-disk byte layouts and Rust/CLI interfaces may change between releases. Pre-freeze releases are for evaluation and development only and must not hold the sole copy of irreplaceable data. Statements in this document describe current engineering policy and release gates, not contractual warranties, support-duration commitments, or regulatory compliance claims.
@@ -10,7 +8,7 @@ Verification Format 1 will not be frozen before this crate can verify a post-qua
 
 ## 1. Planned Version Trajectory
 
-- **`0.2` — Security facts, release signing, and whole-pack offline verification:** Planned to publish baseline security documentation (threat model, cryptographic inventory, key management, verification guide, and machine-readable software/cryptography bills of materials), sign release artifacts with hardware-backed keys for offline verification, and add offline verification for complete frozen packs (`cretula-verify pack`) using separately supplied trust material and minimum anchors.
+- **`0.2` — Security facts, release signing, and whole-pack offline verification (this release):** Publishes the baseline security documentation (threat model, cryptographic inventory, key management, verification guide, and machine-readable software/cryptography bills of materials). The maintainer signs the release file list before publication. Adds offline verification for complete frozen packs (`cretula-verify pack`) using separately supplied trust material and a minimum anchor.
 - **`0.3` — Pre-freeze format foundations:** Planned to define all v2 verification format extension mechanisms—algorithm registry codes, canonical identifier rules, mandatory minimum anchors, explicit object size bounds, encryption framing reservations, and non-SSHSIG authorization framing—while keeping v1 as the default writer output until the format freeze.
 - **`0.4` — Post-quantum signature verification:** Planned to implement signature verification for two composite classical/post-quantum key types (Ed25519 + ML-DSA-44 as defined by OpenSSH, and RSA-4096 + SLH-DSA for trust-root and release roles), cross-checked against standard primitive, composite, and framing test vectors and an independent reference implementation while remaining pre-freeze.
 - **`0.5` — Verification Format 1 freeze:** Planned to freeze Verification Format 1 (`VERIFY_FORMAT_1.md`), switch default writer output to the frozen format, and publish formal verification compatibility commitments once all `V1`–`V14` freeze gates pass.

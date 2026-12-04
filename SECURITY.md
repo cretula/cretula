@@ -4,9 +4,10 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | No |
 
-Only the latest release of the latest 0.x minor receives security fixes. 0.1.x is that line today. When a newer 0.x minor is released, this table is updated and the older minor is no longer supported.
+Only the latest release of the latest 0.x minor receives security fixes. 0.2.x is that line today. When a newer 0.x minor is released, this table is updated and the older minor is no longer supported.
 
 "Supported versions" means the rows of this table.
 
