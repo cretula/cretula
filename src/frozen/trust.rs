@@ -172,7 +172,11 @@ impl Judgment {
 
 /// Verifies `trust` and judges `device.path` under the new anchor.
 ///
-/// Path signatures are checked before [`position_status`]. The first seal's
+/// The path's seals must be well-formed release seals before the trust file
+/// is opened. The signature of each one whose key the anchor chain ever
+/// named as a release key is checked after the file's [`position_status`]
+/// and before anything is returned; a seal by any other key voids the path
+/// from it on whatever its signature says, and is not checked. The first seal's
 /// id must equal [`Device::builtin_seal_id`]. The anchor is verified with
 /// the caller's anchor floor and an empty release floor; that result is not
 /// adopted. The release floor then stays, clears, or becomes `last_good`
@@ -187,8 +191,18 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
     if device.path.is_empty() {
         return Err(TrustFault::pack("pack-path-empty"));
     }
+    if device.path.iter().any(|seal| seal.scope != Scope::Release || seal.check().is_err()) {
+        return Err(TrustFault::pack("pack-path-signature"));
+    }
+    let (bundle, kept) = open_for(trust, genesis, device.floor, device.path)?;
+    // A seal whose key the anchor chain never named as a release key breaks
+    // the cut rules, so `position_status` voids the path from it on: neither
+    // it nor a later seal is kept or vouches for an earlier one. Its
+    // signature is not checked, as in the trust file (ATK-2), so a stored
+    // path of such seals costs no signature check each.
+    let view = bundle.view();
     for seal in device.path {
-        if seal.scope != Scope::Release || seal.check().is_err() || seal.verify_sig().is_err() {
+        if view.ever_role(seal.sig.key()) == Some(Role::Release) && seal.verify_sig().is_err() {
             return Err(TrustFault::pack("pack-path-signature"));
         }
     }
@@ -197,7 +211,6 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
     if first_id != *device.builtin_seal_id {
         return Err(TrustFault::pack("pack-not-builtin"));
     }
-    let (bundle, kept) = open_for(trust, genesis, device.floor, device.path)?;
     Ok(Judgment {
         bundle,
         kept,

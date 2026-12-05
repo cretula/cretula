@@ -21,7 +21,9 @@
 //! `recomputed` prints an exact level only when the container rebuilds the
 //! caller's root under the caller's anchor and the engine finds no timed
 //! confirmation and no missing first-seen evidence. Anything else exits `3`
-//! without a level.
+//! without a level. It does not know erasure holds: a held version still in
+//! the slice is graded as an ordinary row, so the level can differ from the
+//! engine's (planned for 0.3).
 //!
 //! No command has a time judgement, so none takes `--as-of-ms`; passing it
 //! is a usage error.
@@ -34,7 +36,12 @@
 //! from the publisher apart from the pack; when they come from the same
 //! place as the pack, a pass only says the pack agrees with that place.
 //! `--min-anchor 0:<genesis id>` pins the genesis only and prints
-//! `pin: genesis-only`. Compare the printed `anchor-head`,
+//! `pin: genesis-only`. That trusts every key that was ever an owner key on
+//! the chain: one of them can fork the chain from the statement where it
+//! was an owner and name new keys for every role, and a revocation only
+//! binds a check whose minimum anchor is at or above the statement that
+//! made it. Keep the `anchor-head` an accepted check prints and pass it as
+//! the next `--min-anchor`. Compare the printed `anchor-head`,
 //! `release-seal-id`, and `pack-hash` (not the seq alone: two seals can
 //! share one) with what the publisher announces now: an offline check
 //! knows only the revocations in the trust bundle it was given. `accepted`
@@ -82,6 +89,7 @@ fn main() -> ExitCode {
                 "member and proof also take --version <64 hex> --level <u8> --table <name> --id <id>"
             );
             eprintln!("slice also takes --tree db|level:<u8>");
+            eprintln!("member, proof, and slice check no signature: their trust is claim-consistent only");
             eprintln!(
                 "usage: cretula-verify recomputed --root <64 hex> --anchor <64 hex> --table <name> --id <id> <file>"
             );

@@ -219,6 +219,10 @@ pub(crate) const WORK_RATIO: u64 = 64;
 /// Largest `REQM` payload decoded, in bytes. It is checked before the
 /// profile is decoded; a real profile is a few KiB.
 pub(crate) const REQM_MAX: u64 = 1 << 20;
+/// Longest entry of the `NAME` section a reader takes (a field name, a map
+/// key, a partition or index name). Writers keep each to 255 bytes, field
+/// names by the record rules.
+pub(crate) const READ_NAME_MAX: usize = 1024;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }

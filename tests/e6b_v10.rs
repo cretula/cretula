@@ -1156,6 +1156,32 @@ fn bad_signature_is_refused() {
     let _ = dev;
 }
 
+/// Mythos final A, FA-4 (ATK-2 on the device path): a stored path seal by a
+/// key the anchor chain never named as a release key voids the path from it
+/// on whatever its signature says, so its signature is not checked. A bad
+/// one is judged as a voided path that keeps the built-in seal, not refused
+/// as `pack-path-signature`; a bad signature by a release key still is.
+#[test]
+fn a_stranger_seal_on_the_stored_path_is_voided_without_a_signature_check() {
+    const STRANGER: u8 = 0x99;
+    let anchor = a0();
+    let r1 = builtin_seal();
+    let floor = TrustFloor { anchor: None, release: None };
+    let trust = trust_for(std::slice::from_ref(&anchor), std::slice::from_ref(&r1), &floor);
+    let judge_path = |second: Seal| {
+        let path = [r1.clone(), second];
+        trust::judge(&trust, &aid(&anchor), &trust::Device { builtin_seal_id: &sid(&r1), path: &path, floor: &floor, backup: None })
+    };
+    let mut stranger = release_seal(STRANGER, 2, Some(sid(&r1)), Hash([0xcd; 32]));
+    stranger.sig = Sig::ed25519(public_key(&seed(STRANGER)), [0x11; 64]);
+    let got = judge_path(stranger).unwrap_or_else(|err| panic!("a stranger's seal was signature-checked: {}", err.code()));
+    assert_eq!(got.kept(), 1, "the path is voided from the stranger's seal");
+    let mut forged = release_seal(REL, 2, Some(sid(&r1)), Hash([0xcd; 32]));
+    forged.sig = Sig::ed25519(public_key(&seed(REL)), [0x11; 64]);
+    let err = judge_path(forged).err().map(|err| err.code());
+    assert_eq!(err, Some("pack-path-signature"));
+}
+
 #[test]
 fn truncated_formal_pack_and_trust_are_refused() {
     let anchor = a0();

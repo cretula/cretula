@@ -28,7 +28,12 @@
 //!    release key no longer vouches for a pack, as on a device), and the
 //!    Snapshot key is a current owner or maintainer key there. A bundle whose
 //!    release chain a cut voids, or that forks at a withdrawn seq, is
-//!    refused whole. Only then are the self-test and the `REQM` and `SLCW`
+//!    refused whole; but when the newest anchor holds any cut below that
+//!    seq (a routine release-key rotation leaves one), another seal at the
+//!    withdrawn seq is not refused for the withdrawal, so the current
+//!    release key can sign the withdrawn body again and pass. A release key
+//!    in doubt must be revoked, not only its release withdrawn; narrowing
+//!    that exemption is planned for 0.3. Only then are the self-test and the `REQM` and `SLCW`
 //!    sections decoded (each length against its cap first; `REQM` bound to
 //!    the header profile hash): the heavy parsing runs on a body the trusted
 //!    release key signed.

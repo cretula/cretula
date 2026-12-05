@@ -427,6 +427,28 @@ fn vector_leak_and_recover() {
     assert_eq!(seq, 3);
 }
 
+/// Mythos final A, FA-3: the vectors the Python reference gained for the
+/// withdrawal pin (A-3, with its 0.2 exemption below a cut) and for a
+/// stranger's seal (ATK-2) are judged the same way here.
+#[test]
+fn vector_withdrawal_and_stranger_rules_match_the_reference() {
+    let all = vectors();
+    let genesis = genesis_of(&all);
+    let wire = |name: &str| hex_field(case(&all, name), "wire_hex");
+    assert!(open_trust_bundle(&wire("release_by_unknown_key_signature_not_checked"), &genesis, &NONE).is_err());
+    let err = open_trust_bundle(&wire("twin_of_withdrawn_release_forks_the_chain"), &genesis, &NONE).expect_err("a twin");
+    assert_eq!(err.fault.code(), "trust-withdrawn-mismatch");
+    assert!(open_trust_bundle(&wire("withdrawn_twin_past_a_lower_cut_is_left_to_the_cut_rules"), &genesis, &NONE).is_ok());
+    let text = case(&all, "withdrawn_body_signed_again_later");
+    let trust = hex_field(text, "wire_hex");
+    let endpoint = hex_field(text, "endpoint_hex");
+    let path = seals(&trust);
+    let builtin = path[0].id().expect("r1");
+    let got = judge(&trust, &genesis, &device(&builtin, &path[..1], &NONE)).expect("judged");
+    let err = admit_release(&got, &path[..1], &endpoint, 1).expect_err("the withdrawn body again");
+    assert_eq!(code_of(err), "release-withdrawn");
+}
+
 #[test]
 fn device_path_checks_the_cut() {
     let (got, path, _) = leak_setup();

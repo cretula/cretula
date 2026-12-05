@@ -467,8 +467,15 @@ fn first_seal_pinned(view: &AnchorView, seals: &[Seal], ids: &[Hash]) -> bool {
 /// second seal at that seq (the same body signed again by the release key)
 /// is not on the list and would pass where the first is refused. So the list
 /// pins the chain at each listed seq, as a cut does: the chain's seal there
-/// must be one the list names. Past a cut on a revoked key the chain may
-/// fork for the cut's reasons, and the cut rules judge it, not this one.
+/// must be one the list names. A listed seq with any cut below it is
+/// skipped: past a cut on a revoked key the chain may fork for the cut's
+/// reasons, and the cut rules judge it, not this one. Those rules only
+/// limit the revoked key's own seals and the seal at the cut's seq, so a
+/// fork above the cut signed by the current release key passes: once a
+/// rotation has left a cut, a withdrawal no longer stops that key signing
+/// the withdrawn body again at the same seq (Mythos final A, FA-1;
+/// `tests/verify_pack_binding.rs` pins it). Skipping only for a cut that
+/// came after the withdrawal was listed is planned for 0.3.
 /// `ids[i]` is the id of the seal with `seq` `i + 1`.
 fn withdrawn_fork(view: &AnchorView, ids: &[Hash]) -> Option<usize> {
     let listed = view.withdrawn();
@@ -531,6 +538,10 @@ impl VerifiedBundle {
     /// Whether a seal of this release chain that the newest anchor lists as
     /// withdrawn seals the body `root`. A withdrawal names one seal; the same
     /// body signed again under another `seq` is the same withdrawn release.
+    /// Only listed seals on this chain count: where a cut below the listed
+    /// `seq` lets another seal stand there (`withdrawn_fork`), the listed
+    /// seal is off the chain and the body signed again later is not found
+    /// (Mythos final A, FA-1; planned for 0.3).
     /// `release_floor` is not a listing: an unchanged body may ship again
     /// above a raised floor.
     #[must_use]
