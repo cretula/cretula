@@ -22,13 +22,26 @@ Real mode:
      (VERIFYING.md, "What is signed"; scripts/release_manifest.sh). Anything
      else stops the script.
   3. Shows the version, commit, ci run, every artifact with its hash and
-     the number of files. The list came from the AI account, so the owner
-     checks it against GitHub, not against this screen: he types the first
-     8 and the last 8 characters of the list's SHA-256 as the summary of
-     the release-candidate run on GitHub shows them, before this screen has
-     shown that hash. A different value stops the script (exit 2). Then he
-     compares the commit and the ci run with the same summary; Enter
-     continues.
+     the number of files. The list came from the AI account, so it is
+     checked against GitHub, not against this screen. The script asks
+     api.github.com (anonymous GET requests only) whether
+       - the commit is on main of cretula/cretula (compare main...<commit>
+         says identical or behind), and
+       - the newest cretula/release-list status on that commit was made by
+         GitHub Actions (github-actions[bot], id 41898282), says success,
+         and its description is exactly
+         "release-v<version>.txt sha256=<SHA-256 of this list> ci-run=<id>".
+     The release-candidate workflow writes that status after it built the
+     list; a token with only the Contents permission cannot write one (that
+     takes Commit statuses). If GitHub says the commit is not on main, or
+     the status differs or was made by anyone else, the script stops (exit
+     2). If main has newer commits, the owner types y to go on. If GitHub
+     cannot be asked (no network, rate limit, any other answer) or has no
+     such status, the screen says why and offers the manual check: the
+     owner types the first 8 and the last 8 characters of the list's
+     SHA-256 as the summary of the release-candidate run shows them (a
+     different value stops the script, exit 2), then compares the commit
+     and the ci run with the same summary; Enter continues.
   4. Only then asks for the token to be inserted (Enter when done), finds
      the one inserted token by its serial number and picks that
      token's release key from release-key.conf. No parameter chooses a key;
@@ -51,21 +64,25 @@ Real mode:
 
 Pinning the release key guards against mistakes, not against an edited
 script or key file. What protects the signing is the separate account that
-runs no AI, the folder permissions, and the reviewed hashes that run.ps1
-checks before every run.
+runs no AI, the folder permissions, and the hashes in bin\reviewed.sha256
+that run.ps1 checks before every run. run.ps1 takes this file from main
+(ops/signer in cretula/cretula), so whoever can change main can change it.
 
 -Rehearsal: the same steps with a throwaway Ed25519 key made in %TEMP% and
 the built-in `ssh-keygen -Y sign`; the token is never touched. The manifest
 is the one in -RehearsalInbox (or C:\cretula-sign\inbox\) when there is one,
-otherwise a built-in sample. With no GitHub page to read, a rehearsal shows
-the 8 + 8 characters to type; ended input (no console) skips that question.
+otherwise a built-in sample. A list from the inbox is checked against GitHub
+and the result is shown; nothing stops on it. With no GitHub page to read, a
+rehearsal then shows the 8 + 8 characters to type; ended input (no console)
+skips that question.
 A rehearsal only reports whether another session is open; it never looks
 for a token. -RehearsalWrongSigner signs with a second
 throwaway key to show that the pinned-key check stops the script. A
 rehearsal also reports whether bin\release-key.conf is present and well
 formed, without needing it.
 
-Exit codes: 0 signed and checked; 2 manifest refused; 3 signature not made
+Exit codes: 0 signed and checked; 2 manifest refused (its format, GitHub,
+or the 8 + 8 characters); 3 signature not made
 by the pinned key; 1 anything else (cancelled, token, PIN, tools, setup).
 #>
 
@@ -87,6 +104,11 @@ $Pkcs11Module = 'C:\Windows\System32\eTPKCS11.dll'
 $SshKeygen = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
 $MaxManifestBytes = 4MB
 $MaxConfBytes = 64KB
+$ApiBase = 'https://api.github.com'
+$Repo = 'cretula/cretula'
+$StatusContext = 'cretula/release-list'
+$ActionsBotLogin = 'github-actions[bot]'
+$ActionsBotId = 41898282
 
 # bin\release-key.conf: the release key of each token, written by the owner
 # in the signing account. ASCII, one key=value per line, blank lines and
@@ -503,6 +525,118 @@ function Test-PinnedSignature([string]$messagePath, [string]$sigPath, [string]$p
     return $null
 }
 
+# ---------------------------------------------------------------- GitHub
+
+# One anonymous GET to api.github.com: @{ Status = <HTTP status, 0 when
+# there was no answer>; Body = <parsed JSON or $null>; Error = <text> }.
+# Never throws.
+function Invoke-GitHubGet([string]$path) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $headers = @{ 'Accept' = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+        $body = Invoke-RestMethod -Method Get -Uri ($ApiBase + $path) -Headers $headers -UserAgent 'cretula-signer' -TimeoutSec 30 -UseBasicParsing
+        return @{ Status = 200; Body = $body; Error = '' }
+    } catch [Net.WebException] {
+        $code = 0
+        if ($null -ne $_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        return @{ Status = $code; Body = $null; Error = $_.Exception.Message }
+    } catch {
+        return @{ Status = 0; Body = $null; Error = $_.Exception.Message }
+    }
+}
+
+# A property of a parsed JSON object, or $null (strict mode throws on a
+# missing property).
+function Get-Prop($obj, [string]$name) {
+    if ($null -eq $obj -or $obj -isnot [Management.Automation.PSCustomObject]) { return $null }
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+# Text from GitHub, safe to print: printable ASCII only, at most 200 characters.
+function Get-Printable($value) {
+    $s = [regex]::Replace([string]$value, '[^\x20-\x7e]', '?')
+    if ($s.Length -gt 200) { $s = $s.Substring(0, 200) + '...' }
+    return $s
+}
+
+# Why a request that did not answer 200 gives no verdict.
+function Get-GitHubWhy($r, [string]$what) {
+    if ($r.Status -eq 0) { return "no answer from api.github.com ($what): " + (Get-Printable $r.Error) }
+    if ($r.Status -eq 403 -or $r.Status -eq 429) { return "api.github.com refused the anonymous request ($what, HTTP $($r.Status); hourly limit?)" }
+    return "api.github.com answered HTTP $($r.Status) ($what)"
+}
+
+function Test-ActionsBot($creator) {
+    if ($null -eq $creator) { return $false }
+    $id = Get-Prop $creator 'id'
+    return ((Get-Prop $creator 'login') -ceq $ActionsBotLogin -and ($id -is [int] -or $id -is [long]) -and $id -eq $ActionsBotId -and
+        (Get-Prop $creator 'type') -ceq 'Bot')
+}
+
+# The description release-candidate.yml writes for this list.
+function Get-StatusDescription($info) {
+    return "release-v$($info.Version).txt sha256=$($info.ListHash) ci-run=$($info.CiRun)"
+}
+
+# What GitHub says about the list: @{ Result; Why; BehindBy; TargetUrl }.
+# Result is 'ok' (the commit is on main and GitHub Actions recorded this
+# list's hash on it), 'refused' (GitHub contradicts the list), 'missing'
+# (no such status from GitHub Actions) or 'unavailable' (no verdict).
+function Test-ListOnGitHub($info) {
+    $res = @{ Result = 'unavailable'; Why = ''; BehindBy = 0; TargetUrl = '' }
+    $commit = $info.Commit
+    if ($commit -cnotmatch '^[0-9a-f]{40}$') { $res.Result = 'refused'; $res.Why = 'the list has no commit'; return $res }
+
+    $c = Invoke-GitHubGet "/repos/$Repo/compare/main...$commit"
+    if ($c.Status -eq 404) { $res.Result = 'refused'; $res.Why = "commit $commit is not in $Repo"; return $res }
+    if ($c.Status -ne 200) { $res.Why = Get-GitHubWhy $c 'compare'; return $res }
+    $state = Get-Prop $c.Body 'status'
+    $base = Get-Prop (Get-Prop $c.Body 'merge_base_commit') 'sha'
+    $behind = Get-Prop $c.Body 'behind_by'
+    if ($state -ceq 'identical' -or $state -ceq 'behind') {
+        if ($base -cne $commit -or -not ($behind -is [int] -or $behind -is [long]) -or $behind -lt 0 -or
+            ($state -ceq 'identical' -and $behind -ne 0) -or ($state -ceq 'behind' -and $behind -lt 1)) {
+            $res.Why = 'the compare answer is not consistent'
+            return $res
+        }
+        $res.BehindBy = [int]$behind
+    } else {
+        $res.Result = 'refused'
+        $res.Why = "commit $commit is not on main (compare main...commit: " + (Get-Printable $state) + ')'
+        return $res
+    }
+
+    $s = Invoke-GitHubGet "/repos/$Repo/commits/$commit/statuses?per_page=100"
+    if ($s.Status -ne 200) { $res.Why = Get-GitHubWhy $s 'statuses'; return $res }
+    $ours = @(@($s.Body) | Where-Object { $null -ne $_ -and [string](Get-Prop $_ 'context') -ieq $StatusContext })
+    foreach ($st in $ours) {
+        if (-not (Test-ActionsBot (Get-Prop $st 'creator'))) {
+            $res.Result = 'refused'
+            $res.Why = "a $StatusContext status on commit $commit was made by " + (Get-Printable (Get-Prop (Get-Prop $st 'creator') 'login')) + ', not by GitHub Actions'
+            return $res
+        }
+    }
+    if ($ours.Count -eq 0) { $res.Result = 'missing'; $res.Why = "GitHub has no $StatusContext status on commit $commit"; return $res }
+    # Newest first.
+    $latest = $ours[0]
+    $want = Get-StatusDescription $info
+    $res.TargetUrl = Get-Printable (Get-Prop $latest 'target_url')
+    if ((Get-Prop $latest 'state') -cne 'success') {
+        $res.Result = 'refused'
+        $res.Why = "the $StatusContext status says " + (Get-Printable (Get-Prop $latest 'state')) + ', not success'
+        return $res
+    }
+    if ((Get-Prop $latest 'description') -cne $want) {
+        $res.Result = 'refused'
+        $res.Why = 'GitHub Actions recorded "' + (Get-Printable (Get-Prop $latest 'description')) + '", this list is "' + $want + '"'
+        return $res
+    }
+    $res.Result = 'ok'
+    return $res
+}
+
 # ---------------------------------------------------------------- main
 
 # Ids of the other interactive Windows sessions: any process outside
@@ -544,6 +678,36 @@ function Confirm-ListHash($info) {
     Write-Host ''
 }
 
+# The list is checked against GitHub (Test-ListOnGitHub). It passes when
+# GitHub confirms it, after a y when main has newer commits; it stops with
+# exit 2 when GitHub contradicts it. When GitHub gives no verdict or has no
+# status for the commit, y switches to the manual 8 + 8 check; anything
+# else cancels.
+function Confirm-OnGitHub($info) {
+    Say 'github_checking'
+    $r = Test-ListOnGitHub $info
+    if ($r.Result -eq 'refused') { Stop-Signing 2 'github_refused' $r.Why }
+    if ($r.Result -eq 'ok') {
+        Say 'github_ok' $info.ListHash
+        if ($r.TargetUrl) { Say 'github_run' $r.TargetUrl }
+        if ($r.BehindBy -gt 0) {
+            Write-Host ((T 'github_behind') + $r.BehindBy) -ForegroundColor Yellow
+            Say 'ask_behind'
+            $answer = [Console]::In.ReadLine()
+            if ($null -eq $answer -or $answer.Trim() -cne 'y') { Stop-Signing 1 'cancelled' }
+        }
+        Write-Host ''
+        return
+    }
+    Write-Host ((T 'github_unavailable') + $r.Why) -ForegroundColor Yellow
+    Say 'ask_manual'
+    $answer = [Console]::In.ReadLine()
+    if ($null -eq $answer -or $answer.Trim() -cne 'y') { Stop-Signing 1 'cancelled' }
+    Write-Host ''
+    Confirm-ListHash $info
+    Confirm-Version
+}
+
 # Enter continues. In a rehearsal, ended input (no console) also continues.
 function Confirm-Version {
     Say 'confirm'
@@ -574,9 +738,11 @@ function Invoke-Rehearsal {
     $inbox = $RehearsalInbox
     if (-not $inbox) { $inbox = Join-Path $SignRoot 'inbox' }
     $manifest = $null
+    $sample = $false
     if (Test-Path -LiteralPath $inbox -PathType Container) { $manifest = Get-InboxManifest $inbox }
     if ($null -eq $manifest) {
         Say 'rehearsal_sample'
+        $sample = $true
         $manifest = @{ Name = 'release-v0.0.0-rehearsal.txt'; Bytes = (Get-SampleManifest) }
     } else {
         Say 'rehearsal_inbox' $manifest.Name
@@ -584,6 +750,13 @@ function Invoke-Rehearsal {
     $info = Test-Manifest $manifest.Bytes $manifest.Name
     if ($info -is [string]) { Stop-Signing 2 'manifest_bad' $info }
     Show-Manifest $info
+    if ($sample) {
+        Say 'rehearsal_github_skip'
+    } else {
+        Say 'github_checking'
+        $r = Test-ListOnGitHub $info
+        Say ('rehearsal_github_' + $r.Result) (' ' + $r.Why)
+    }
     Confirm-ListHash $info
     Confirm-Version
 
@@ -644,8 +817,7 @@ function Invoke-Real {
     if ((Test-Path -LiteralPath $outManifest) -or (Test-Path -LiteralPath $outSig)) { Stop-Signing 1 'outbox_exists' }
     Say 'intro'
     Show-Manifest $info
-    Confirm-ListHash $info
-    Confirm-Version
+    Confirm-OnGitHub $info
     # The token goes in only now, after the checks, and comes out right
     # after signing.
     Say 'insert_token'

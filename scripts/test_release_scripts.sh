@@ -26,6 +26,13 @@
 #                   (candidate on main, the signed list's ci run, the list
 #                   hash, the script pins) run with chosen inputs in
 #                   throwaway trees and repositories
+#   release-candidate.yml  list-status writes commit statuses only, after
+#                   candidate (ci on a push to main), with no action or
+#                   checkout; no other job can write statuses; the signer
+#                   pins match ops/signer/ and no workflow runs those
+#                   scripts; its step run with a curl that only records,
+#                   and changed copies of the workflows that the checks
+#                   must refuse
 # Needs git, cargo, tar, bash, ruby, sha256sum and ssh-keygen with -Y, and
 # must run in a git checkout. Exits non-zero if any case does not behave as
 # expected.
@@ -433,6 +440,12 @@ c_first_use() {
     echo "pinned = allowed_signers"
 }
 t "first-use pins are the two keys in allowed_signers" expect_ok "pinned = allowed_signers" c_first_use
+t "release-candidate: list-status writes only statuses, after candidate (ci, push, main)" \
+    expect_ok "ok: release-candidate: list-status" wf candidate-status
+t "only release-candidate/list-status can write commit statuses (every workflow)" \
+    expect_ok "ok: only release-candidate.yml/list-status" wf status-writers
+t "the signer pins in release-candidate.yml match ops/signer/" expect_ok "ok: the signer pins" wf signer-pins
+t "no workflow step names ops/signer" expect_ok "ok: no workflow step names ops/signer" wf signer-not-run
 
 wf first-step-run > "$tmp/start.sh"
 start() {
@@ -574,6 +587,85 @@ for j in gate verify-signed github-release publish; do
     t "$j: ci_gate.sh one byte longer" expect_fail "ci_gate.sh: FAILED" pincheck "$j" byte
     t "$j: verify_signed.sh missing" expect_fail "verify_signed.sh" pincheck "$j" gone
 done
+
+# release-candidate.yml, list-status: the step as GitHub runs it, with a
+# curl that only records its arguments; nothing is sent.
+wf rc-step-run list-status "Record the list's SHA-256 on the candidate commit" > "$wx/status.sh"
+mkdir -p "$wx/fakecurl"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$FAKE_CURL_LOG"\n' > "$wx/fakecurl/curl"
+chmod +x "$wx/fakecurl/curl"
+lsha=$(printf 'a list\n' | sha256sum | cut -d ' ' -f 1)
+# liststatus <commit> <version> <list hash> <ci run>
+liststatus() {
+    : > "$wx/curl.log"
+    : > "$wx/summary"
+    PATH="$wx/fakecurl:$PATH" FAKE_CURL_LOG="$wx/curl.log" GITHUB_STEP_SUMMARY="$wx/summary" GH_TOKEN=not-a-token \
+        REPO=cretula/cretula RUN_URL=https://github.com/cretula/cretula/actions/runs/1 \
+        HEAD_SHA=$1 VERSION=$2 LIST_SHA256=$3 CI_RUN=$4 gs "$wx/status.sh" || return 1
+    cat "$wx/curl.log"
+}
+c_status_post() {
+    liststatus "$sha" 0.2.0 "$lsha" 47150000002 || return 1
+    grep -Fqx "https://api.github.com/repos/cretula/cretula/statuses/$sha" "$wx/curl.log" &&
+        grep -Fq "\"context\":\"cretula/release-list\"" "$wx/curl.log" &&
+        grep -Fq "\"state\":\"success\"" "$wx/curl.log" &&
+        echo "posted to the candidate commit"
+}
+t "list-status: posts the list hash as cretula/release-list on the candidate commit" expect_ok "posted to the candidate commit" c_status_post
+t "list-status: the description the signing script compares" \
+    expect_ok "\"description\":\"release-v0.2.0.txt sha256=$lsha ci-run=47150000002\"" liststatus "$sha" 0.2.0 "$lsha" 47150000002
+# A refusal posts nothing: the fake curl leaves no log.
+c_status_refused() {
+    if liststatus "$@" > "$wx/refused.out" 2>&1; then cat "$wx/refused.out"; return 1; fi
+    cat "$wx/refused.out"
+    [ ! -s "$wx/curl.log" ] && echo "nothing posted"
+}
+t "list-status: short commit, nothing posted" expect_ok "nothing posted" c_status_refused 2a64ace 0.2.0 "$lsha" 47150000002
+t "list-status: no list hash from candidate" expect_fail "candidate gave no list hash" liststatus "$sha" 0.2.0 "" 47150000002
+t "list-status: list hash in upper case" expect_fail "candidate gave no list hash" liststatus "$sha" 0.2.0 "$(printf '%s' "$lsha" | tr a-f A-F)" 47150000002
+t "list-status: a version with a quote (JSON injection)" expect_fail "candidate gave no version" liststatus "$sha" '0.2.0","state":"failure' "$lsha" 47150000002
+t "list-status: no version" expect_fail "candidate gave no version" liststatus "$sha" "" "$lsha" 47150000002
+t "list-status: ci run is not a run id" expect_fail "the ci run is not a run id" liststatus "$sha" 0.2.0 "$lsha" 0x10
+
+# The checks above catch a changed workflow: the workflows and signer
+# scripts in a throwaway tree, one change, then the check.
+nl='
+'
+rsub() { ruby -e 's = File.read(ARGV[0]); s.sub!(ARGV[1], ARGV[2]) or abort("no match: " + ARGV[1]); File.write(ARGV[0], s)' "$@"; }
+mut() {
+    rm -rf "$wx/mut"
+    mkdir -p "$wx/mut/.github" "$wx/mut/ops"
+    cp -R "$top/.github/workflows" "$wx/mut/.github/"
+    cp -R "$top/ops/signer" "$wx/mut/ops/"
+    rc=$wx/mut/.github/workflows/release-candidate.yml
+    case $1 in
+    status-perm) rsub "$rc" "      statuses: write" "      statuses: write${nl}      contents: write" ;;
+    candidate-statuses) rsub "$rc" "      contents: read" "      contents: read${nl}      statuses: write" ;;
+    not-main) rsub "$rc" "      github.event.workflow_run.head_branch == 'main' &&${nl}" "" ;;
+    not-push) rsub "$rc" "github.event.workflow_run.event == 'push'" "github.event.workflow_run.event != 'pull_request'" ;;
+    other-branch) rsub "$rc" "    branches: [main]" "    branches: [main, release]" ;;
+    no-needs) rsub "$rc" "    needs: candidate${nl}" "" ;;
+    status-if) rsub "$rc" "    needs: candidate" "    needs: candidate${nl}    if: always()" ;;
+    status-action) rsub "$rc" "      - name: Record the list" "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1${nl}      - name: Record the list" ;;
+    release-write-all) rsub "$wx/mut/.github/workflows/release.yml" "permissions: {}" "permissions: write-all" ;;
+    pin) printf '\n' >> "$wx/mut/ops/signer/run.ps1" ;;
+    runs-signer) rsub "$wx/mut/.github/workflows/release.yml" "run: printf '%s' \"\$RELEASE_SCRIPTS_SHA256\"" "run: pwsh ops/signer/run.ps1; printf '%s' \"\$RELEASE_SCRIPTS_SHA256\"" ;;
+    other-desc) rsub "$wx/mut/ops/signer/sign_release.ps1" ' ci-run=$($info.CiRun)"' ' run=$($info.CiRun)"' ;;
+    esac || return 1
+    ruby "$here/check_release_workflow.rb" "$wx/mut" "$2"
+}
+t "caught: list-status may also write contents" expect_fail "list-status: permissions" mut status-perm candidate-status
+t "caught: candidate (which runs cargo) may write statuses" expect_fail "statuses: write in" mut candidate-statuses status-writers
+t "caught: candidate also for ci on another branch" expect_fail "candidate: if" mut not-main candidate-status
+t "caught: candidate also for ci on events other than push" expect_fail "candidate: if" mut not-push candidate-status
+t "caught: started by ci on another branch" expect_fail "release-candidate on:" mut other-branch candidate-status
+t "caught: list-status does not wait for candidate" expect_fail "list-status: needs" mut no-needs candidate-status
+t "caught: list-status runs whatever candidate did" expect_fail "list-status: if" mut status-if candidate-status
+t "caught: list-status runs an action" expect_fail "list-status: steps" mut status-action candidate-status
+t "caught: another workflow gets write-all" expect_fail "statuses: write in" mut release-write-all status-writers
+t "caught: a signer script changed without its pin" expect_fail "update SIGNER_SCRIPTS_SHA256" mut pin signer-pins
+t "caught: a workflow runs a signer script" expect_fail "names ops/signer" mut runs-signer signer-not-run
+t "caught: the signing script builds another description" expect_fail "does not build the same description" mut other-desc candidate-status
 summary release.yml
 
 exit "$failed"

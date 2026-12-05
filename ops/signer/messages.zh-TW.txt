@@ -1,8 +1,8 @@
 # cretula 發版簽章（sign_release.ps1、run.ps1）的畫面文字。UTF-8，一行一句：<代號>=<文字>。
-# 改了這個檔，跟腳本一樣要整套重審、重抄雜湊。
+# 這個檔在 cretula repo 的 ops/signer/，run.ps1 會從 main 自動更新。改了它要一起改 release-candidate.yml 的 SIGNER_SCRIPTS_SHA256。
 title_real==== cretula 發版簽章 ===
 title_rehearsal==== cretula 發版簽章（演練：用拋棄式金鑰，不碰硬體金鑰）===
-intro=準備為本次新版本蓋上官方發佈章。先不要插硬體金鑰：核對完下方的資料，程式要求時才插。
+intro=準備為本次新版本蓋上官方發佈章。先不要插硬體金鑰：程式會先自己向 GitHub 核對這份清單，畫面要求時才插。
 insert_token=核對完成。現在插上平常用的第一支硬體金鑰（不要插保險箱那支備援金鑰），插好後按 Enter。簽完看到成功訊息就馬上拔掉。
 intro_rehearsal=這是演練：流程跟正式簽章一樣，但改用暫存資料夾裡臨時產生的金鑰，不需要插硬體金鑰，也不會要求輸入密碼。
 rehearsal_sample=待簽資料夾裡沒有待簽清單，演練改用內建的範例清單。
@@ -14,7 +14,20 @@ show_cirun=CI 執行編號：
 show_artifact=成品與雜湊（SHA-256）：
 show_files=清單列出的套件內檔案數：
 show_list_hash=整份待簽清單的雜湊（SHA-256）：
-confirm=再對一次：上面的版本號碼、提交、CI 執行編號，都跟 GitHub 上那次 release-candidate 執行的摘要（Summary）一樣，提交也是您在第 2 步合併的那一筆，就直接按 Enter 繼續；有一項不一樣就輸入 n 再按 Enter 取消。
+confirm=再對一次：上面的版本號碼、提交、CI 執行編號，都跟 GitHub 上那次 release-candidate 執行的摘要（Summary）一樣，提交也是您合併的那一筆，就直接按 Enter 繼續；有一項不一樣就輸入 n 再按 Enter 取消。
+github_checking=正在向 GitHub 核對這份清單（只讀取，不需要登入）……
+github_ok=GitHub 核對通過：這個提交在 main 上，而且 GitHub Actions 建清單時記下的雜湊跟這份清單相同。清單的雜湊（SHA-256）：
+github_run=GitHub Actions 那次執行：
+github_behind=注意：main 在這個提交之後又多了幾筆提交，這份清單可能不是最新的候選版本。多出的提交數：
+ask_behind=總經理有跟您說要簽的就是這個舊一點的提交，才輸入 y 再按 Enter 繼續；不確定就直接按 Enter 取消，告訴總經理。
+github_refused=GitHub 上的紀錄跟這份清單對不起來，程式已停止，沒有簽任何東西。這份清單可能不是 GitHub 建出來的那一份。請不要再執行，告訴總經理。原因：
+github_unavailable=沒辦法自動向 GitHub 核對（可能是沒網路、GitHub 暫時限制查詢次數，或 GitHub 上還沒有這筆紀錄）。原因：
+ask_manual=要改用手動核對嗎？改用就要打開 GitHub 上那次 release-candidate 執行的摘要（Summary）照著輸入碼。要改用就輸入 y 再按 Enter；直接按 Enter 是取消，可以稍後再執行一次。
+rehearsal_github_skip=（演練）範例清單不在 GitHub 上，跳過自動核對。
+rehearsal_github_ok=（演練）GitHub 自動核對：通過。正式簽章時會直接請您插金鑰。
+rehearsal_github_refused=（演練）GitHub 自動核對：對不起來，正式簽章時會在這裡停下。原因：
+rehearsal_github_missing=（演練）GitHub 上沒有這筆清單的紀錄，正式簽章時會問您要不要改用手動核對。原因：
+rehearsal_github_unavailable=（演練）沒辦法向 GitHub 核對，正式簽章時會問您要不要改用手動核對。原因：
 ask_list_hash=請在瀏覽器打開 GitHub 上這次 release-candidate 執行的摘要（Summary），找「First 8 and last 8」那一行，照著輸入前 8 碼、空一格、後 8 碼，再按 Enter（什麼都不輸入直接按 Enter 是取消）：
 rehearsal_list_hash=（演練）沒有 GitHub 頁面可以對，正式簽章時這兩段一定要從 GitHub 抄。這次請照著輸入：
 list_hash_bad_input=輸入的不是「8 碼、空格、8 碼」的雜湊，已取消，沒有簽任何東西。
@@ -49,10 +62,15 @@ verify_good=核對結果：
 output_at=簽章檔的位置：
 done=本次發佈章已全部蓋好並自動核對通過，現在馬上拔除硬體金鑰。請回到對話視窗告訴總經理「簽好了」，後續整理會自動接手。
 done_rehearsal=演練完成：臨時金鑰簽的章已自動核對通過，沒有動到硬體金鑰。可以關掉這個視窗。
-hash_title=腳本雜湊（請跟紙上的值逐一比對）：
-hash_ok=每個檔的雜湊都跟審過的值相同。
-hash_mismatch=有檔案的雜湊跟審過的值不同，程式已停止。請不要再執行，告訴總經理：
-hash_unlisted=程式資料夾（bin）裡有審過清單以外的東西，程式已停止：
-hash_list_bad=審過的雜湊清單（reviewed.sha256）不存在或格式不對，程式已停止。
-conf_title=發佈金鑰資料檔（release-key.conf）的內容（請跟紙上的值逐一比對；公鑰只印指紋）：
+hash_title=程式資料夾各檔的雜湊（不用核對，留在畫面上備查）：
+hash_ok=每個檔的雜湊都跟記錄的值相同。
+hash_mismatch=有檔案的雜湊跟記錄的值不同，程式已停止。請不要再執行，告訴總經理：
+hash_unlisted=程式資料夾（bin）裡有雜湊清單以外的東西，程式已停止：
+hash_list_bad=雜湊清單（reviewed.sha256）不存在或格式不對，程式已停止。
+conf_title=發佈金鑰資料檔（release-key.conf）的內容（不用核對；公鑰只印指紋）：
 conf_hash=發佈金鑰資料檔的雜湊（SHA-256）：
+update_checking=正在向 GitHub 確認簽章程式是不是最新版（只讀取，不需要登入）……
+update_current=簽章程式已是 GitHub main 上的最新版。main 的提交：
+update_offline=沒辦法向 GitHub 確認簽章程式的版本，這次沿用電腦裡現有的版本。原因：
+update_done=已從 GitHub main 更新簽章程式，馬上用新版重新開始。main 的提交：
+update_refused=GitHub 上的簽章程式沒有通過核對，沒有更新，程式已停止，沒有簽任何東西。請告訴總經理。原因：

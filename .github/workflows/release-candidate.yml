@@ -7,7 +7,10 @@ name: release-candidate
 # artifact and of every file in the .crate). They are kept only as an
 # Actions artifact; nothing is published or written to the repository.
 # The run's summary shows the commit, the ci run and the SHA-256 of the
-# list, which the maintainer compares with the signing screen.
+# list. The job list-status then records that SHA-256 on the candidate
+# commit as the commit status cretula/release-list; the signing script
+# (ops/signer/sign_release.ps1) reads it back from the GitHub API and signs
+# only a list whose hash GitHub Actions recorded there.
 # Runs of `ci` for pull requests, for forks or for other branches never
 # start it. RELEASING.md describes the whole release.
 
@@ -18,6 +21,17 @@ on:
     branches: [main]
 
 permissions: {}
+
+env:
+  # SHA-256 of the signer scripts. No step here uses them: the signing
+  # account's ops/signer/run.ps1 reads these lines from main and installs a
+  # signer script from main only if its hash is listed here. Changing a
+  # signer script means changing these lines too, which takes the Workflows
+  # permission; scripts/test_release_scripts.sh checks that they match.
+  SIGNER_SCRIPTS_SHA256: |
+    1978631a8ad6418cbf67db8c4d53c298c91ff6ec67dc6f93c2086acb272a6d7a  ops/signer/messages.zh-TW.txt
+    dc293b738b5776021de29b7bc13fde4c00c03dda36c620de621159c859ad5658  ops/signer/run.ps1
+    f9b1adf1ea7de4e37eaea29c622549d5a06854df698d4fb38ec2f9dfd8bf2d71  ops/signer/sign_release.ps1
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,6 +49,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      list_sha256: ${{ steps.candidate.outputs.list_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,10 +80,12 @@ jobs:
             "$sbom" > "$out/release-v$version.txt"
           sh scripts/release_manifest.sh check "$out/release-v$version.txt" "$version" "$HEAD_SHA"
           cat "$out/release-v$version.txt"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          # The values the maintainer compares with the signing screen
-          # before entering the PIN (RELEASING.md, step 4).
           list="$(sha256sum "$out/release-v$version.txt" | cut -d ' ' -f 1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "list_sha256=$list" >> "$GITHUB_OUTPUT"
+          # The same values the signing script checks through the commit
+          # status (list-status below); the 8 + 8 characters are for the
+          # manual check it falls back to (RELEASING.md, step 4).
           {
             echo "### List to sign: release-v$version.txt"
             echo
@@ -81,3 +100,43 @@ jobs:
           name: release-candidate-v${{ steps.candidate.outputs.version }}
           path: ${{ runner.temp }}/candidate/
           if-no-files-found: error
+
+  # The only job with a write permission here, and it may write commit
+  # statuses only. It runs no program from the candidate: no checkout, no
+  # action, one request to the statuses API with values it checks first.
+  list-status:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Record the list's SHA-256 on the candidate commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+          LIST_SHA256: ${{ needs.candidate.outputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "refusing: repository name"; exit 1; }
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing: the candidate commit is not a full SHA"; exit 1; }
+          [[ "$CI_RUN" =~ ^[1-9][0-9]*$ ]] || { echo "refusing: the ci run is not a run id"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "refusing: candidate gave no version"; exit 1; }
+          [[ "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "refusing: candidate gave no list hash"; exit 1; }
+          [[ "$RUN_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]] || { echo "refusing: run URL"; exit 1; }
+          # sign_release.ps1 builds the same text from the list and compares.
+          desc="release-v$VERSION.txt sha256=$LIST_SHA256 ci-run=$CI_RUN"
+          [ "${#desc}" -le 140 ] || { echo "refusing: the description is longer than GitHub keeps"; exit 1; }
+          body="{\"state\":\"success\",\"context\":\"cretula/release-list\",\"description\":\"$desc\",\"target_url\":\"$RUN_URL\"}"
+          curl -fsS --retry 3 -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/statuses/$HEAD_SHA" \
+            -d "$body" > /dev/null
+          echo "status cretula/release-list on $HEAD_SHA: $desc"
+          echo "- Commit status \`cretula/release-list\`: \`$desc\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 h4lo-void
 #
-# Checks the shape of .github/workflows/release.yml (and the permissions
-# and action pins of every workflow) from the parsed YAML, not from its
-# layout. scripts/test_release_scripts.sh runs it once per check:
+# Checks the shape of .github/workflows/release.yml and
+# release-candidate.yml (and the permissions and action pins of every
+# workflow) from the parsed YAML, not from its layout.
+# scripts/test_release_scripts.sh runs it once per check:
 #
 #   ruby scripts/check_release_workflow.rb <repo> <check>
 #   ruby scripts/check_release_workflow.rb <repo> step-run <job> <step name>
+#   ruby scripts/check_release_workflow.rb <repo> rc-step-run <job> <step name>
 #
 # Prints "ok: <what>" and exits 0, or prints why and exits 1. The checks
-# first-step-run, guard-run, step-run and first-use-pins print data for the
-# caller instead.
+# first-step-run, guard-run, step-run, rc-step-run and first-use-pins print
+# data for the caller instead.
 # Ruby standard library only (yaml, digest); Ruby 2.6 or later.
 
 require 'yaml'
@@ -44,6 +46,18 @@ end
 
 R = load_wf(File.join($wfdir, 'release.yml'))
 JOBS = R['jobs'] || {}
+RC = load_wf(File.join($wfdir, 'release-candidate.yml'))
+RC_JOBS = RC['jobs'] || {}
+SIGNER = %w[messages.zh-TW.txt run.ps1 sign_release.ps1].freeze
+STATUS_STEP = "Record the list's SHA-256 on the candidate commit".freeze
+STATUS_DESC = 'desc="release-v$VERSION.txt sha256=$LIST_SHA256 ci-run=$CI_RUN"'.freeze
+CANDIDATE_IF = [
+  "github.event.workflow_run.conclusion == 'success'",
+  "github.event.workflow_run.event == 'push'",
+  "github.event.workflow_run.head_branch == 'main'",
+  "github.event.workflow_run.path == '.github/workflows/ci.yml'",
+  'github.event.workflow_run.head_repository.full_name == github.repository'
+].join(' && ').freeze
 IF_RELEASE = "needs.gate.outputs.mode == 'release'".freeze
 SCRIPTS = %w[ci_gate.sh check_sbom.sh release_manifest.sh sbom.sh verify_signed.sh].freeze
 PIN_RUN = %q(printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -).freeze
@@ -304,6 +318,99 @@ when 'step-run'
   # ruby check_release_workflow.rb <repo> step-run <job> <step name>
   print step(ARGV[2].to_s, ARGV[3].to_s)['run']
   exit 0
+
+when 'rc-step-run'
+  # ruby check_release_workflow.rb <repo> rc-step-run <job> <step name>,
+  # from release-candidate.yml.
+  j = RC_JOBS[ARGV[2].to_s] || die("release-candidate.yml has no job #{ARGV[2]}")
+  s = (j['steps'] || []).find { |x| x['name'] == ARGV[3].to_s } || die("#{ARGV[2]}: no step \"#{ARGV[3]}\"")
+  print s['run']
+  exit 0
+
+when 'candidate-status'
+  # release-candidate.yml: started only by ci on a push to main in this
+  # repository; candidate builds with read access only; list-status runs
+  # only after candidate, may write commit statuses and nothing else, and
+  # runs no program: one step, no checkout, no action.
+  on = triggers(RC)
+  want_on = { 'workflow_run' => { 'workflows' => ['ci'], 'types' => ['completed'], 'branches' => ['main'] } }
+  die("release-candidate on: #{on.inspect}") unless on == want_on
+  die("release-candidate top-level permissions: #{RC['permissions'].inspect}") unless RC['permissions'] == {}
+  die("release-candidate jobs: #{RC_JOBS.keys.inspect}") unless RC_JOBS.keys == %w[candidate list-status]
+  c = RC_JOBS['candidate']
+  die("candidate: permissions #{c['permissions'].inspect}") unless c['permissions'] == { 'contents' => 'read' }
+  die("candidate: if #{c['if'].inspect}") unless c['if'].to_s.strip == CANDIDATE_IF
+  outs = c['outputs'] || {}
+  die("candidate outputs: #{outs.inspect}") unless outs['list_sha256'] == '${{ steps.candidate.outputs.list_sha256 }}' &&
+                                                   outs['version'] == '${{ steps.candidate.outputs.version }}'
+  l = RC_JOBS['list-status']
+  die("list-status: permissions #{l['permissions'].inspect}") unless l['permissions'] == { 'statuses' => 'write' }
+  die("list-status: needs #{l['needs'].inspect}") unless [l['needs']].flatten == ['candidate']
+  %w[if environment continue-on-error defaults uses].each { |k| die("list-status: #{k} #{l[k].inspect}") if l.key?(k) }
+  steps = l['steps'] || []
+  die("list-status: steps #{steps.map { |s| s['name'] || s['uses'] }.inspect}") unless steps.size == 1 && steps[0]['name'] == STATUS_STEP
+  s = steps[0]
+  die('list-status: the step uses an action') if s.key?('uses')
+  die("list-status: shell #{s['shell'].inspect}") unless s['shell'] == 'bash'
+  %w[if continue-on-error working-directory].each { |k| die("list-status: step #{k}") if s.key?(k) }
+  want_env = {
+    'GH_TOKEN' => '${{ github.token }}', 'REPO' => '${{ github.repository }}',
+    'HEAD_SHA' => '${{ github.event.workflow_run.head_sha }}', 'CI_RUN' => '${{ github.event.workflow_run.id }}',
+    'RUN_URL' => '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+    'VERSION' => '${{ needs.candidate.outputs.version }}', 'LIST_SHA256' => '${{ needs.candidate.outputs.list_sha256 }}'
+  }
+  die("list-status: env #{s['env'].inspect}") unless s['env'] == want_env
+  r = s['run'].to_s
+  die('list-status: reads ${{ }} inside run') if r.include?('${{')
+  ['"https://api.github.com/repos/$REPO/statuses/$HEAD_SHA"', '\"context\":\"cretula/release-list\"', STATUS_DESC].each do |x|
+    die("list-status: the step lacks #{x}") unless r.include?(x)
+  end
+  signer = File.read(File.join($root, 'ops', 'signer', 'sign_release.ps1'))
+  die('sign_release.ps1 does not read the context cretula/release-list') unless signer.include?("$StatusContext = 'cretula/release-list'")
+  die('sign_release.ps1 does not build the same description') unless
+    signer.include?('"release-v$($info.Version).txt sha256=$($info.ListHash) ci-run=$($info.CiRun)"')
+  ok('release-candidate: list-status writes only commit statuses, after candidate, for ci on a push to main')
+
+when 'status-writers'
+  writers = []
+  workflows.each do |b, w|
+    die("#{b}: no top-level permissions") unless w.key?('permissions')
+    scan = lambda do |where, p|
+      writers << where if p == 'write-all' || (p.is_a?(Hash) && p['statuses'] == 'write')
+    end
+    scan.call(b, w['permissions'])
+    (w['jobs'] || {}).each { |n, j| scan.call("#{b}/#{n}", j['permissions']) }
+  end
+  die("statuses: write in #{writers.inspect}") unless writers == ['release-candidate.yml/list-status']
+  ok('only release-candidate.yml/list-status can write commit statuses')
+
+when 'signer-pins'
+  lines = (RC['env'] || {})['SIGNER_SCRIPTS_SHA256'].to_s.lines.map(&:chomp).reject(&:empty?)
+  names = []
+  lines.each do |l|
+    m = %r{\A([0-9a-f]{64})  ops/signer/([A-Za-z0-9._-]+)\z}.match(l) or die("not a pin line: #{l}")
+    names << m[2]
+    actual = Digest::SHA256.file(File.join($root, 'ops', 'signer', m[2])).hexdigest
+    unless actual == m[1]
+      die("ops/signer/#{m[2]} is #{actual}, release-candidate.yml pins #{m[1]}: update SIGNER_SCRIPTS_SHA256")
+    end
+  end
+  die("pinned signer scripts: #{names.inspect}") unless names == SIGNER
+  ok('the signer pins in release-candidate.yml match ops/signer/')
+
+when 'signer-not-run'
+  # No workflow step names a file under ops/signer/: the signer scripts
+  # run only in the signing account.
+  workflows.each do |b, w|
+    (w['jobs'] || {}).each do |n, j|
+      (j['steps'] || []).each do |s|
+        text = [s['run'], s['uses'], s['with'], s['working-directory']].to_s
+        die("#{b}/#{n}/#{s['name'] || s['uses']}: names ops/signer") if text.include?('ops/signer')
+      end
+      die("#{b}/#{n}: names ops/signer") if [j['uses'], j['with']].to_s.include?('ops/signer')
+    end
+  end
+  ok('no workflow step names ops/signer')
 
 else
   die("unknown check: #{$check}")
