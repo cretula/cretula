@@ -31,7 +31,7 @@ cretula checks signatures. It does not sign.
 
 It does not authenticate the caller. It does not keep a read audit of who read the store.
 
-Access control is the permissions on the store files. On Windows, cretula does not guarantee mode 0600.
+Access control is the permissions on the store files. cretula checks the owner and the mode bits only; it does not read or clear access control lists (see [docs/security/FACTS.md](docs/security/FACTS.md)). On Windows, cretula does not guarantee mode 0600.
 
 Store files are not encrypted. See [docs/security/DISK_ENCRYPTION.md](docs/security/DISK_ENCRYPTION.md).
 

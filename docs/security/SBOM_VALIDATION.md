@@ -24,7 +24,7 @@ printed `valid` for the software bill and the cryptographic bill.
 While the result above is not a pass, a release attaches `sbom.md`. With
 the result a pass, as it is now, a release attaches `sbom.cdx.json`
 instead, produced by `scripts/sbom.sh` from the packaged `.crate`
-(RELEASING.md, "SBOM"). `scripts/cbom.sh` output is not attached. The
+([RELEASING.md, "SBOM"](https://github.com/cretula/cretula/blob/main/RELEASING.md#sbom)). `scripts/cbom.sh` output is not attached. The
 JSON is not stored in this tree, because the package hash changes when
 the packaged bytes change.
 

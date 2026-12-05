@@ -58,10 +58,9 @@ hdiutil detach /Volumes/cretula-store
 
 ```sh
 hdiutil isencrypted /path/to/cretula-store.sparsebundle
-diskutil info /Volumes/cretula-store
 ```
 
-Confirm that `hdiutil isencrypted` reports `encrypted: YES` and that `diskutil info` shows encryption enabled on the mounted volume.
+Run it while the image is detached (on an attached image it fails with "Resource temporarily unavailable") and confirm that it reports `encrypted: YES`. Do not judge the image by `diskutil info /Volumes/cretula-store`: the encryption is in the image file, below the volume, so `diskutil info` shows `Encrypted: No` and `FileVault: No` for a correctly encrypted image.
 
 ### Limitations (macOS)
 
@@ -221,7 +220,9 @@ Modern Android devices use File-Based Encryption (FBE) by default (required on d
 
 Starting in Cretula `0.2`, on Unix platforms, newly created store files (such as `.vlog`, `.vidx`, temporary files, publish outputs, device pack-state files, and scratch copies) are created owner-only with mode `0600`, and newly created directories (such as device pack-state directories) are created owner-only with mode `0700`.
 
-Opening a store for writing narrows its existing log, index, lock files (`<name>.lock`, `<name>.open`), and the files an interrupted rewrite left beside them to `0600`. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open changes nothing. Directories created under `0.1.0` keep whatever mode the process `umask` produced at creation time.
+Opening a store for writing narrows its existing log, index, lock files (`<name>.lock`, `<name>.open`), and the files an interrupted rewrite left beside them to `0600`. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open changes nothing.
+
+A writable open also checks the store's directory: it must not be a symbolic link and must belong to the account that opens it, or be a sticky directory of that account or of `root` (such as `/private/tmp`); group and other write permissions are taken off a directory of the account's own without the sticky bit, and any other directory refuses the open. On macOS `/tmp` is a symbolic link, so a store directly in `/tmp` must be opened as `/private/tmp`. A directory created under `0.1.0` that passes these rules keeps the read and search bits the process `umask` gave it. The exact rules are in `docs/security/FACTS.md`, File permissions.
 
 To tighten a store created with `0.1.0` without opening it for writing, or to tighten its directory:
 
@@ -280,3 +281,25 @@ Example output:
 ```
 
 Any group or world permission bits (for example `644`, `640`, or `755`) indicate that other local accounts may be able to read the directory or store files; tighten them with `chmod 700` / `chmod 600` as shown above.
+
+### Access control lists (macOS)
+
+Cretula checks the owner and the mode bits only; it does not read or remove access control lists (ACLs). On macOS an ACL's allow entries grant access whatever the mode bits say, and files created in a directory with an inheritable ACL take that ACL, so a store file at `0600` can still be readable and writable by the accounts the ACL names. Sharing a folder with another user in the Finder's Sharing & Permissions sets such an ACL. A `+` after the mode string marks an ACL; `ls -e` lists its entries:
+
+```sh
+ls -led /path/to/store
+ls -le /path/to/store
+```
+
+```text
+drwx------+ 4 alice  staff   128 Dec  4 09:00 /path/to/store
+ 0: group:everyone inherited allow list,add_file,search,delete,add_subdirectory,delete_child,file_inherit,directory_inherit
+```
+
+To remove the ACLs from the directory and every file in it (also the hidden ones), with the store closed:
+
+```sh
+chmod -R -N /path/to/store
+```
+
+Files created later in that directory then get no ACL from it. The ACL of the directory above is not changed; files and directories created directly in it still inherit it. On Linux, POSIX ACL entries for other users and groups are limited by the group permission bits, which `0600` clears.

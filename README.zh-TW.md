@@ -145,7 +145,7 @@ cargo install cretula
 cretula-verify
 ```
 
-不帶參數執行會印出用法。數學與信任都通過時結束碼是 `0`；數學或外層格式不通過是 `2`；數學通過但信任不通過是 `3`；用法錯誤是 `4`。
+不帶參數執行會印出用法。數學與信任都通過時結束碼是 `0`；數學或外層格式不通過是 `2`；數學通過但信任不通過是 `3`；用法錯誤是 `4`；版本或演算法不支援是 `5`。`member`、`proof`、`slice` 不驗任何簽章：它們的信任那一行（`trust claim-consistent`、`signature unchecked`）只表示你給的旗標跟重建出來的根一致。只有 `pack` 和 `file` 會驗簽章。
 
 ## 運作方式
 
@@ -183,7 +183,7 @@ cretula-verify
   <img src="https://raw.githubusercontent.com/cretula/cretula/main/docs/assets/commit.svg" alt="一次提交的六個步驟，第二次 sync 是提交點" width="100%">
 </p>
 
-持久後端是只追加的日誌，加上兩個超級區塊槽位。已提交的位元組不會再被改寫。一次提交用一次寫入追加所有資料框、sync、寫入一個槽位、再 sync；第二次 sync 就是提交點。斷電之後，通過所有檢查的最新槽位勝出，所以資料庫開起來不是前一個狀態，就是新的狀態。日誌旁邊的索引檔只是快取：刪掉它，重放日誌會得到相同的內容。
+持久後端是只追加的日誌，加上兩個超級區塊槽位。已提交的位元組不會再被改寫。一次提交用一次寫入追加所有資料框、sync、寫入一個槽位、再 sync；第二次 sync 就是提交點。斷電之後，通過所有檢查的最新槽位勝出，所以資料庫開起來不是前一個狀態，就是新的狀態；前提是儲存裝置符合[安全事實](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md)列出的平台條件。日誌旁邊的索引檔只是快取：刪掉它，重放日誌會得到相同的內容。
 
 ### 查詢
 
@@ -237,7 +237,7 @@ cargo build --release
 | 平台 | 讀取、證明、凍結包 | 寫入資料庫 | 持續整合 |
 | --- | --- | --- | --- |
 | Linux | 可以 | 可以 | 測試與 Clippy，六組 features |
-| macOS | 可以 | 可以 | 測試與 Clippy，六組 features |
+| macOS | 可以 | 可以 | 測試與 Clippy，一組 features（`--features raw`，Intel runner） |
 | Windows | 可建置 | 不行：回傳錯誤 | 只建置測試、不執行 |
 
 讀取 Git 倉庫的部分（歷史重放、重建、某個版本的快照）會呼叫 `git` 程式，搜尋路徑上要有它。
@@ -256,7 +256,7 @@ cargo run --release --example bench_e0
 cargo run --release --features accel --example bench_e0
 ```
 
-雜湊函式是為本 crate 自己寫的，比專門的密碼學函式庫裡調校過的組合語言慢。`accel` 使用 aarch64 處理器的 SHA-256 指令，也是整個 crate 唯一用到 `unsafe` 的地方。
+雜湊函式是為本 crate 自己寫的，比專門的密碼學函式庫裡調校過的組合語言慢。`accel` 使用 aarch64 處理器的 SHA-256 指令，也是整個 crate 唯一用到 `unsafe` 的地方。持續整合的 runner 全是 x86-64，所以那裡不會跑到這條路徑；它是在持續整合以外、在 aarch64 的 Mac 上測試（`--features raw,accel`）。
 
 ## 測試
 
@@ -275,7 +275,7 @@ cargo clippy --release --all-targets -- -D warnings
 cargo clippy --release --all-targets --features raw -- -D warnings
 ```
 
-單純的 `cargo test --release` 會略過需要 `raw` 的測試目標；`cargo test --release --features raw` 會跑它們。持續整合另外在 Linux、macOS、Windows 上建置 `--no-default-features --features raw`、`--features raw,install`、`--features raw,accel`、`--features raw,accel,fault-injection`。
+單純的 `cargo test --release` 會略過需要 `raw` 的測試目標；`cargo test --release --features raw` 會跑它們。持續整合另外在 Linux、Windows 上建置 `--no-default-features --features raw`、`--features raw,install`、`--features raw,accel`、`--features raw,accel,fault-injection`。
 
 部分測試需要搜尋路徑上有 Git。設 `CRETULA_SKIP_GIT_TESTS=1` 可以略過。
 

@@ -63,13 +63,13 @@ pack-hash: 6b4099313d869fe179abf9f26933420c0361d6979597515b1661382fe39e0ea7
 release-head: 2:abdf493d9075d6d2d33e04f77e71abb6c298d353e1666c17519a120044675a40
 ```
 
-Exit 0 accepts the pack. Exit 2 means the bytes do not check. Exit 3 means the bytes check and the trust does not. Exit 4 is usage, including a missing `--min-anchor`. A device uses the files the publisher handed it, not this fixture.
+Exit 0 accepts the pack. Exit 2 means the bytes do not check. Exit 3 means the bytes check and the trust does not. Exit 4 is usage, including a missing `--min-anchor`. Exit 5 means a version or an algorithm is not supported. A device uses the files the publisher handed it, not this fixture.
 
 ## What this build is
 
 The default build has no third-party dependencies and contains no `unsafe` code. Reading a Git repository calls the `git` program. The crate has no network code and no telemetry.
 
-Proofs and data structures rely only on hash functions. A quantum computer threatens the signatures. Post-quantum signature verification is not in this release. It is planned for 0.4, and no date is given; see `docs/ROADMAP.md`.
+Proofs and data structures rely only on hash functions. A quantum computer threatens the signatures. Post-quantum signature verification is not in this release. It is planned for 0.4, and no date is given; see the [roadmap](https://github.com/cretula/cretula/blob/main/docs/ROADMAP.md).
 
 Signature checks in this repository are tested with the Wycheproof signature vectors. The cryptographic inventory and the software bill of materials are under `docs/security/`.
 
