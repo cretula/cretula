@@ -17,10 +17,15 @@ Real mode:
      standard user, such as the AI account `pc` once it is one, may stay
      open; the screen names it. Programs in that session keep running
      while the owner signs: they cannot see this session's screen or
-     keyboard, but they may try the card reader, and they have no PIN. An
+     keyboard, but they may try the card reader, guess PINs and use up
+     the token's tries (which can lock it); whether the token's software
+     lets them use a login made here has not been tried with the token. An
      elevated program in that session, started with an administrator's
-     password, is not seen. It also stops if a token is already inserted
-     (it goes in only when step 4 asks).
+     password, is not seen. It stops if SafeNet Authentication Client's
+     "single logon" (a PIN reused by other programs) is set to anything but
+     0 under HKLM or HKCU, policies included (read only; off by default).
+     It also stops if a token is already inserted (it goes in only when
+     step 4 asks).
   1. Reads the release keys from bin\release-key.conf (next to this file):
      plain data, parsed line by line as key=value with a fixed set of keys,
      never run. Its SHA-256 is in bin\reviewed.sha256 like the scripts, and
@@ -34,17 +39,22 @@ Real mode:
      the number of files. The list came from the AI account, so it is
      checked against GitHub, not against this screen. The script asks
      api.github.com (anonymous GET requests only) whether
-       - the commit is on main of cretula/cretula (compare main...<commit>
-         says identical or behind), and
+       - the commit is on main of cretula/cretula (compare
+         heads/main...<commit> says identical or behind; a tag called main
+         is not the branch), and
        - the newest cretula/release-list status on that commit was made by
          GitHub Actions (github-actions[bot], id 41898282), says success,
          and its description is exactly
          "release-v<version>.txt sha256=<SHA-256 of this list> ci-run=<id>".
-     The release-candidate workflow writes that status after it built the
-     list; a token with only the Contents permission cannot write one (that
-     takes Commit statuses). If GitHub says the commit is not on main, or
-     the status differs or was made by anyone else, the script stops (exit
-     2). If main has newer commits, the owner types y to go on. If GitHub
+     The release-candidate workflow writes that status after its candidate
+     job built the list with that commit's own scripts and cargo (nothing
+     there is pinned), so the status says what that job recorded, not that
+     reviewed scripts built it; the recomputation with reviewed scripts
+     (RELEASING.md, step 3) is what checks the content. A token with only
+     the Contents permission cannot write a status (that takes Commit
+     statuses). If GitHub says the commit is not on main, or the status
+     differs or was made by anyone else, the screen says which and the
+     script stops (exit 2). If main has newer commits, the owner types y to go on. If GitHub
      cannot be asked (no network, rate limit, any other answer) or has no
      such status, the screen says why and offers the manual check: the
      owner types the first 8 and the last 8 characters of the list's
@@ -589,18 +599,22 @@ function Get-StatusDescription($info) {
     return "release-v$($info.Version).txt sha256=$($info.ListHash) ci-run=$($info.CiRun)"
 }
 
-# What GitHub says about the list: @{ Result; Why; BehindBy; TargetUrl }.
-# Result is 'ok' (the commit is on main and GitHub Actions recorded this
-# list's hash on it), 'refused' (GitHub contradicts the list), 'missing'
-# (no such status from GitHub Actions) or 'unavailable' (no verdict).
+# What GitHub says about the list: @{ Result; Code; Why; BehindBy;
+# TargetUrl }. Result is 'ok' (the commit is on main and the candidate job
+# recorded this list's hash on it), 'refused' (GitHub contradicts the list),
+# 'missing' (no such status from GitHub Actions) or 'unavailable' (no
+# verdict). Code says why, for the screen: for 'refused' one of
+# not_in_repo, not_on_main, not_actions, not_success, other_list; for
+# 'unavailable' limit, network or http. main is named heads/main, so a tag
+# called main is never taken for the branch.
 function Test-ListOnGitHub($info) {
-    $res = @{ Result = 'unavailable'; Why = ''; BehindBy = 0; TargetUrl = '' }
+    $res = @{ Result = 'unavailable'; Code = 'http'; Why = ''; BehindBy = 0; TargetUrl = '' }
     $commit = $info.Commit
-    if ($commit -cnotmatch '^[0-9a-f]{40}$') { $res.Result = 'refused'; $res.Why = 'the list has no commit'; return $res }
+    if ($commit -cnotmatch '^[0-9a-f]{40}$') { $res.Result = 'refused'; $res.Code = 'not_in_repo'; $res.Why = 'the list has no commit'; return $res }
 
-    $c = Invoke-GitHubGet "/repos/$Repo/compare/main...$commit"
-    if ($c.Status -eq 404) { $res.Result = 'refused'; $res.Why = "commit $commit is not in $Repo"; return $res }
-    if ($c.Status -ne 200) { $res.Why = Get-GitHubWhy $c 'compare'; return $res }
+    $c = Invoke-GitHubGet "/repos/$Repo/compare/heads/main...$commit"
+    if ($c.Status -eq 404) { $res.Result = 'refused'; $res.Code = 'not_in_repo'; $res.Why = "commit $commit is not in $Repo"; return $res }
+    if ($c.Status -ne 200) { $res.Code = Get-NoAnswerCode $c; $res.Why = Get-GitHubWhy $c 'compare'; return $res }
     $state = Get-Prop $c.Body 'status'
     $base = Get-Prop (Get-Prop $c.Body 'merge_base_commit') 'sha'
     $behind = Get-Prop $c.Body 'behind_by'
@@ -613,37 +627,48 @@ function Test-ListOnGitHub($info) {
         $res.BehindBy = [int]$behind
     } else {
         $res.Result = 'refused'
-        $res.Why = "commit $commit is not on main (compare main...commit: " + (Get-Printable $state) + ')'
+        $res.Code = 'not_on_main'
+        $res.Why = "commit $commit is not on main (compare heads/main...commit: " + (Get-Printable $state) + ')'
         return $res
     }
 
     $s = Invoke-GitHubGet "/repos/$Repo/commits/$commit/statuses?per_page=100"
-    if ($s.Status -ne 200) { $res.Why = Get-GitHubWhy $s 'statuses'; return $res }
+    if ($s.Status -ne 200) { $res.Code = Get-NoAnswerCode $s; $res.Why = Get-GitHubWhy $s 'statuses'; return $res }
     $ours = @(@($s.Body) | Where-Object { $null -ne $_ -and [string](Get-Prop $_ 'context') -ieq $StatusContext })
     foreach ($st in $ours) {
         if (-not (Test-ActionsBot (Get-Prop $st 'creator'))) {
             $res.Result = 'refused'
+            $res.Code = 'not_actions'
             $res.Why = "a $StatusContext status on commit $commit was made by " + (Get-Printable (Get-Prop (Get-Prop $st 'creator') 'login')) + ', not by GitHub Actions'
             return $res
         }
     }
-    if ($ours.Count -eq 0) { $res.Result = 'missing'; $res.Why = "GitHub has no $StatusContext status on commit $commit"; return $res }
+    if ($ours.Count -eq 0) { $res.Result = 'missing'; $res.Code = 'missing'; $res.Why = "GitHub has no $StatusContext status on commit $commit"; return $res }
     # Newest first.
     $latest = $ours[0]
     $want = Get-StatusDescription $info
     $res.TargetUrl = Get-Printable (Get-Prop $latest 'target_url')
     if ((Get-Prop $latest 'state') -cne 'success') {
         $res.Result = 'refused'
+        $res.Code = 'not_success'
         $res.Why = "the $StatusContext status says " + (Get-Printable (Get-Prop $latest 'state')) + ', not success'
         return $res
     }
     if ((Get-Prop $latest 'description') -cne $want) {
         $res.Result = 'refused'
-        $res.Why = 'GitHub Actions recorded "' + (Get-Printable (Get-Prop $latest 'description')) + '", this list is "' + $want + '"'
+        $res.Code = 'other_list'
+        $res.Why = 'the candidate job recorded "' + (Get-Printable (Get-Prop $latest 'description')) + '", this list is "' + $want + '"'
         return $res
     }
     $res.Result = 'ok'
+    $res.Code = ''
     return $res
+}
+
+function Get-NoAnswerCode($r) {
+    if ($r.Status -eq 0) { return 'network' }
+    if ($r.Status -eq 403 -or $r.Status -eq 429) { return 'limit' }
+    return 'http'
 }
 
 # ---------------------------------------------------------------- main
@@ -731,6 +756,30 @@ function Test-OtherSessions {
     return $res
 }
 
+# Where SafeNet Authentication Client keeps its "single logon" setting,
+# which lets other programs reuse a PIN entered once. Read only.
+$SingleLogonKeys = @(
+    'HKLM:\SOFTWARE\SafeNet\Authentication\SAC\General',
+    'HKLM:\SOFTWARE\WOW6432Node\SafeNet\Authentication\SAC\General',
+    'HKLM:\SOFTWARE\Policies\SafeNet\Authentication\SAC\General',
+    'HKCU:\Software\SafeNet\Authentication\SAC\General',
+    'HKCU:\Software\Policies\SafeNet\Authentication\SAC\General'
+)
+
+# The places where SingleLogon is set to anything but 0, as text; empty when
+# it is not set anywhere (SAC's default is off).
+function Get-SingleLogonOn {
+    $on = @()
+    foreach ($k in $SingleLogonKeys) {
+        if (-not (Test-Path -LiteralPath $k)) { continue }
+        $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+        if ($null -eq $p -or $null -eq $p.PSObject.Properties['SingleLogon']) { continue }
+        $v = [string]$p.SingleLogon
+        if ($v.Trim() -ne '0') { $on += ($k + '\SingleLogon=' + (Get-Printable $v)) }
+    }
+    return , $on
+}
+
 function Show-StandardSessions($s) {
     foreach ($name in $s.Standard) { Write-Host ($name + (T 'session_standard')) -ForegroundColor Yellow }
 }
@@ -772,7 +821,11 @@ function Confirm-ListHash($info) {
 function Confirm-OnGitHub($info) {
     Say 'github_checking'
     $r = Test-ListOnGitHub $info
-    if ($r.Result -eq 'refused') { Stop-Signing 2 'github_refused' $r.Why }
+    if ($r.Result -eq 'refused') {
+        Write-Host ''
+        Write-Host (T ('github_refused_' + $r.Code)) -ForegroundColor Red
+        Stop-Signing 2 'github_refused' $r.Why
+    }
     if ($r.Result -eq 'ok') {
         Say 'github_ok' $info.ListHash
         if ($r.TargetUrl) { Say 'github_run' $r.TargetUrl }
@@ -785,6 +838,7 @@ function Confirm-OnGitHub($info) {
         Write-Host ''
         return
     }
+    if ($r.Code -eq 'limit') { Write-Host (T 'github_limit') -ForegroundColor Yellow }
     Write-Host ((T 'github_unavailable') + $r.Why) -ForegroundColor Yellow
     Say 'ask_manual'
     $answer = [Console]::In.ReadLine()
@@ -816,6 +870,8 @@ function Invoke-Rehearsal {
     if ($sessions.Stop) { Say ($sessions.Key + '_rehearsal') (' ' + $sessions.Why) }
     elseif ($sessions.Standard.Count -gt 0) { Show-StandardSessions $sessions }
     else { Say 'session_none_rehearsal' }
+    $singleLogon = Get-SingleLogonOn
+    if ($singleLogon.Count -gt 0) { Say 'single_logon_on_rehearsal' (' ' + ($singleLogon -join '; ')) } else { Say 'single_logon_off_rehearsal' }
     Assert-Tool $SshKeygen
     if (Test-Path -LiteralPath $ReleaseKeyConf) {
         $keys = Read-ReleaseKeys $ReleaseKeyConf
@@ -884,6 +940,8 @@ function Invoke-Real {
     $sessions = Test-OtherSessions
     if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
     Show-StandardSessions $sessions
+    $singleLogon = Get-SingleLogonOn
+    if ($singleLogon.Count -gt 0) { Stop-Signing 1 'single_logon_on' (' ' + ($singleLogon -join '; ')) }
     $ReleaseKeys = Read-ReleaseKeys $ReleaseKeyConf
     if ($ReleaseKeys -is [string]) { Stop-Signing 1 'conf_bad' $ReleaseKeys }
     $ReleaseKeys = @($ReleaseKeys)

@@ -10,7 +10,10 @@ name: release-candidate
 # list. The job list-status then records that SHA-256 on the candidate
 # commit as the commit status cretula/release-list; the signing script
 # (ops/signer/sign_release.ps1) reads it back from the GitHub API and signs
-# only a list whose hash GitHub Actions recorded there.
+# only a list whose hash was recorded there. candidate runs the candidate
+# commit's own scripts and cargo, which nothing here pins: the status says
+# what that job recorded. The recomputation with reviewed scripts
+# (RELEASING.md, step 3) is what checks the list's content.
 # Runs of `ci` for pull requests, for forks or for other branches never
 # start it. RELEASING.md describes the whole release.
 
@@ -28,10 +31,18 @@ env:
   # signer script from main only if its hash is listed here. Changing a
   # signer script means changing these lines too, which takes the Workflows
   # permission; scripts/test_release_scripts.sh checks that they match.
+  #
+  # One-time setup of the signing account (RELEASING.md, "The signing
+  # scripts"): in the signing account, open this file on main at github.com,
+  # copy the line below without its leading "#", paste it into Windows
+  # PowerShell and press Enter. It runs install_signer.ps1 from main only if
+  # its SHA-256 is the one pinned here.
+  #   [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $c = (Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/cretula/cretula/branches/main).commit.sha; $u = "https://raw.githubusercontent.com/cretula/cretula/$c"; $f = "$env:TEMP\install_signer.ps1"; Invoke-WebRequest -UseBasicParsing "$u/ops/signer/install_signer.ps1" -OutFile $f; $w = (Invoke-WebRequest -UseBasicParsing "$u/.github/workflows/release-candidate.yml").Content; if ($c -match '^[0-9a-f]{40}$' -and $w -match ('(?m)^ +' + (Get-FileHash $f).Hash.ToLower() + '  ops/signer/install_signer\.ps1\r?$')) { powershell -NoProfile -ExecutionPolicy Bypass -File $f -Commit $c } else { Write-Host 'STOP: install_signer.ps1 is not the one pinned on main' -ForegroundColor Red }
   SIGNER_SCRIPTS_SHA256: |
-    730c2992a9e0f5e1a3d74f0ab7feeaeca3b85719d7509059aec870ca2c56d136  ops/signer/messages.zh-TW.txt
-    dc293b738b5776021de29b7bc13fde4c00c03dda36c620de621159c859ad5658  ops/signer/run.ps1
-    32fa33a060f0773e42f9d5f67076e5c6d0048b0d9568a56cdfdfc2bbe4f5646e  ops/signer/sign_release.ps1
+    29413fbd341ac713175609dd52fc6c39815bfbd77a549f8f8689d43d2ba940f8  ops/signer/install_signer.ps1
+    0002fb8c58be4a1ce58065f2183f860c9a9db5eaef0a3e6b99b4fbce0c554b60  ops/signer/messages.zh-TW.txt
+    c778b8b5699bacae97d92fcabb620d4fc258a31204275595c96339e8926e396d  ops/signer/run.ps1
+    b89e4c4e6aa019fdca4f8dd9ab63325d5450f9ed83aaf316285c469ef3cf5dfd  ops/signer/sign_release.ps1
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1

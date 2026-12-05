@@ -446,6 +446,8 @@ t "only release-candidate/list-status can write commit statuses (every workflow)
     expect_ok "ok: only release-candidate.yml/list-status" wf status-writers
 t "the signer pins in release-candidate.yml match ops/signer/" expect_ok "ok: the signer pins" wf signer-pins
 t "no workflow step names ops/signer" expect_ok "ok: no workflow step names ops/signer" wf signer-not-run
+t "the one-time setup command checks install_signer.ps1 against its pin; RELEASING.md quotes it" \
+    expect_ok "ok: the install command" wf install-command
 
 wf first-step-run > "$tmp/start.sh"
 start() {
@@ -637,6 +639,7 @@ mut() {
     mkdir -p "$wx/mut/.github" "$wx/mut/ops"
     cp -R "$top/.github/workflows" "$wx/mut/.github/"
     cp -R "$top/ops/signer" "$wx/mut/ops/"
+    cp "$top/RELEASING.md" "$wx/mut/"
     rc=$wx/mut/.github/workflows/release-candidate.yml
     case $1 in
     status-perm) rsub "$rc" "      statuses: write" "      statuses: write${nl}      contents: write" ;;
@@ -651,6 +654,9 @@ mut() {
     pin) printf '\n' >> "$wx/mut/ops/signer/run.ps1" ;;
     runs-signer) rsub "$wx/mut/.github/workflows/release.yml" "run: printf '%s' \"\$RELEASE_SCRIPTS_SHA256\"" "run: pwsh ops/signer/run.ps1; printf '%s' \"\$RELEASE_SCRIPTS_SHA256\"" ;;
     other-desc) rsub "$wx/mut/ops/signer/sign_release.ps1" ' ci-run=$($info.CiRun)"' ' run=$($info.CiRun)"' ;;
+    install-unchecked) rsub "$rc" "if (\$c -match '^[0-9a-f]{40}\$' -and \$w -match" "if (\$true -or \$w -match" ;;
+    install-pin) printf '\n' >> "$wx/mut/ops/signer/install_signer.ps1" ;;
+    install-doc) rsub "$wx/mut/RELEASING.md" "-File \$f -Commit \$c }" "-File \$f }" ;;
     esac || return 1
     ruby "$here/check_release_workflow.rb" "$wx/mut" "$2"
 }
@@ -666,6 +672,9 @@ t "caught: another workflow gets write-all" expect_fail "statuses: write in" mut
 t "caught: a signer script changed without its pin" expect_fail "update SIGNER_SCRIPTS_SHA256" mut pin signer-pins
 t "caught: a workflow runs a signer script" expect_fail "names ops/signer" mut runs-signer signer-not-run
 t "caught: the signing script builds another description" expect_fail "does not build the same description" mut other-desc candidate-status
+t "caught: the setup command runs the installer unchecked" expect_fail "not the reviewed one" mut install-unchecked install-command
+t "caught: install_signer.ps1 changed without its pin" expect_fail "update SIGNER_SCRIPTS_SHA256" mut install-pin signer-pins
+t "caught: RELEASING.md quotes another setup command" expect_fail "does not quote the install command" mut install-doc install-command
 summary release.yml
 
 exit "$failed"

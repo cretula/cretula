@@ -48,7 +48,22 @@ R = load_wf(File.join($wfdir, 'release.yml'))
 JOBS = R['jobs'] || {}
 RC = load_wf(File.join($wfdir, 'release-candidate.yml'))
 RC_JOBS = RC['jobs'] || {}
-SIGNER = %w[messages.zh-TW.txt run.ps1 sign_release.ps1].freeze
+SIGNER = %w[install_signer.ps1 messages.zh-TW.txt run.ps1 sign_release.ps1].freeze
+INSTALL_PREFIX = '  #   [Net.ServicePointManager]'.freeze
+# The one-time setup command: install_signer.ps1 from the commit main
+# points at, run only if its SHA-256 is pinned in release-candidate.yml of
+# that commit.
+INSTALL_CMD = [
+  %q([Net.ServicePointManager]::SecurityProtocol = 'Tls12';),
+  %q($c = (Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/cretula/cretula/branches/main).commit.sha;),
+  %q($u = "https://raw.githubusercontent.com/cretula/cretula/$c";),
+  %q($f = "$env:TEMP\install_signer.ps1";),
+  %q(Invoke-WebRequest -UseBasicParsing "$u/ops/signer/install_signer.ps1" -OutFile $f;),
+  %q($w = (Invoke-WebRequest -UseBasicParsing "$u/.github/workflows/release-candidate.yml").Content;),
+  %q[if ($c -match '^[0-9a-f]{40}$' -and $w -match ('(?m)^ +' + (Get-FileHash $f).Hash.ToLower() + '  ops/signer/install_signer\.ps1\r?$'))],
+  %q[{ powershell -NoProfile -ExecutionPolicy Bypass -File $f -Commit $c }],
+  %q[else { Write-Host 'STOP: install_signer.ps1 is not the one pinned on main' -ForegroundColor Red }]
+].join(' ').freeze
 STATUS_STEP = "Record the list's SHA-256 on the candidate commit".freeze
 STATUS_DESC = 'desc="release-v$VERSION.txt sha256=$LIST_SHA256 ci-run=$CI_RUN"'.freeze
 CANDIDATE_IF = [
@@ -397,6 +412,19 @@ when 'signer-pins'
   end
   die("pinned signer scripts: #{names.inspect}") unless names == SIGNER
   ok('the signer pins in release-candidate.yml match ops/signer/')
+
+when 'install-command'
+  # The one-time setup command sits in a comment of release-candidate.yml
+  # (changing it takes the Workflows permission), RELEASING.md quotes it
+  # word for word, and it runs install_signer.ps1 only after comparing its
+  # SHA-256 with the pin for ops/signer/install_signer.ps1.
+  rc_text = File.read(File.join($wfdir, 'release-candidate.yml'))
+  lines = rc_text.lines.map(&:chomp).select { |l| l.start_with?(INSTALL_PREFIX) }
+  die("release-candidate.yml: #{lines.size} install command lines") unless lines.size == 1
+  cmd = lines[0].sub(/\A  #   /, '')
+  die("the install command is not the reviewed one:\n#{cmd}") unless cmd == INSTALL_CMD
+  die('RELEASING.md does not quote the install command as it is') unless File.read(File.join($root, 'RELEASING.md')).include?(cmd)
+  ok('the install command checks install_signer.ps1 against its pin, and RELEASING.md quotes it')
 
 when 'signer-not-run'
   # No workflow step names a file under ops/signer/: the signer scripts

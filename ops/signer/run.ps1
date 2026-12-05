@@ -10,24 +10,31 @@ install_signer.ps1) starts it:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File C:\cretula-sign\bin\run.ps1 [-Rehearsal]
 
-1. Reads bin\reviewed.sha256 (one line per file: <64 hex> <file name>,
-   sha256sum style). It must list run.ps1, sign_release.ps1,
-   messages.zh-TW.txt and, for real signing, release-key.conf, the owner's
-   file with the release keys.
+1. Removes what an interrupted update may have left in bin (<name>.new for
+   the three scripts and reviewed.sha256), then reads bin\reviewed.sha256
+   (one line per file: <64 hex> <file name>, sha256sum style). It must list
+   run.ps1, sign_release.ps1, messages.zh-TW.txt and, for real signing,
+   release-key.conf, the owner's file with the release keys.
 2. Update, unless -NoUpdate. Anonymous GET requests to api.github.com only:
    the commit main points at; the git blob SHA-1 of ops/signer/run.ps1,
    sign_release.ps1 and messages.zh-TW.txt in that commit (folder listing);
    and SIGNER_SCRIPTS_SHA256 in .github/workflows/release-candidate.yml of
-   that commit, which pins the SHA-256 of the same three files. A file
-   whose git blob SHA in bin differs from main's is downloaded from the
-   same commit (contents API) into memory, and taken only if its git blob
-   SHA is the one the listing gave and its SHA-256 the pinned one. Then the
-   changed files are written to bin, reviewed.sha256 is rewritten (the
-   three files as they are now; every other line, such as the one for
-   release-key.conf, as it was), and run.ps1 starts again with -NoUpdate.
-   Without an answer from GitHub (no network, rate limit, an HTTP error)
-   the files in bin are used and the screen says so. When GitHub answers
-   but a check fails, nothing is written and the run stops.
+   that commit, which pins the SHA-256 of the same three files (and of
+   install_signer.ps1, which this file does not use). A file whose git
+   blob SHA in bin differs from main's is downloaded from the same commit
+   (contents API) into memory, and taken only if its git blob SHA is the
+   one the listing gave and its SHA-256 the pinned one. Then each changed
+   file is written as <name>.new and swapped in (one rename per file),
+   reviewed.sha256 is rewritten the same way (the three files as pinned;
+   every other line, such as the one for release-key.conf, as it was), and
+   run.ps1 starts again with -NoUpdate. When the files already are main's
+   but reviewed.sha256 is not (an update that stopped half way), only
+   reviewed.sha256 is rewritten.
+   Without an answer from GitHub (no network, the hourly limit of
+   anonymous requests, an HTTP error) the screen says why and asks whether
+   to go on with the files in bin; Enter cancels. When GitHub answers but a
+   check fails, nothing is written and the run stops, with what the failed
+   check means.
    release-key.conf is never updated. Keep the switch -NoUpdate in later
    versions: the run.ps1 that did the update starts the new one with it.
    The pin is in a workflow file so that changing a signer script also
@@ -44,7 +51,8 @@ install_signer.ps1) starts it:
    parses it as data. A rehearsal does not need it.
 5. Runs sign_release.ps1.
 
-Exit code: that of sign_release.ps1, or 1 when a check fails.
+Exit code: that of sign_release.ps1, or 1 when a check fails or the owner
+cancels.
 #>
 
 [CmdletBinding()]
@@ -58,6 +66,7 @@ $listName = 'reviewed.sha256'
 $confName = 'release-key.conf'
 $messagesName = 'messages.zh-TW.txt'
 $Managed = @('run.ps1', 'sign_release.ps1', $messagesName)
+$Pinned = @($Managed) + @('install_signer.ps1')
 $required = @($Managed)
 if (-not $Rehearsal) { $required += $confName }
 $ApiBase = 'https://api.github.com'
@@ -119,7 +128,27 @@ function Read-Reviewed([string]$path) {
     return $map
 }
 
-# ---------------------------------------------------------------- update
+# Writes $bytes to $path through <path>.new and one rename, so $path holds
+# either the old or the new content, never a part.
+function Write-FileSwap([string]$path, [byte[]]$bytes) {
+    $tmp = $path + '.new'
+    [IO.File]::WriteAllBytes($tmp, $bytes)
+    if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
+}
+
+# reviewed.sha256 from name -> hex, sorted by name.
+function Write-Reviewed([string]$dir, $map) {
+    $lines = foreach ($n in (@($map.Keys) | Sort-Object)) { $map[$n] + '  ' + $n }
+    Write-FileSwap (Join-Path $dir $listName) ($Ascii.GetBytes((@($lines) -join "`n") + "`n"))
+}
+
+# Deletes the <name>.new files an interrupted update can leave in $dir.
+function Remove-SwapLeftovers([string]$dir) {
+    foreach ($n in @($Managed) + @($listName)) {
+        $p = Join-Path $dir ($n + '.new')
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
+    }
+}
 
 # One anonymous GET to api.github.com: @{ Status = <HTTP status, 0 when
 # there was no answer>; Body = <parsed JSON or $null>; Error = <text> }.
@@ -162,8 +191,18 @@ function Get-GitHubWhy($r, [string]$what) {
     return "api.github.com answered HTTP $($r.Status) ($what)"
 }
 
-function New-Outcome([string]$result, [string]$why) {
-    return @{ Result = $result; Why = $why; Commit = ''; Bytes = $null; Blob = ''; Blobs = @{}; Pins = $null }
+# Code says what kind of answer it is, for the screen: 'limit' (HTTP 403 or
+# 429), 'network', 'http', or for a refusal 'no_signer', 'not_listed',
+# 'not_pinned', 'bad_answer'.
+function New-Outcome([string]$result, [string]$why, [string]$code = '') {
+    return @{ Result = $result; Why = $why; Code = $code; Commit = ''; Bytes = $null; Blob = ''; Blobs = @{}; Pins = $null }
+}
+
+function New-NoAnswer($r, [string]$what) {
+    $code = 'http'
+    if ($r.Status -eq 0) { $code = 'network' }
+    if ($r.Status -eq 403 -or $r.Status -eq 429) { $code = 'limit' }
+    return (New-Outcome 'unavailable' (Get-GitHubWhy $r $what) $code)
 }
 
 # The bytes of $path in $commit from the contents API, checked against the
@@ -171,37 +210,37 @@ function New-Outcome([string]$result, [string]$why) {
 # 'unavailable'.
 function Read-GitHubFile([string]$commit, [string]$path) {
     $r = Invoke-GitHubGet "/repos/$Repo/contents/${path}?ref=$commit"
-    if ($r.Status -eq 404) { return (New-Outcome 'refused' "main has no $path") }
-    if ($r.Status -ne 200) { return (New-Outcome 'unavailable' (Get-GitHubWhy $r $path)) }
+    if ($r.Status -eq 404) { return (New-Outcome 'refused' "main has no $path" 'no_signer') }
+    if ($r.Status -ne 200) { return (New-NoAnswer $r $path) }
     $b = $r.Body
     $sha = Get-Prop $b 'sha'
     $size = Get-Prop $b 'size'
     $content = Get-Prop $b 'content'
     if ((Get-Prop $b 'type') -cne 'file' -or (Get-Prop $b 'encoding') -cne 'base64' -or -not ($sha -is [string]) -or $sha -cnotmatch '^[0-9a-f]{40}$' -or
         -not ($size -is [int] -or $size -is [long]) -or $size -lt 0 -or $size -gt $MaxFileBytes -or -not ($content -is [string])) {
-        return (New-Outcome 'refused' "the answer for $path is not a file of at most $MaxFileBytes bytes")
+        return (New-Outcome 'refused' "the answer for $path is not a file of at most $MaxFileBytes bytes" 'bad_answer')
     }
-    try { $bytes = [Convert]::FromBase64String($content) } catch { return (New-Outcome 'refused' "the content of $path is not Base64") }
-    if ($bytes.Length -ne $size) { return (New-Outcome 'refused' "$path has $($bytes.Length) bytes, GitHub says $size") }
-    if ((Get-GitBlobSha $bytes) -cne $sha) { return (New-Outcome 'refused' "the content of $path does not have the blob SHA GitHub gave for it") }
+    try { $bytes = [Convert]::FromBase64String($content) } catch { return (New-Outcome 'refused' "the content of $path is not Base64" 'bad_answer') }
+    if ($bytes.Length -ne $size) { return (New-Outcome 'refused' "$path has $($bytes.Length) bytes, GitHub says $size" 'bad_answer') }
+    if ((Get-GitBlobSha $bytes) -cne $sha) { return (New-Outcome 'refused' "the content of $path does not have the blob SHA GitHub gave for it" 'not_listed') }
     $o = New-Outcome 'ok' ''
     $o.Bytes = $bytes
     $o.Blob = $sha
     return $o
 }
 
-# SIGNER_SCRIPTS_SHA256 from the workflow file: name -> SHA-256 for each of
-# the three files, or a string saying why not.
+# SIGNER_SCRIPTS_SHA256 from the workflow file: name -> SHA-256 for each
+# file in $Pinned, or a string saying why not.
 function Get-SignerPins([byte[]]$bytes) {
     $text = $Ascii.GetString($bytes)
     $pins = @{}
     foreach ($m in [regex]::Matches($text, '(?m)^[ \t]*([0-9a-f]{64})  ops/signer/([A-Za-z0-9._-]+)[ \t]*\r?$')) {
         $name = $m.Groups[2].Value
-        if ($Managed -cnotcontains $name) { return "$PinPath pins ops/signer/$name, which is not a signer script" }
+        if ($Pinned -cnotcontains $name) { return "$PinPath pins ops/signer/$name, which is not a signer script" }
         if ($pins.ContainsKey($name)) { return "$PinPath pins ops/signer/$name twice" }
         $pins[$name] = $m.Groups[1].Value
     }
-    foreach ($n in $Managed) {
+    foreach ($n in $Pinned) {
         if (-not $pins.ContainsKey($n)) { return "$PinPath does not pin ops/signer/$n" }
     }
     return $pins
@@ -209,35 +248,38 @@ function Get-SignerPins([byte[]]$bytes) {
 
 # What main holds: Result 'ok' with Commit, Blobs (name -> git blob SHA)
 # and Pins (name -> SHA-256); otherwise 'refused' or 'unavailable' with Why.
+# The branch is read by its full name (heads/main), so a tag called main
+# is never taken for it.
 function Get-MainSigner {
     $r = Invoke-GitHubGet "/repos/$Repo/branches/main"
-    if ($r.Status -ne 200) { return (New-Outcome 'unavailable' (Get-GitHubWhy $r 'branch main')) }
+    if ($r.Status -ne 200) { return (New-NoAnswer $r 'branch main') }
     $commit = Get-Prop (Get-Prop $r.Body 'commit') 'sha'
-    if (-not ($commit -is [string]) -or $commit -cnotmatch '^[0-9a-f]{40}$') { return (New-Outcome 'unavailable' 'the answer for branch main names no commit') }
+    if (-not ($commit -is [string]) -or $commit -cnotmatch '^[0-9a-f]{40}$') { return (New-Outcome 'unavailable' 'the answer for branch main names no commit' 'http') }
     $l = Invoke-GitHubGet "/repos/$Repo/contents/${SignerPath}?ref=$commit"
-    if ($l.Status -eq 404) { return (New-Outcome 'refused' "main ($commit) has no $SignerPath") }
-    if ($l.Status -ne 200) { return (New-Outcome 'unavailable' (Get-GitHubWhy $l $SignerPath)) }
+    if ($l.Status -eq 404) { return (New-Outcome 'refused' "main ($commit) has no $SignerPath" 'no_signer') }
+    if ($l.Status -ne 200) { return (New-NoAnswer $l $SignerPath) }
     $entries = @(@($l.Body) | Where-Object { $null -ne $_ })
     $o = New-Outcome 'ok' ''
     $o.Commit = $commit
     foreach ($n in $Managed) {
         $e = @($entries | Where-Object { [string](Get-Prop $_ 'name') -ceq $n })
         if ($e.Count -ne 1 -or (Get-Prop $e[0] 'type') -cne 'file' -or [string](Get-Prop $e[0] 'sha') -cnotmatch '^[0-9a-f]{40}$') {
-            return (New-Outcome 'refused' "main ($commit) has no file $SignerPath/$n")
+            return (New-Outcome 'refused' "main ($commit) has no file $SignerPath/$n" 'no_signer')
         }
         $o.Blobs[$n] = [string](Get-Prop $e[0] 'sha')
     }
     $w = Read-GitHubFile $commit $PinPath
     if ($w.Result -ne 'ok') { return $w }
     $pins = Get-SignerPins $w.Bytes
-    if ($pins -is [string]) { return (New-Outcome 'refused' $pins) }
+    if ($pins -is [string]) { return (New-Outcome 'refused' $pins 'not_pinned') }
     $o.Pins = $pins
     return $o
 }
 
-# Brings the three scripts in $dir to main's. Result 'current', 'updated'
-# (files and reviewed.sha256 written), 'unavailable' or 'refused' (nothing
-# written), with Commit and Why.
+# Brings the three scripts in $dir to main's. Result 'current', 'repaired'
+# (only reviewed.sha256 rewritten), 'updated' (files and reviewed.sha256
+# written), 'unavailable' or 'refused' (nothing written), with Commit, Why
+# and Code.
 function Update-Signer([string]$dir, $reviewed) {
     $main = Get-MainSigner
     if ($main.Result -ne 'ok') { return $main }
@@ -247,29 +289,64 @@ function Update-Signer([string]$dir, $reviewed) {
         $local = $null
         if (Test-Path -LiteralPath $path -PathType Leaf) { $local = [IO.File]::ReadAllBytes($path) }
         if ($null -ne $local -and (Get-GitBlobSha $local) -ceq $main.Blobs[$n]) {
-            if ((Get-Sha256Hex $local) -cne $main.Pins[$n]) { return (New-Outcome 'refused' "$SignerPath/$n on main does not have the SHA-256 pinned in $PinPath") }
+            if ((Get-Sha256Hex $local) -cne $main.Pins[$n]) { return (New-Outcome 'refused' "$SignerPath/$n on main does not have the SHA-256 pinned in $PinPath" 'not_pinned') }
             continue
         }
         $f = Read-GitHubFile $main.Commit "$SignerPath/$n"
         if ($f.Result -ne 'ok') { return $f }
-        if ($f.Blob -cne $main.Blobs[$n]) { return (New-Outcome 'refused' "$SignerPath/${n}: the downloaded file is not the one the folder listing names") }
-        if ((Get-Sha256Hex $f.Bytes) -cne $main.Pins[$n]) { return (New-Outcome 'refused' "$SignerPath/$n on main does not have the SHA-256 pinned in $PinPath") }
+        if ($f.Blob -cne $main.Blobs[$n]) { return (New-Outcome 'refused' "$SignerPath/${n}: the downloaded file is not the one the folder listing names" 'not_listed') }
+        if ((Get-Sha256Hex $f.Bytes) -cne $main.Pins[$n]) { return (New-Outcome 'refused' "$SignerPath/$n on main does not have the SHA-256 pinned in $PinPath" 'not_pinned') }
         $new[$n] = $f.Bytes
     }
     $o = New-Outcome 'current' ''
     $o.Commit = $main.Commit
-    if ($new.Count -eq 0) { return $o }
+    $map = @{}
+    foreach ($n in @($reviewed.Keys)) { if ($Managed -cnotcontains $n) { $map[$n] = $reviewed[$n] } }
+    foreach ($n in $Managed) { $map[$n] = $main.Pins[$n] }
+    if ($new.Count -eq 0) {
+        $stale = @($Managed | Where-Object { -not $reviewed.ContainsKey($_) -or $reviewed[$_] -cne $main.Pins[$_] })
+        if ($stale.Count -eq 0) { return $o }
+        Write-Reviewed $dir $map
+        $o.Result = 'repaired'
+        return $o
+    }
     foreach ($n in $Managed) {
-        if ($new.ContainsKey($n)) { [IO.File]::WriteAllBytes((Join-Path $dir $n), $new[$n]) }
+        if ($new.ContainsKey($n)) { Write-FileSwap (Join-Path $dir $n) $new[$n] }
     }
-    $lines = @()
-    foreach ($n in (@($reviewed.Keys) | Sort-Object)) {
-        if ($Managed -cnotcontains $n) { $lines += ($reviewed[$n] + '  ' + $n) }
-    }
-    foreach ($n in $Managed) { $lines += ((Get-FileSha256 (Join-Path $dir $n)) + '  ' + $n) }
-    [IO.File]::WriteAllText((Join-Path $dir $listName), (($lines -join "`n") + "`n"), $Ascii)
+    Write-Reviewed $dir $map
     $o.Result = 'updated'
     return $o
+}
+
+# What the screen does with an update result: 'restart', 'go', or a stop.
+# No answer from GitHub asks first; Enter cancels.
+function Confirm-Update($u) {
+    if ($u.Result -eq 'updated') {
+        Write-Host ((T 'update_done' 'Signer scripts updated from GitHub main; starting again with them. main: ') + $u.Commit) -ForegroundColor Green
+        return 'restart'
+    }
+    if ($u.Result -eq 'current') {
+        Write-Host ((T 'update_current' 'Signer scripts are those on GitHub main. main: ') + $u.Commit)
+        return 'go'
+    }
+    if ($u.Result -eq 'repaired') {
+        Write-Host ((T 'update_repaired' 'An earlier update had stopped half way; the record of hashes is fixed. main: ') + $u.Commit) -ForegroundColor Yellow
+        return 'go'
+    }
+    if ($u.Result -eq 'refused') {
+        Write-Host ''
+        Write-Host (T ('update_refused_' + $u.Code) 'The signer scripts on GitHub failed a check.') -ForegroundColor Red
+        Stop-Run 'update_refused' 'STOP: nothing was updated or signed. Tell the GM. ' $u.Why
+    }
+    if ($u.Code -eq 'limit') {
+        Write-Host (T 'update_limit' 'GitHub refused more anonymous requests from this network for now (60 an hour, the working account counts too).') -ForegroundColor Yellow
+    }
+    Write-Host ((T 'update_offline' 'Could not ask GitHub whether the signer scripts are current: ') + $u.Why) -ForegroundColor Yellow
+    Write-Host (T 'ask_update_offline' 'Type y and Enter to go on with the signer scripts already here; Enter alone cancels.')
+    $answer = [Console]::In.ReadLine()
+    if ($null -eq $answer -and $Rehearsal) { return 'go' }
+    if ($null -eq $answer -or $answer.Trim() -cne 'y') { Stop-Run 'cancelled' 'Cancelled; nothing was signed.' }
+    return 'go'
 }
 
 # ---------------------------------------------------------------- main
@@ -278,6 +355,7 @@ $item = Get-Item -LiteralPath $bin -Force
 if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     Stop-Run 'folder_bad' 'STOP: the program folder is a link, not a plain folder: ' $bin
 }
+Remove-SwapLeftovers $bin
 
 $listPath = Join-Path $bin $listName
 $reviewed = Read-Reviewed $listPath
@@ -302,23 +380,16 @@ if ((Test-Path -LiteralPath $messagesPath -PathType Leaf) -and (Get-FileSha256 $
 
 if (-not $NoUpdate) {
     Write-Host (T 'update_checking' 'Checking main on GitHub for newer signer scripts (read only, no sign-in) ...')
-    $u = Update-Signer $bin $reviewed
-    if ($u.Result -eq 'updated') {
-        Write-Host ((T 'update_done' 'Signer scripts updated from GitHub main; starting again with them. main: ') + $u.Commit) -ForegroundColor Green
-        Write-Host ''
+    $next = Confirm-Update (Update-Signer $bin $reviewed)
+    Write-Host ''
+    if ($next -eq 'restart') {
         $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $bin 'run.ps1'), '-NoUpdate')
         if ($Rehearsal) { $argList += '-Rehearsal' }
         & (Join-Path $PSHOME 'powershell.exe') @argList
         exit $LASTEXITCODE
     }
-    if ($u.Result -eq 'current') {
-        Write-Host ((T 'update_current' 'Signer scripts are those on GitHub main. main: ') + $u.Commit)
-    } elseif ($u.Result -eq 'refused') {
-        Stop-Run 'update_refused' 'STOP: the signer scripts on GitHub failed a check; nothing was updated or signed. Tell the GM. ' $u.Why
-    } else {
-        Write-Host ((T 'update_offline' 'Could not ask GitHub; using the signer scripts already here. ') + $u.Why) -ForegroundColor Yellow
-    }
-    Write-Host ''
+    $reviewed = Read-Reviewed $listPath
+    if ($null -eq $reviewed) { Stop-Run 'hash_list_bad' 'STOP: reviewed.sha256 is missing or malformed.' }
 }
 
 # Hash every listed file.

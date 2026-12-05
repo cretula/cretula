@@ -15,6 +15,12 @@ replaced by recorded answers, in a throwaway folder under %TEMP%:
     up to date, updated, a downloaded file whose git blob SHA differs from
     the listing or from its own answer, a SHA-256 that is not the pinned
     one, missing pins or files, no answer, a rate limit;
+  - an update that stopped half way, what the screen does with each update
+    result, the reason shown for each refusal, a tag called main;
+  - the one-time setup command from release-candidate.yml, run with the
+    web requests replaced: it starts only the pinned install_signer.ps1;
+  - the other Windows sessions and SafeNet's single logon setting (read
+    from the registry; test keys are made under HKCU and removed);
   - every screen text the scripts name exists in messages.zh-TW.txt, the
     scripts are ASCII, and the functions install_signer.ps1 and
     sign_release.ps1 copy from run.ps1 are the same text.
@@ -113,7 +119,7 @@ $utf8NoBom = New-Object Text.UTF8Encoding $false
 # ======================================================== static checks
 
 Write-Output 'static'
-foreach ($f in @('run.ps1', 'sign_release.ps1', 'install_signer.ps1', 'install_signer.cmd', 'test_signer.ps1')) {
+foreach ($f in @('run.ps1', 'sign_release.ps1', 'install_signer.ps1', 'test_signer.ps1')) {
     $b = [IO.File]::ReadAllBytes((Join-Path $here $f))
     $non = @($b | Where-Object { $_ -gt 0x7e -or ($_ -lt 0x20 -and $_ -ne 0x0a -and $_ -ne 0x0d -and $_ -ne 0x09) }).Count
     Check "$f is ASCII" ($non -eq 0) "$non other bytes"
@@ -130,14 +136,17 @@ $signText = [IO.File]::ReadAllText($signPs1)
 $used += [regex]::Matches($signText, "(?:Say|T|Stop-Signing\s+\d)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
 $used += @('ok', 'refused', 'missing', 'unavailable') | ForEach-Object { 'rehearsal_github_' + $_ }
 $used += @('session_admin', 'session_unknown', 'session_admin_rehearsal', 'session_unknown_rehearsal')
+$used += @('not_in_repo', 'not_on_main', 'not_actions', 'not_success', 'other_list') | ForEach-Object { 'github_refused_' + $_ }
+$used += @('no_signer', 'not_listed', 'not_pinned', 'bad_answer') | ForEach-Object { 'update_refused_' + $_ }
 $used += [regex]::Matches([IO.File]::ReadAllText($runPs1), "(?:T|Stop-Run)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
 $missingKeys = @($used | Sort-Object -Unique | Where-Object { -not $msgKeys.ContainsKey($_) })
 Check 'every screen text the scripts name is in messages.zh-TW.txt' ($missingKeys.Count -eq 0) ($missingKeys -join ', ')
 $runF = Get-FunctionTexts $runPs1
 $insF = Get-FunctionTexts $installPs1
 $signF = Get-FunctionTexts $signPs1
-$shared = @('Get-Hex', 'Get-Sha256Hex', 'Get-FileSha256', 'Get-GitBlobSha', 'Read-Reviewed', 'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable',
-    'Get-GitHubWhy', 'New-Outcome', 'Read-GitHubFile', 'Get-SignerPins', 'Get-MainSigner')
+$shared = @('Get-Hex', 'Get-Sha256Hex', 'Get-FileSha256', 'Get-GitBlobSha', 'Read-Reviewed', 'Write-FileSwap', 'Write-Reviewed',
+    'Remove-SwapLeftovers', 'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable', 'Get-GitHubWhy', 'New-Outcome', 'New-NoAnswer', 'Read-GitHubFile',
+    'Get-SignerPins', 'Get-MainSigner')
 $diff = @($shared | Where-Object { -not $insF.ContainsKey($_) -or $insF[$_] -cne $runF[$_] })
 Check 'install_signer.ps1 copies its GitHub functions from run.ps1 unchanged' ($diff.Count -eq 0) ($diff -join ', ')
 $diff = @(@('Get-Hex', 'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable', 'Get-GitHubWhy') | Where-Object { $signF[$_] -cne $runF[$_] })
@@ -148,7 +157,7 @@ Check 'sign_release.ps1 has the same request functions as run.ps1' ($diff.Count 
 Write-Output 'sign_release.ps1: the list against GitHub'
 $fn = @('Read-Messages', 'T', 'Get-Hex', 'Get-Sha256', 'Test-ManifestName', 'Test-Manifest',
     'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable', 'Get-GitHubWhy', 'Test-ActionsBot', 'Get-StatusDescription', 'Test-ListOnGitHub',
-    'Confirm-OnGitHub', 'Confirm-ListHash', 'Confirm-Version')
+    'Confirm-OnGitHub', 'Confirm-ListHash', 'Confirm-Version', 'Get-NoAnswerCode')
 $vars = @('Header', 'MaxManifestBytes', 'ApiBase', 'Repo', 'StatusContext', 'ActionsBotLogin', 'ActionsBotId', 'Ascii', 'Utf8')
 . ([scriptblock]::Create((Get-Defs $signPs1 $fn $vars)))
 $Msg = Read-Messages $messagesFile
@@ -170,7 +179,7 @@ $m = [regex]::Match($rcText, 'desc="([^"]+)"')
 $wfDesc = $m.Groups[1].Value.Replace('$VERSION', $info.Version).Replace('$LIST_SHA256', $info.ListHash).Replace('$CI_RUN', $info.CiRun)
 Check 'the description is the one release-candidate.yml writes' ($m.Success -and $wfDesc -ceq (Get-StatusDescription $info) -and $wfDesc -ceq $good) $wfDesc
 Check 'the status context is the one release-candidate.yml writes' ($rcText.Contains('\"context\":\"' + $StatusContext + '\"'))
-$cmpPath = "/repos/cretula/cretula/compare/main...$commit"
+$cmpPath = "/repos/cretula/cretula/compare/heads/main...$commit"
 $stPath = "/repos/cretula/cretula/commits/$commit/statuses?per_page=100"
 $bot = @{ login = 'github-actions[bot]'; id = 41898282; type = 'Bot' }
 function Status($desc, $creator = $bot, $state = 'success', $context = 'cretula/release-list') {
@@ -194,7 +203,7 @@ ListCase 'matches, main is 2 commits ahead' 'ok' (Compare-Answer 'behind' 2) @((
 ListCase 'newest of two statuses matches' 'ok' (Compare-Answer 'identical' 0) @((Status $good), (Status ($good.Replace('47150000002', '47150000001'))))
 ListCase 'context in other letter case is the same context' 'ok' (Compare-Answer 'identical' 0) @((Status $good $bot 'success' 'Cretula/Release-List'))
 ListCase 'a status of another context only: no status' 'missing' (Compare-Answer 'identical' 0) @((Status 'ci passed' $bot 'success' 'ci'))
-ListCase 'description has another SHA-256' 'refused' (Compare-Answer 'identical' 0) @((Status ($good.Replace($info.ListHash, ('a' * 64))))) -1 'GitHub Actions recorded'
+ListCase 'description has another SHA-256' 'refused' (Compare-Answer 'identical' 0) @((Status ($good.Replace($info.ListHash, ('a' * 64))))) -1 'the candidate job recorded'
 ListCase 'description has another ci run' 'refused' (Compare-Answer 'identical' 0) @((Status ($good.Replace('47150000002', '47150000003'))))
 ListCase 'description has another version' 'refused' (Compare-Answer 'identical' 0) @((Status ($good.Replace('0.2.0', '0.2.1'))))
 ListCase 'newest status differs, an older one matches' 'refused' (Compare-Answer 'identical' 0) @((Status ($good.Replace('47150000002', '47150000009'))), (Status $good))
@@ -213,6 +222,33 @@ ListCase 'rate limit on the statuses request (403)' 'unavailable' (Compare-Answe
 ListCase 'rate limit (429)' 'unavailable' 429 403
 ListCase 'server error (502)' 'unavailable' (Compare-Answer 'identical' 0) 502
 ListCase 'no status on the commit' 'missing' (Compare-Answer 'identical' 0) @()
+
+# The reason the screen gives.
+function CodeCase([string]$label, [string]$want, $cmp, $statuses) {
+    $script:Routes = @{}
+    if ($cmp -is [int]) { Set-Route $cmpPath $cmp $null 'simulated' } else { Set-Route $cmpPath 200 $cmp }
+    if ($statuses -is [int]) { Set-Route $stPath $statuses $null 'simulated' } else { Set-Route $stPath 200 (JArray $statuses) }
+    $r = Test-ListOnGitHub $info
+    Check $label ($r.Code -ceq $want) ("got $($r.Result) $($r.Code)")
+}
+CodeCase 'reason: not on main' 'not_on_main' (Compare-Answer 'diverged' 1 ('9' * 40)) @((Status $good))
+CodeCase 'reason: not in the repository' 'not_in_repo' 404 @((Status $good))
+CodeCase 'reason: a status not made by GitHub Actions' 'not_actions' (Compare-Answer 'identical' 0) @((Status $good @{ login = 'h4lo-void'; id = 355868917; type = 'User' }))
+CodeCase 'reason: the status is not success' 'not_success' (Compare-Answer 'identical' 0) @((Status $good $bot 'failure'))
+CodeCase 'reason: another list was recorded' 'other_list' (Compare-Answer 'identical' 0) @((Status ($good.Replace('0.2.0', '0.2.1'))))
+CodeCase 'reason: the hourly limit of anonymous requests (403)' 'limit' (Compare-Answer 'identical' 0) 403
+CodeCase 'reason: the hourly limit (429)' 'limit' 429 403
+CodeCase 'reason: no network' 'network' 0 0
+
+# A tag called main pointing at the commit must not count as the branch:
+# only heads/main is asked.
+$script:Routes = @{}
+Set-Route "/repos/cretula/cretula/compare/main...$commit" 200 (Compare-Answer 'identical' 0)
+Set-Route "/repos/cretula/cretula/compare/refs/tags/main...$commit" 200 (Compare-Answer 'identical' 0)
+Set-Route $cmpPath 200 (Compare-Answer 'diverged' 1 ('9' * 40))
+Set-Route $stPath 200 (JArray @((Status $good)))
+$r = Test-ListOnGitHub $info
+Check 'a tag called main on the commit is not taken for the branch main' ($r.Result -eq 'refused' -and $r.Code -eq 'not_on_main') ("got $($r.Result) $($r.Code)")
 
 # What the screen does with each answer. Input is typed through [Console]::SetIn.
 $realIn = [Console]::In
@@ -315,12 +351,37 @@ Check 'screen: pc open: one line, pc + session_standard (still signed in, standa
 $got = Run-SessionScreen (Quser @($qHead, $qAdmin, $qSigner)) @('S-1-5-21-1-1-1-1004')
 Check 'screen: pcadmin open: stop before anything else' ($got -ceq 'STOP 1 session_admin') $got
 
+# ======================================================== SafeNet single logon
+
+Write-Output 'sign_release.ps1: SafeNet single logon (registry, read only; test keys under HKCU made and removed here)'
+. ([scriptblock]::Create((Get-Defs $signPs1 @('Get-SingleLogonOn') @('SingleLogonKeys'))))
+$realOn = Get-SingleLogonOn
+Check ('this machine: single logon is not set anywhere (' + $realOn.Count + ' places)') ($realOn.Count -eq 0) ($realOn -join '; ')
+$testRoot = 'HKCU:\Software\cretula-signer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+try {
+    foreach ($k in 'on', 'off', 'text', 'none') { [void](New-Item -Path "$testRoot\$k" -Force) }
+    [void](New-ItemProperty -Path "$testRoot\on" -Name 'SingleLogon' -PropertyType DWord -Value 1)
+    [void](New-ItemProperty -Path "$testRoot\off" -Name 'SingleLogon' -PropertyType DWord -Value 0)
+    [void](New-ItemProperty -Path "$testRoot\text" -Name 'SingleLogon' -PropertyType String -Value '1')
+    $SingleLogonKeys = @("$testRoot\on", "$testRoot\off", "$testRoot\none", "$testRoot\missing")
+    $on = Get-SingleLogonOn
+    Check 'single logon: a key set to 1 is reported, 0 or absent is not' ($on.Count -eq 1 -and $on[0] -ceq "$testRoot\on\SingleLogon=1") ($on -join '; ')
+    $SingleLogonKeys = @("$testRoot\text")
+    Check 'single logon: set as text "1" is reported too' ((Get-SingleLogonOn).Count -eq 1)
+    $SingleLogonKeys = @("$testRoot\off", "$testRoot\none", "$testRoot\missing")
+    Check 'single logon: off everywhere' ((Get-SingleLogonOn).Count -eq 0)
+} finally {
+    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+}
+Check 'single logon: the test keys are removed' (-not (Test-Path -LiteralPath $testRoot))
+
 # ======================================================== B: update and setup
 
 Write-Output 'run.ps1 and install_signer.ps1: scripts from main'
 $fn = @('Get-Hex', 'Get-Sha256Hex', 'Get-FileSha256', 'Get-GitBlobSha', 'Read-Reviewed', 'Get-Prop',
-    'Get-Printable', 'Get-GitHubWhy', 'New-Outcome', 'Read-GitHubFile', 'Get-SignerPins', 'Get-MainSigner', 'Update-Signer')
-$vars = @('listName', 'confName', 'messagesName', 'Managed', 'ApiBase', 'Repo', 'SignerPath', 'PinPath', 'MaxFileBytes', 'Ascii')
+    'Get-Printable', 'Get-GitHubWhy', 'New-Outcome', 'Read-GitHubFile', 'Get-SignerPins', 'Get-MainSigner', 'Update-Signer',
+    'Write-FileSwap', 'Write-Reviewed', 'Remove-SwapLeftovers', 'New-NoAnswer', 'Confirm-Update', 'T')
+$vars = @('listName', 'confName', 'messagesName', 'Managed', 'Pinned', 'ApiBase', 'Repo', 'SignerPath', 'PinPath', 'MaxFileBytes', 'Ascii')
 . ([scriptblock]::Create((Get-Defs $runPs1 $fn $vars)))
 . ([scriptblock]::Create((Get-Defs $installPs1 @('Install-Signer') @())))
 function Invoke-GitHubGet([string]$path) { & $MockGet $path }
@@ -330,12 +391,12 @@ function Invoke-GitHubGet([string]$path) { & $MockGet $path }
 Check 'git blob SHA of "hello\n"' ((Get-GitBlobSha ([Text.Encoding]::ASCII.GetBytes("hello`n"))) -ceq 'ce013625030ba8dba906f756967f9e9ca394464a')
 $pins = Get-SignerPins ([IO.File]::ReadAllBytes($rcFile))
 $pinOk = $pins -isnot [string]
-if ($pinOk) { foreach ($n in $Managed) { $pinOk = $pinOk -and ($pins[$n] -ceq (Get-FileSha256 (Join-Path $here $n))) } }
+if ($pinOk) { foreach ($n in $Pinned) { $pinOk = $pinOk -and ($pins[$n] -ceq (Get-FileSha256 (Join-Path $here $n))) } }
 Check 'SIGNER_SCRIPTS_SHA256 in release-candidate.yml pins these files' $pinOk ([string]$pins)
 
 $mainCommit = 'c0ffee00000000000000000000000000000000aa'
 $mainFiles = @{}
-foreach ($n in $Managed) { $mainFiles[$n] = [IO.File]::ReadAllBytes((Join-Path $here $n)) }
+foreach ($n in $Pinned) { $mainFiles[$n] = [IO.File]::ReadAllBytes((Join-Path $here $n)) }
 function B64Lines([byte[]]$bytes) {
     $b = [Convert]::ToBase64String($bytes)
     $parts = for ($i = 0; $i -lt $b.Length; $i += 60) { $b.Substring($i, [Math]::Min(60, $b.Length - $i)) }
@@ -347,7 +408,7 @@ function FileAnswer([byte[]]$bytes, [string]$sha = '') {
 }
 function PinsText($pins) {
     $t = "name: release-candidate`nenv:`n  SIGNER_SCRIPTS_SHA256: |`n"
-    foreach ($n in $Managed) { if ($pins.ContainsKey($n)) { $t += '    ' + $pins[$n] + '  ops/signer/' + $n + "`n" } }
+    foreach ($n in $Pinned) { if ($pins.ContainsKey($n)) { $t += '    ' + $pins[$n] + '  ops/signer/' + $n + "`n" } }
     return [Text.Encoding]::ASCII.GetBytes($t)
 }
 # A main with the three files of this folder; $tweak changes one part.
@@ -355,16 +416,17 @@ function Set-Main([string]$tweak = '') {
     $script:Routes = @{}
     Set-Route '/repos/cretula/cretula/branches/main' 200 (J @{ name = 'main'; commit = @{ sha = $mainCommit } })
     $listing = @()
-    foreach ($n in $Managed) {
+    foreach ($n in $Pinned) {
         if ($tweak -eq 'listing-no-messages' -and $n -eq 'messages.zh-TW.txt') { continue }
         $listing += @{ name = $n; type = 'file'; sha = (Get-GitBlobSha $mainFiles[$n]); size = $mainFiles[$n].Length }
     }
     $listing += @{ name = 'test_signer.ps1'; type = 'file'; sha = ('e' * 40); size = 1 }
     Set-Route "/repos/cretula/cretula/contents/ops/signer?ref=$mainCommit" 200 (JArray $listing)
     $pins = @{}
-    foreach ($n in $Managed) { $pins[$n] = Get-Sha256Hex $mainFiles[$n] }
+    foreach ($n in $Pinned) { $pins[$n] = Get-Sha256Hex $mainFiles[$n] }
     if ($tweak -eq 'pin-wrong') { $pins['sign_release.ps1'] = 'f' * 64 }
     if ($tweak -eq 'pin-missing') { $pins.Remove('run.ps1') }
+    if ($tweak -eq 'pin-missing-installer') { $pins.Remove('install_signer.ps1') }
     Set-Route "/repos/cretula/cretula/contents/.github/workflows/release-candidate.yml?ref=$mainCommit" 200 (FileAnswer (PinsText $pins))
     foreach ($n in $Managed) {
         Set-Route "/repos/cretula/cretula/contents/ops/signer/${n}?ref=$mainCommit" 200 (FileAnswer $mainFiles[$n])
@@ -432,13 +494,55 @@ Check 'update: a second run finds bin up to date' ($r.Result -eq 'current' -and 
 [void](UpdateCase 'update: no network: bin is used as it is' 'branch-network' 'unavailable' 'no answer from api.github.com')
 [void](UpdateCase 'update: rate limit: bin is used as it is' 'listing-403' 'unavailable' 'HTTP 403')
 [void](UpdateCase 'update: network lost during a download: nothing written' 'file-network' 'unavailable' 'no answer')
+[void](UpdateCase 'update: the workflow file does not pin install_signer.ps1' 'pin-missing-installer' 'refused' 'does not pin ops/signer/install_signer.ps1')
+$r = $null
+foreach ($pair in @(@('listing-403', 'limit'), @('branch-network', 'network'), @('pin-wrong', 'not_pinned'), @('file-other-blob', 'not_listed'), @('no-signer', 'no_signer'))) {
+    $d = New-Bin ('c-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    Set-Main $pair[0]
+    $r = Update-Signer $d (Read-Reviewed (Join-Path $d 'reviewed.sha256'))
+    Check ('update: ' + $pair[0] + ' is shown as ' + $pair[1]) ($r.Code -ceq $pair[1]) ("got $($r.Result) $($r.Code)")
+}
 
-function InstallCase([string]$label, [string]$tweak, [string]$want, [scriptblock]$prepare) {
+# An update that stopped half way: the scripts are main's already, but
+# reviewed.sha256 still has the old lines; and a <name>.new left behind.
+$d = New-Bin ('h-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)) -Current
+$p = Join-Path $d 'reviewed.sha256'
+[IO.File]::WriteAllLines($p, @([IO.File]::ReadAllLines($p) | ForEach-Object { if ($_ -match 'sign_release') { ('5' * 64) + '  sign_release.ps1' } else { $_ } }))
+[IO.File]::WriteAllText((Join-Path $d 'run.ps1.new'), 'half written')
+[IO.File]::WriteAllText((Join-Path $d 'reviewed.sha256.new'), 'half written')
+Remove-SwapLeftovers $d
+Check 'half way: the .new files are removed at start' (-not (Test-Path (Join-Path $d 'run.ps1.new')) -and -not (Test-Path (Join-Path $d 'reviewed.sha256.new')))
+Set-Main ''
+$r = Update-Signer $d (Read-Reviewed $p)
+$rev = Read-Reviewed $p
+Check 'half way: the next start repairs reviewed.sha256' ($r.Result -eq 'repaired' -and $rev['sign_release.ps1'] -ceq (Get-Sha256Hex $mainFiles['sign_release.ps1']) -and $rev['release-key.conf'] -ceq (Get-Sha256Hex $confBytes)) "got $($r.Result)"
+$r = Update-Signer $d $rev
+Check 'half way: after the repair bin is up to date' ($r.Result -eq 'current') "got $($r.Result)"
+Check 'half way: no .new file is left after an update' (@(Get-ChildItem -LiteralPath $d -Filter '*.new').Count -eq 0)
+
+# What the screen does with an update result. Input through [Console]::SetIn.
+function Stop-Run([string]$key, [string]$english, [string]$extra = '') { [void](T $key $english); throw "STOP $key" }
+function UpdateScreen([string]$label, [string]$want, $u, [string]$typed) {
+    [Console]::SetIn((New-Object IO.StringReader $typed))
+    try { $got = Confirm-Update $u 6>$null } catch { $got = $_.Exception.Message } finally { [Console]::SetIn($realIn) }
+    Check $label ($got -ceq $want) "got '$got'"
+}
+$limit = New-Outcome 'unavailable' 'api.github.com refused the anonymous request (branch main, HTTP 403; hourly limit?)' 'limit'
+UpdateScreen 'update screen: hourly limit, Enter cancels' 'STOP cancelled' $limit "`n"
+UpdateScreen 'update screen: hourly limit, ended input cancels' 'STOP cancelled' $limit ''
+UpdateScreen 'update screen: hourly limit, y goes on with bin' 'go' $limit "y`n"
+UpdateScreen 'update screen: no network, y goes on' 'go' (New-Outcome 'unavailable' 'no answer' 'network') "y`n"
+UpdateScreen 'update screen: refused, stops with the reason' 'STOP update_refused' (New-Outcome 'refused' 'x' 'not_pinned') "y`n"
+UpdateScreen 'update screen: updated, starts again' 'restart' (New-Outcome 'updated' '') ''
+UpdateScreen 'update screen: repaired, goes on' 'go' (New-Outcome 'repaired' '') ''
+UpdateScreen 'update screen: current, goes on' 'go' (New-Outcome 'current' '') ''
+
+function InstallCase([string]$label, [string]$tweak, [string]$want, [scriptblock]$prepare, [string]$commitArg = '') {
     $d = New-Bin ('i-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)) -Empty
     & $prepare $d
     $before = Get-Snapshot $d
     Set-Main $tweak
-    $r = Install-Signer $d
+    $r = Install-Signer $d $commitArg
     $ok = $r.Result -eq $want
     if ($want -ne 'installed') { $ok = $ok -and ((Get-Snapshot $d) -ceq $before) }
     Check $label $ok ("got $($r.Result): $($r.Why)")
@@ -462,6 +566,51 @@ Check 'setup: its current hash is recorded and the screen says so' ($rev['releas
 [void](InstallCase 'setup: a file whose blob SHA differs: nothing written' 'file-other-blob' 'refused' { param($d) [IO.File]::WriteAllBytes((Join-Path $d 'release-key.conf'), $confBytes) })
 [void](InstallCase 'setup: a file that is not the pinned one: nothing written' 'pin-wrong' 'refused' { param($d) })
 [void](InstallCase 'setup: no network: nothing written' 'branch-network' 'unavailable' { param($d) })
+[void](InstallCase 'setup: the command''s commit is main''s: installed' '' 'installed' { param($d) } $mainCommit)
+[void](InstallCase 'setup: main moved after the command read it: nothing written' '' 'refused' { param($d) } ('1' * 40))
+
+# The one-time setup command, as release-candidate.yml shows it, run with
+# the web requests and the second PowerShell replaced: it starts
+# install_signer.ps1 only when its SHA-256 is the pinned one.
+$cmdLine = @($rcText.Split([char]10) | Where-Object { $_.StartsWith('  #   [Net.ServicePointManager]') })
+Check 'the setup command is one comment line in release-candidate.yml' ($cmdLine.Count -eq 1)
+$setupCmd = $cmdLine[0].TrimEnd([char]13).Substring(6)
+Check 'RELEASING.md quotes the setup command word for word' ([IO.File]::ReadAllText((Join-Path $here '..\..\RELEASING.md')).Contains($setupCmd))
+$installerBytes = [IO.File]::ReadAllBytes($installPs1)
+function Invoke-SetupCommand([byte[]]$served, [string]$pinFor) {
+    $script:Started = $null
+    $script:Served = $served
+    $pinsNow = @{}
+    foreach ($n in $Pinned) { $pinsNow[$n] = Get-Sha256Hex $mainFiles[$n] }
+    $pinsNow['install_signer.ps1'] = $pinFor
+    $script:Workflow = [Text.Encoding]::ASCII.GetString((PinsText $pinsNow))
+    $setupTemp = Join-Path $tmp ('s-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $setupTemp)
+    $oldTemp = $env:TEMP
+    $env:TEMP = $setupTemp
+    try {
+        & {
+            function Invoke-RestMethod { param([switch]$UseBasicParsing, [Parameter(Position = 0)][string]$Uri)
+                if ($Uri -cne 'https://api.github.com/repos/cretula/cretula/branches/main') { throw "unexpected $Uri" }
+                return [pscustomobject]@{ commit = [pscustomobject]@{ sha = $mainCommit } } }
+            function Invoke-WebRequest { param([switch]$UseBasicParsing, [Parameter(Position = 0)][string]$Uri, [string]$OutFile)
+                $base = "https://raw.githubusercontent.com/cretula/cretula/$mainCommit"
+                if ($Uri -ceq "$base/ops/signer/install_signer.ps1" -and $OutFile) { [IO.File]::WriteAllBytes($OutFile, $script:Served); return }
+                if ($Uri -ceq "$base/.github/workflows/release-candidate.yml" -and -not $OutFile) { return [pscustomobject]@{ Content = $script:Workflow } }
+                throw "unexpected $Uri" }
+            function powershell { $script:Started = ($args -join ' ') }
+            Invoke-Expression $setupCmd
+        } 6>$null
+    } finally { $env:TEMP = $oldTemp }
+    return $script:Started
+}
+$got = Invoke-SetupCommand $installerBytes (Get-Sha256Hex $installerBytes)
+Check 'setup command: the pinned installer is started with -File and -Commit <main>' ($null -ne $got -and $got.StartsWith('-NoProfile -ExecutionPolicy Bypass -File ') -and $got.EndsWith("\install_signer.ps1 -Commit $mainCommit")) "got '$got'"
+$tampered = [Text.Encoding]::ASCII.GetBytes([Text.Encoding]::ASCII.GetString($installerBytes) + "# changed`n")
+$got = Invoke-SetupCommand $tampered (Get-Sha256Hex $installerBytes)
+Check 'setup command: an installer that is not the pinned one is not started' ($null -eq $got) "got '$got'"
+$got = Invoke-SetupCommand $installerBytes ('0' * 64)
+Check 'setup command: a pin for another installer starts nothing' ($null -eq $got) "got '$got'"
 
 # ======================================================== run.ps1 as a whole, no update
 
@@ -489,6 +638,7 @@ RunCase 'run: a changed sign_release.ps1 stops it' 1 'sign_release.ps1' { param(
 RunCase 'run: a changed release-key.conf stops it' 1 'release-key.conf' { param($d) Add-Content -LiteralPath (Join-Path $d 'release-key.conf') -Value '# changed' } @()
 RunCase 'run: a file not in reviewed.sha256 stops it' 1 'extra.ps1' { param($d) [IO.File]::WriteAllText((Join-Path $d 'extra.ps1'), '#') } @()
 RunCase 'run: no reviewed.sha256 stops it' 1 'reviewed.sha256' { param($d) Remove-Item -LiteralPath (Join-Path $d 'reviewed.sha256') } @()
+RunCase 'run: a .new file an interrupted update left is removed, then it runs' 7 'stub ran' { param($d) [IO.File]::WriteAllText((Join-Path $d 'sign_release.ps1.new'), 'half') } @()
 RunCase 'run: real signing needs release-key.conf in reviewed.sha256' 1 'reviewed.sha256' {
     param($d)
     $p = Join-Path $d 'reviewed.sha256'
