@@ -118,8 +118,12 @@
 //! with `\\` for a backslash and `\u{<lower-case hex>}` for any whitespace
 //! or control character, every other character as is. Only the Base64 body
 //! is read; the text is then written again from it and must be exactly the
-//! input, so the lines above can be trusted as a summary of a proof that
-//! parses. The text version, the binary format byte and kind, and the hash
+//! input, so the lines above are a summary of a proof that parses. A name's
+//! format characters (bidirectional controls such as U+202E, zero-width
+//! characters such as U+200B) are written as is, so a summary line can
+//! display other text than the name it holds; read the name from the
+//! output of `cretula-verify`, which escapes them. Escaping them needs a
+//! new text version, planned for 0.3. The text version, the binary format byte and kind, and the hash
 //! rules are separate: a new summary line needs a new text version.
 //! Callers pulling a proof out of an issue may turn CRLF into LF and add
 //! the last LF before parsing; nothing else is normalized.

@@ -29,6 +29,14 @@
 //! the `frozen` feature. Writer families are the version-1 superset documented
 //! on [`crate::rules`]: touching sessions that are not reverted, plus every
 //! adoption's `to` actor.
+//!
+//! The container has no erasure holds: those live in the replay state, not
+//! under the database root. A version an open erasure holds is read here as
+//! an ordinary row while its bytes are in the slice, where the engine treats
+//! it as unreadable, so the result can differ from the engine's (an exact
+//! level where the engine has none). A writer family of `unattributed` also
+//! counts as a named family here. Binding the container to a state with its
+//! holds is planned for 0.3.
 
 use std::collections::{BTreeMap, BTreeSet};
 
