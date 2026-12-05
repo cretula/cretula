@@ -184,6 +184,7 @@ class Seal:
     id: bytes
     seq: int
     prev: bytes
+    root: bytes
     key: bytes
     signature: bytes
     message: bytes
@@ -278,7 +279,7 @@ def _decode_release(raw):
     actor = _text(fields["actor"], reason)
     _require(scope == "release" and chain == "release" and fields["state"] is ce.NULL,
              "release-not-release")
-    _hash(fields["root"], reason)
+    root = _hash(fields["root"], reason)
     _int(fields["time_ms"], 1, reason)
     seq = _int(fields["seq"], 1, "release-seq")
     prev = _optional_hash(fields["prev"], reason)
@@ -287,7 +288,7 @@ def _decode_release(raw):
     _require(ACTOR.fullmatch(actor) and actor != "unattributed", reason)
     _require(len(key) == 32 or actor in ROLES[:3], "release-not-release")
     sig = _signature(fields["signature"], key, reason)
-    return Seal(raw, ce.sha256(names.DOM_SEAL_ID + raw), seq, prev, key, sig,
+    return Seal(raw, ce.sha256(names.DOM_SEAL_ID + raw), seq, prev, root, key, sig,
                 _signing_message(names.DOM_SEAL, fields))
 
 
@@ -348,6 +349,24 @@ def _is_pin(seal, revoked, cuts):
     return revoked.get(seal.key, (None, None))[0] != "compromised" or seal.seq in cuts
 
 
+def _withdrawn_fork(anchor, cuts, chain):
+    """Whether the chain forks at a seq the newest anchor withdraws (A-3).
+
+    A withdrawal names (seq, seal_id): the chain's seal at that seq must be
+    one the list names, or a second seal there (the same body signed again)
+    would pass where the first is refused. A withdrawal is not pinned when
+    any cut sits below its seq; that exemption is the 0.2 rule (Mythos final
+    A, FA-1, to be narrowed in 0.3).
+    """
+    listed = set(anchor.withdrawn)
+    for seq, _ in anchor.withdrawn:
+        if any(cut < seq for cut in cuts):
+            continue
+        if seq <= len(chain) and (seq, chain[seq - 1].id) not in listed:
+            return True
+    return False
+
+
 def _require_release_floor(seals, release):
     """floor.release is one cell: the same seal id, or behind if the chain is shorter."""
     seq, sid = release
@@ -391,12 +410,16 @@ def decode(data, genesis, *, highest_anchor=None, floor=None):
         seal = _decode_release(data[start:stop])
         _require(seal.seq == len(release_chain) + 1, "release-seq")
         _require(seal.prev == prev, "release-prev")
+        # A seal by a key the anchors never named as a release key is refused
+        # before its signature is checked (ATK-2): no signature check each.
+        _require(ever.get(seal.key) == "release", "release-not-release-key")
         _require(_verify_signature(seal.key, seal.message, seal.signature), "release-bad-signature")
         _check_position(seal, ever, revoked, cuts)
         release_chain.append(seal)
         prev = seal.id
     if release_chain:
         _require(_is_pin(release_chain[-1], revoked, cuts), "release-unpinned")
+    _require(not _withdrawn_fork(anchor_chain[-1], cuts, release_chain), "release-withdrawn-mismatch")
     if floor is not None and floor.release is not None:
         _require_release_floor(release_chain, floor.release)
     return Bundle(anchor_chain, tuple(release_chain))
@@ -419,6 +442,10 @@ def check_endpoint(bundle, seal_ce, *, after=0):
     _require(seal.key in latest.keys[2], "release-endpoint-key")
     _require(seal.seq >= latest.floor and (seal.seq, seal.id) not in latest.withdrawn,
              "release-withdrawn")
+    # A withdrawal names one seal; the same body signed again under another
+    # seq is the same withdrawn release (A-3).
+    _require(not any(item.root == seal.root and (item.seq, item.id) in latest.withdrawn
+                     for item in bundle.seals), "release-withdrawn")
     return seal
 
 

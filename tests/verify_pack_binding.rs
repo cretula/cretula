@@ -364,6 +364,97 @@ fn a_withdrawn_body_signed_again_later_is_refused() {
     assert!(device.as_ref().is_err_and(|why| why.contains("release-withdrawn")), "{device:?}");
 }
 
+/// Mythos final A, FA-1: the A-3 pin is skipped once the newest anchor holds
+/// a cut below the withdrawn `seq`, and a routine rotation of the release
+/// key (KEY_MANAGEMENT.md, retire the old key with its cut at the last seal
+/// it signed) leaves such a cut. The new key signs B (`seq` 3), the owner
+/// withdraws B; a twin of B, or B's body signed again at `seq` 4, then
+/// passes offline and on a device. Someone who holds the current release
+/// key can do this; the withdrawn seal itself is still refused. This test
+/// pins today's behavior: it is a known gap, to be fixed in 0.3 by skipping
+/// the pin only for a cut that came after the withdrawal was listed. When
+/// that lands, the four accepted cases below turn into refusals.
+mod withdrawn_after_a_rotation {
+    use super::*;
+    use super::ci_common::epk;
+    use cretula::evidence::{PublicKey, Revocation, Revoked, Role};
+
+    const K2: u8 = 0x77;
+
+    fn keys(mut v: Vec<PublicKey>) -> Vec<PublicKey> {
+        v.sort_by_key(PublicKey::bytes);
+        v
+    }
+
+    fn verify_at(file: &[u8], trust: &[u8], profile: &ReleaseProfile, min: &AnchorStatement) -> Result<offline::PackReport, PackFault> {
+        let profile = profile.to_ce().expect("profile bytes");
+        offline::verify_pack(
+            file,
+            &PackInputs { trust_bundle: trust, genesis: genesis_id(), min_anchor: (min.seq, min.id().expect("id")), profile: &profile, manifest: MANIFEST },
+        )
+    }
+
+    fn twin_of(seal: &Seal, signer: u8) -> Seal {
+        let mut twin = seal.clone();
+        twin.time_ms += 1;
+        let twin = sign_seal(twin, signer);
+        assert_eq!((twin.seq, twin.prev, twin.root), (seal.seq, seal.prev, seal.root));
+        assert_ne!(sid(&twin), sid(seal));
+        twin
+    }
+
+    #[test]
+    fn a_cut_below_the_withdrawal_skips_the_pin() {
+        let a = db_pack();
+        let lv = level_pack();
+        let body_b = body_of(&lv.file);
+        let snap_b = snapshot_of(&lv.file);
+
+        let s2 = next_statement(&s1(), |s| s.release_keys = keys(vec![epk(REL), epk(K2)]));
+        let s3 = next_statement(&s2, |s| {
+            s.release_keys = vec![epk(K2)];
+            s.revoked = vec![Revoked { key: epk(REL), role: Role::Release, kind: Revocation::Retired, cut: Some((a.rel.seq, sid(&a.rel))) }];
+        });
+        let (rel_b, file_b) = reseal_by(K2, &body_b, &a.rel, &snap_b);
+        assert_eq!(rel_b.seq, 3);
+        let before = frame(&[s0(), s1(), s2.clone(), s3.clone()], &[builtin_seal(), a.rel.clone(), rel_b.clone()]);
+        assert!(verify_at(&file_b, &before, &lv.profile, &s3).is_ok(), "B before its withdrawal");
+        let s4 = next_statement(&s3, |s| s.withdrawn = vec![(rel_b.seq, sid(&rel_b))]);
+        let anchors = [s0(), s1(), s2.clone(), s3, s4.clone()];
+
+        // The withdrawn seal itself stays refused.
+        let original = frame(&anchors, &[builtin_seal(), a.rel.clone(), rel_b.clone()]);
+        let err = verify_at(&file_b, &original, &lv.profile, &s4).expect_err("the withdrawn seal passed");
+        assert_eq!(untrusted_code(&err), "release-withdrawn");
+
+        // Known gap (0.3): a twin of B passes.
+        let twin = twin_of(&rel_b, K2);
+        let file_twin = with_trailer(&body_b, &twin, &snap_b);
+        let forked = frame(&anchors, &[builtin_seal(), a.rel.clone(), twin.clone()]);
+        assert!(verify_at(&file_twin, &forked, &lv.profile, &s4).is_ok(), "the twin was refused offline: the 0.3 fix landed?");
+        assert_eq!(on_device(&file_twin, &forked, &lv.profile), Ok(()), "the twin was refused on a device: the 0.3 fix landed?");
+
+        // Known gap (0.3): B's body signed again at seq 4, seq 3 another seal.
+        let other = sign_seal(Seal { root: Hash([0x5a; 32]), ..rel_b.clone() }, K2);
+        let (again, file_again) = reseal_by(K2, &body_b, &other, &snap_b);
+        assert_eq!(again.seq, 4);
+        let later = frame(&anchors, &[builtin_seal(), a.rel.clone(), other.clone(), again.clone()]);
+        assert!(verify_at(&file_again, &later, &lv.profile, &s4).is_ok(), "the body again was refused offline: the 0.3 fix landed?");
+        assert_eq!(on_device(&file_again, &later, &lv.profile), Ok(()), "the body again was refused on a device: the 0.3 fix landed?");
+
+        // The same history without the retirement (no cut): both refused.
+        let c3 = next_statement(&s2, |s| s.withdrawn = vec![(rel_b.seq, sid(&rel_b))]);
+        let canchors = [s0(), s1(), s2, c3.clone()];
+        let cforked = frame(&canchors, &[builtin_seal(), a.rel.clone(), twin]);
+        let err = verify_at(&file_twin, &cforked, &lv.profile, &c3).expect_err("the twin passed without a cut");
+        assert_eq!(untrusted_code(&err), "trust-withdrawn-mismatch");
+        assert!(on_device(&file_twin, &cforked, &lv.profile).is_err(), "the twin passed on a device without a cut");
+        let clater = frame(&canchors, &[builtin_seal(), a.rel.clone(), other, again]);
+        let err = verify_at(&file_again, &clater, &lv.profile, &c3).expect_err("the body again passed without a cut");
+        assert_eq!(untrusted_code(&err), "trust-withdrawn-mismatch");
+    }
+}
+
 /// Attack round 0.2 (pack), ATK-2: a trust file of the real public anchors
 /// and release-shaped seals signed by a key the anchor chain never named,
 /// handed in with an honest pack, is refused offline and on a device in a

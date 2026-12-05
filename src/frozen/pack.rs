@@ -76,6 +76,9 @@ struct RowRec {
 
 struct TableRec {
     name: u32,
+    /// Table-major index of the table's first row: its proof entry is found
+    /// without counting the rows of every table before it.
+    first: usize,
     rows: Vec<RowRec>,
     slots: Vec<u32>,
 }
@@ -566,7 +569,7 @@ impl Frozen {
             return None;
         }
         let index = usize::from(letters[0] - b'a') * 26 + usize::from(letters[1] - b'a');
-        let found = self.frame.letters.iter().find(|item| self.name(item.name) == Some(name))?;
+        let found = self.frame.letters.iter().find(|item| self.name_is(item.name, name))?;
         let value = *found.slots.get(index)?;
         if value == EMPTY { None } else { Some(value) }
     }
@@ -574,7 +577,7 @@ impl Frozen {
     /// Digit prefix trie `name`.
     #[must_use]
     pub fn digit_trie<'a>(&'a self, name: &str) -> Option<DigitTrieRef<'a>> {
-        let found = self.frame.tries.iter().find(|item| self.name(item.name) == Some(name))?;
+        let found = self.frame.tries.iter().find(|item| self.name_is(item.name, name))?;
         Some(DigitTrieRef { nodes: &found.nodes })
     }
 
@@ -597,6 +600,12 @@ impl Frozen {
         std::str::from_utf8(name_bytes(self.file(), &self.frame.names, id)?).ok()
     }
 
+    /// Whether name `id` is `want`. Compares bytes: the open checked every
+    /// name's UTF-8 once, so a lookup does not check it again.
+    fn name_is(&self, id: u32, want: &str) -> bool {
+        name_bytes(self.file(), &self.frame.names, id) == Some(want.as_bytes())
+    }
+
     /// Binary search over the names the open sorted: about `log2(tables)`
     /// comparisons of at most [`READ_TABLE_NAME_MAX`] bytes each.
     fn find_table(&self, name: &str) -> Option<usize> {
@@ -614,7 +623,7 @@ impl Frozen {
 
     fn find_part(&self, table: &str, partition: &str) -> Option<u32> {
         self.frame.parts.iter().position(|part| {
-            self.name(part.table_name) == Some(table) && self.name(part.part_name) == Some(partition)
+            self.name_is(part.table_name, table) && self.name_is(part.part_name, partition)
         }).map(|index| index as u32)
     }
 }
@@ -775,7 +784,7 @@ impl<'a> RecordRef<'a> {
             let name_id = reader.u32()?;
             let _nonce = reader.take(16)?;
             let (value, _span) = read_value(&mut reader, 0)?;
-            if self.pack.name(name_id) == Some(name) {
+            if self.pack.name_is(name_id, name) {
                 return Ok(Some(self.bind(value)?));
             }
         }
@@ -798,7 +807,7 @@ impl<'a> RecordRef<'a> {
             let name_id = reader.u32()?;
             let nonce = reader.take(16)?;
             let (_value, _span) = read_value(&mut reader, 0)?;
-            if self.pack.name(name_id) == Some(name) {
+            if self.pack.name_is(name_id, name) {
                 let mut out = [0u8; 16];
                 out.copy_from_slice(nonce);
                 return Ok(Some(out));
@@ -851,19 +860,11 @@ impl<'a> RecordRef<'a> {
         self.pack.file().get(start..end).ok_or(corrupt("record body is outside the pack"))
     }
 
-    fn global_row(&self) -> usize {
-        let mut base = 0;
-        for table in &self.pack.frame.tables[..self.table] {
-            base += table.rows.len();
-        }
-        base + self.row
-    }
-
     fn proof_bytes(&self) -> Result<Option<&'a [u8]>> {
         if !self.pack.frame.has_proof {
             return Ok(None);
         }
-        let bytes = proof_slice(self.pack.file(), &self.pack.frame.proof, self.global_row())?;
+        let bytes = proof_slice(self.pack.file(), &self.pack.frame.proof, global_row(&self.pack.frame, self.table, self.row))?;
         Ok(Some(bytes))
     }
 
@@ -1422,7 +1423,7 @@ fn find_named<'a, T>(
     name: &str,
     pack: &Frozen,
 ) -> Result<Option<&'a T>> {
-    Ok(items.iter().find(|item| pack.name(name_of(item)) == Some(name)))
+    Ok(items.iter().find(|item| pack.name_is(name_of(item), name)))
 }
 
 fn id_bytes<'a>(file: &'a [u8], row: &RowRec) -> Result<&'a [u8]> {
@@ -1666,8 +1667,15 @@ fn table_order(file: &[u8], names: &[NameSpan], tables: &[TableRec]) -> Result<V
     Ok(order)
 }
 
+/// Every name is at most [`READ_NAME_MAX`] bytes and UTF-8. Many fields may
+/// share one name, so a name compared or checked once per field must stay
+/// short for that work to stay linear in the file. Run after `parse_tables`,
+/// so a long table name is refused as one.
 fn names_are_utf8(file: &[u8], names: &[NameSpan]) -> Result<()> {
     for span in names {
+        if span.len as usize > READ_NAME_MAX {
+            return Err(Error::Limit { what: "pack name", max: READ_NAME_MAX as u64 });
+        }
         let start = span.off as usize;
         let end = start.checked_add(span.len as usize).ok_or(corrupt("name is outside the pack"))?;
         let bytes = file.get(start..end).ok_or(corrupt("name is outside the pack"))?;
@@ -1761,6 +1769,7 @@ fn parse_tables(file: &[u8], dir: &DirEntry, names: &[NameSpan]) -> Result<Vec<T
     let mut total_rows = 0usize;
     let (mut id_total, mut body_total) = (0usize, 0usize);
     for _ in 0..table_count {
+        let first = total_rows;
         let name = reader.u32()?;
         let row_count = reader.u32()? as usize;
         let rows_off = reader.u32()? as usize;
@@ -1819,7 +1828,7 @@ fn parse_tables(file: &[u8], dir: &DirEntry, names: &[NameSpan]) -> Result<Vec<T
                 masked: flags & ROW_MASKED != 0,
             });
         }
-        tables.push(TableRec { name, rows, slots: Vec::new() });
+        tables.push(TableRec { name, first, rows, slots: Vec::new() });
     }
     let _ = id_blob;
     Ok(tables)
@@ -2859,12 +2868,10 @@ fn check_proof_row(
     Ok(())
 }
 
+/// Table-major index of a row: one addition, so a pack of many empty tables
+/// before its rows does not make each row's lookup walk them.
 fn global_row(frame: &Frame, table: usize, row: usize) -> usize {
-    let mut base = 0usize;
-    for item in &frame.tables[..table] {
-        base += item.rows.len();
-    }
-    base + row
+    frame.tables[table].first + row
 }
 
 fn name_at<'a>(file: &'a [u8], names: &[NameSpan], id: u32) -> Result<&'a str> {
@@ -3515,6 +3522,7 @@ fn packed_rows(file: &[u8], candidate: &Candidate) -> Result<Vec<crate::frozen_p
     let blocks = parse_blocks(file, section(&dirs, SEC_STRB)?)?;
     let tables = parse_tables(file, section(&dirs, SEC_RECS)?, &names)?;
     let tables = parse_hash(file, section(&dirs, SEC_HIDX)?, tables)?;
+    names_are_utf8(file, &names)?;
     probe_identity(file, &tables)?;
     let total_rows: usize = tables.iter().map(|table| table.rows.len()).sum();
     let proof = parse_proof_index(file, section(&dirs, SEC_PROOF)?, total_rows)?;

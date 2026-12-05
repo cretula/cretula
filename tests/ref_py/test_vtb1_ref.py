@@ -212,6 +212,26 @@ def _generate():
            operation="encode", previous=original, error="publish-compromised")
     bundle("cannot_publish_compromise_without_any_seal", [a0, a1],
            operation="encode", error="publish-compromised")
+
+    # The 0.2 rules of the Rust reader (Mythos final A, FA-3).
+    # ATK-2: a stranger key's seal is refused before its signature is checked.
+    bundle("release_by_unknown_key_signature_not_checked", [a0],
+           [_change_fields(seal(1, None, outsider), ("signature", ce.Bytes(bytes(64))))],
+           error="release-not-release-key")
+    # A-3: a withdrawal pins its seq; the same body signed again is withdrawn too.
+    withdraw2 = anchor(1, genesis, withdrawn=[(2, s2)])
+    bundle("twin_of_withdrawn_release_forks_the_chain", [a0, withdraw2],
+           [r1, seal(2, s1, time_ms=2)], error="release-withdrawn-mismatch")
+    bundle("withdrawn_body_signed_again_later", [a0, withdraw2], [r1, r2, r3],
+           operation="endpoint", endpoint=r3, error="release-withdrawn")
+    # FA-1: with a cut below the withdrawn seq the pin is not applied (0.2).
+    retire1 = (apk, "release", "retired", [1, s1])
+    rotate1 = anchor(1, genesis, (bpk,), revoked=[retire1])
+    b2 = seal(2, s1, new)
+    withdraw_b2 = anchor(2, anchor_id(rotate1), (bpk,), revoked=[retire1],
+                         withdrawn=[(2, seal_id(b2))])
+    bundle("withdrawn_twin_past_a_lower_cut_is_left_to_the_cut_rules",
+           [a0, rotate1, withdraw_b2], [r1, seal(2, s1, new, time_ms=2)])
     return {"genesis_hex": genesis.hex(), "cases": vectors}
 
 

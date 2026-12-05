@@ -387,3 +387,79 @@ fn a_named_pipe_or_link_at_the_state_temp_does_not_hold_or_redirect_an_install()
     assert!(holds(dir.device(), &fx.rel));
     assert_eq!(fs::read(&target).expect("target"), b"someone's file", "the install wrote through the link");
 }
+
+/// Runs `swap` on the directory after the app opened it, then one install,
+/// and returns what the install said, or `None` when it did not return
+/// within 20 s (`unblock` then lets it go).
+#[cfg(unix)]
+fn install_after_swap(tag: &str, swap: impl FnOnce(&Path) + Send + 'static, unblock: impl FnOnce(&Path)) -> Option<Result<bool, String>> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp(&format!("{tag}-dir"));
+    let (tx, rx) = mpsc::channel();
+    let dir_path = root.0.clone();
+    let tag = tag.to_owned();
+    std::thread::spawn(move || {
+        let fx = fixture(&tag);
+        let mut dir = open(&dir_path, &fx);
+        let trust = trust_of(dir.device(), &fx.rel);
+        swap(&dir_path);
+        let _ = tx.send(None);
+        let got = dir.install_bytes(fx.file.clone(), trust).map(|_| holds(dir.device(), &fx.rel)).map_err(|e| e.code().to_owned());
+        let _ = tx.send(Some(got));
+    });
+    let swapped = rx.recv_timeout(Duration::from_secs(120)).expect("the fixture builds and the directory opens");
+    assert!(swapped.is_none());
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(got) => got,
+        Err(_) => {
+            unblock(&root.0);
+            let _ = rx.recv_timeout(Duration::from_secs(20));
+            None
+        }
+    }
+}
+
+/// Mythos final F, N-3: a named pipe put at `pack-state.lock` after the app
+/// opened the directory does not hold the next install: the lock is not
+/// opened, and the install fails with `io-lock` at once.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_at_the_update_lock_does_not_hold_an_install() {
+    let got = install_after_swap(
+        "lock-fifo",
+        |root| {
+            let lock = root.join(LOCK_NAME);
+            let _ = fs::remove_file(&lock);
+            assert!(std::process::Command::new("mkfifo").arg(&lock).status().expect("mkfifo").success());
+        },
+        |root| {
+            // A reader lets the writer's open return.
+            let _ = fs::OpenOptions::new().read(true).open(root.join(LOCK_NAME));
+        },
+    );
+    assert_eq!(got, Some(Err("io-lock".to_owned())), "the install waited on a named pipe at the update lock");
+}
+
+/// Mythos final F, N-3: a symbolic link put at `pack-state.lock` after the
+/// app opened the directory is not followed: no file is made where it
+/// points, and the install fails with `io-lock` instead of locking that file.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_at_the_update_lock_is_not_followed() {
+    let away = tmp("lock-link-away");
+    let target = away.0.join("made-by-install");
+    let target_in = target.clone();
+    let got = install_after_swap(
+        "lock-link",
+        move |root| {
+            let lock = root.join(LOCK_NAME);
+            let _ = fs::remove_file(&lock);
+            std::os::unix::fs::symlink(&target_in, &lock).expect("link");
+        },
+        |_| {},
+    );
+    assert_eq!(got, Some(Err("io-lock".to_owned())));
+    assert!(!target.exists(), "the install made a file where the link points");
+}

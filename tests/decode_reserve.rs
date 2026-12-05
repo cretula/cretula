@@ -1534,3 +1534,280 @@ mod store_index {
         assert_eq!(got.as_deref(), Some(b"v".as_slice()));
     }
 }
+
+/// A 1.0 pack laid out by hand: `empty` empty tables, then table `t` with
+/// `rows` rows `r0000000`.., a proof section when `proof`, and a self-test of
+/// `gets` lookups of row 0 whose digest matches. With `wide = Some((len,
+/// fields))` row 0 holds `fields` fields that all name one name of `len`
+/// bytes.
+fn spread_pack(empty: usize, rows: usize, gets: usize, proof: bool, wide: Option<(usize, usize)>) -> Vec<u8> {
+    fn u32b(out: &mut Vec<u8>, v: usize) {
+        out.extend_from_slice(&u32::try_from(v).expect("u32").to_le_bytes());
+    }
+    fn lp(out: &mut Vec<u8>, text: &str) {
+        u32b(out, text.len());
+        out.extend_from_slice(text.as_bytes());
+    }
+    let id_of = |i: usize| format!("r{i:07}");
+    let record_hash = |id: &str| {
+        let mut m = b"cretula/v1/record\0t\0".to_vec();
+        m.extend_from_slice(id.as_bytes());
+        m.extend_from_slice(&[0, 0]);
+        m.extend_from_slice(&[0u8; 32]);
+        sha256(&m)
+    };
+    let mut names = Vec::new();
+    u32b(&mut names, empty + 1 + usize::from(wide.is_some()));
+    lp(&mut names, "t");
+    for i in 0..empty {
+        lp(&mut names, &format!("e{i:06}"));
+    }
+    if let Some((len, _)) = wide {
+        lp(&mut names, &"a".repeat(len));
+    }
+    let wide_name = u32::try_from(empty + 1).expect("name id");
+    let mut parts = Vec::new();
+    u32b(&mut parts, 1);
+    parts.extend_from_slice(&[0; 8]);
+    let bodies: Vec<Vec<u8>> = (0..rows)
+        .map(|i| {
+            let mut body = Vec::new();
+            match wide {
+                Some((_, fields)) if i == 0 => {
+                    u32b(&mut body, fields);
+                    for _ in 0..fields {
+                        body.extend_from_slice(&wide_name.to_le_bytes());
+                        body.extend_from_slice(&[7u8; 16]);
+                        body.push(0);
+                    }
+                }
+                _ => u32b(&mut body, 0),
+            }
+            body
+        })
+        .collect();
+    let rows_off = 12 + 12 * (empty + 1);
+    let id_blob = rows_off + 24 * rows;
+    let body_blob = id_blob + 8 * rows;
+    let mut recs = Vec::new();
+    u32b(&mut recs, empty + 1);
+    u32b(&mut recs, id_blob);
+    u32b(&mut recs, body_blob);
+    for i in 0..empty {
+        u32b(&mut recs, i + 1);
+        u32b(&mut recs, 0);
+        u32b(&mut recs, 0);
+    }
+    u32b(&mut recs, 0);
+    u32b(&mut recs, rows);
+    u32b(&mut recs, rows_off);
+    let mut body_at = body_blob;
+    for (i, body) in bodies.iter().enumerate() {
+        u32b(&mut recs, id_blob + 8 * i);
+        u32b(&mut recs, 8);
+        u32b(&mut recs, body_at);
+        u32b(&mut recs, body.len());
+        u32b(&mut recs, 0);
+        u32b(&mut recs, 0);
+        body_at += body.len();
+    }
+    for i in 0..rows {
+        recs.extend_from_slice(id_of(i).as_bytes());
+    }
+    for body in &bodies {
+        recs.extend_from_slice(body);
+    }
+    let cap = (rows * 2).next_power_of_two();
+    let mut slots = vec![u32::MAX; cap];
+    for i in 0..rows {
+        let mut at = (id_slot_hash(id_of(i).as_bytes()) & (cap as u64 - 1)) as usize;
+        while slots[at] != u32::MAX {
+            at = (at + 1) & (cap - 1);
+        }
+        slots[at] = u32::try_from(i).expect("row");
+    }
+    let mut hidx = Vec::new();
+    u32b(&mut hidx, empty + 1);
+    for _ in 0..empty {
+        u32b(&mut hidx, 0);
+    }
+    u32b(&mut hidx, cap);
+    for slot in slots {
+        hidx.extend_from_slice(&slot.to_le_bytes());
+    }
+    let mut proofs = Vec::new();
+    u32b(&mut proofs, rows + 1);
+    let first = 4 + (rows + 1) * 4;
+    for i in 0..=rows {
+        u32b(&mut proofs, first + i * 36);
+    }
+    for i in 0..rows {
+        proofs.extend_from_slice(&record_hash(&id_of(i)));
+        u32b(&mut proofs, 0);
+    }
+    let mut selftest = Vec::new();
+    u32b(&mut selftest, 1);
+    u32b(&mut selftest, gets);
+    let mut transcript = Vec::new();
+    let id0 = id_of(0);
+    for _ in 0..gets {
+        lp(&mut selftest, "t");
+        lp(&mut selftest, &id0);
+        transcript.extend_from_slice(b"Gt\0");
+        transcript.extend_from_slice(id0.as_bytes());
+        transcript.push(0);
+        transcript.extend_from_slice(&record_hash(&id0));
+    }
+    u32b(&mut selftest, 0);
+    u32b(&mut selftest, 0);
+    selftest.extend_from_slice(&sha256(&transcript));
+
+    let mut sections: Vec<(u16, Vec<u8>)> = vec![(1, names), (SEC_PART, parts), (SEC_STRB, 0u32.to_le_bytes().to_vec()), (SEC_RECS, recs), (SEC_HIDX, hidx)];
+    if proof {
+        sections.push((SEC_PROOF, proofs));
+    }
+    sections.push((SEC_SELFTEST, selftest));
+    let mut body = vec![0u8; PACK_HEADER + sections.len() * PACK_DIR];
+    let mut cursor = body.len();
+    for (index, (kind, bytes)) in sections.iter().enumerate() {
+        let at = PACK_HEADER + index * PACK_DIR;
+        put_u16(&mut body, at, *kind);
+        put_u16(&mut body, at + 2, 1);
+        put_u64(&mut body, at + 8, cursor as u64);
+        put_u64(&mut body, at + 16, bytes.len() as u64);
+        put_u32(&mut body, at + 24, crc32c(bytes));
+        cursor += bytes.len();
+    }
+    for (_, bytes) in &sections {
+        body.extend_from_slice(bytes);
+    }
+    body[..4].copy_from_slice(b"VPK1");
+    put_u16(&mut body, 4, 1);
+    put_u32(&mut body, 8, u32::from(proof));
+    put_u64(&mut body, 12, 7);
+    put_u32(&mut body, 84, u32::try_from(sections.len()).expect("sections"));
+    let header = crc32c(&body[..88]);
+    put_u32(&mut body, 88, header);
+    let digest = sha256(&body);
+    body.extend_from_slice(&digest);
+    body
+}
+
+/// How long `run` takes, in seconds.
+fn seconds<T>(run: impl FnOnce() -> T) -> (T, f64) {
+    let start = std::time::Instant::now();
+    let out = run();
+    (out, start.elapsed().as_secs_f64())
+}
+
+/// Mythos final F, N-1: each row's proof entry used to be found by counting
+/// the rows of every table before it, outside the work bound. Many empty
+/// tables ahead of the rows (27 bytes each) made a self-test of repeated
+/// lookups take time that grows with tables times lookups: 200,000 of each
+/// took 17.8 s for an 8.8 MB file. The same self-test now takes about as
+/// long as without the empty tables.
+#[test]
+fn many_empty_tables_do_not_slow_each_self_test_lookup() {
+    const TABLES: usize = 100_000;
+    const GETS: usize = 100_000;
+    let _serial = serial();
+    let plain = spread_pack(0, 1, GETS, true, None);
+    let spread = spread_pack(TABLES, 1, GETS, true, None);
+    let (got, base) = seconds(|| Frozen::from_bytes(&plain, OpenCheck::Crc).expect("crc open").selftest());
+    assert!(got.is_ok(), "the plain self-test: {got:?}");
+    let (got, took) = seconds(|| Frozen::from_bytes(&spread, OpenCheck::Crc).expect("crc open").selftest());
+    assert!(got.is_ok(), "the spread self-test: {got:?}");
+    assert!(took < 3.0 * base + 1.0, "{TABLES} empty tables: {took:.2} s, without them {base:.2} s");
+}
+
+/// Mythos final F, N-1: a full open checks each row against its proof
+/// entry; with many empty tables ahead it used to count them once per row.
+/// The walk ends where it did (the hand-made root does not match), in about
+/// the time it takes without the empty tables.
+#[test]
+fn many_empty_tables_do_not_slow_each_full_open_row() {
+    const TABLES: usize = 200_000;
+    const ROWS: usize = 20_000;
+    let _serial = serial();
+    let plain = spread_pack(0, ROWS, 0, true, None);
+    let spread = spread_pack(TABLES, ROWS, 0, true, None);
+    let (got, base) = seconds(|| Frozen::from_bytes(&plain, OpenCheck::Full).err());
+    assert!(matches!(got, Some(Error::Tampered { what: "database root" })), "plain: {got:?}");
+    let (got, took) = seconds(|| Frozen::from_bytes(&spread, OpenCheck::Full).err());
+    assert!(matches!(got, Some(Error::Tampered { what: "database root" })), "spread: {got:?}");
+    assert!(took < 3.0 * base + 1.0, "{TABLES} empty tables: {took:.2} s, without them {base:.2} s");
+}
+
+/// Mythos final F, N-2: a record's fields may all name one name, and each
+/// field read compared or checked that whole name again, so one `field()`
+/// on a 4.1 MB file of 100,000 fields named by one 2 MB name took 3.5 s. A
+/// name is now at most 1024 bytes (writers keep names to 255): a longer one
+/// is refused at open, and one at the bound is found by comparing bytes.
+#[test]
+fn a_name_past_the_read_bound_is_refused_at_open() {
+    const READ_NAME_MAX: usize = 1024;
+    let _serial = serial();
+    let long = spread_pack(0, 1, 0, false, Some((READ_NAME_MAX + 1, 1000)));
+    for check in [OpenCheck::Crc, OpenCheck::Full] {
+        let got = Frozen::from_bytes(&long, check).err();
+        assert!(matches!(got, Some(Error::Limit { what: "pack name", max: 1024 })), "a {}-byte name: {got:?}", READ_NAME_MAX + 1);
+    }
+    let edge = spread_pack(0, 1, 0, false, Some((READ_NAME_MAX, 1000)));
+    let pack = Frozen::from_bytes(&edge, OpenCheck::Full).expect("a name at the bound opens");
+    let row = pack.table("t").expect("table").row(0).expect("row");
+    assert_eq!(row.fields().filter(Result::is_ok).count(), 1000);
+    assert!(row.field(&"a".repeat(READ_NAME_MAX)).expect("field").is_some());
+    assert!(row.field("zz").expect("field").is_none());
+    assert!(row.nonce(&"a".repeat(READ_NAME_MAX)).expect("nonce").is_some());
+}
+
+fn leb(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Mythos final G, G-2: a slice's table count was checked at 3 bytes a
+/// table and then reserved whole, 120 bytes a table: a 1 MiB slice made one
+/// 40 MiB request before any table was read (a 1 GiB one, 40 GiB). Tables
+/// are now reserved as they are read.
+#[test]
+fn a_slice_table_count_does_not_reserve_a_multiple_of_the_input() {
+    use cretula::proof::Slice;
+    let _serial = serial();
+    let filler = vec![0u8; 1 << 20];
+    let mut bytes = vec![1u8, 2];
+    bytes.extend_from_slice(&[0x11; 32]);
+    bytes.push(0);
+    leb((filler.len() / 3) as u64, &mut bytes);
+    bytes.extend_from_slice(&filler);
+    let (got, largest) = largest_during(|| Slice::decode(&bytes).is_ok());
+    assert!(!got, "the slice decoded");
+    assert!(largest < 8 * bytes.len(), "decoding a {}-byte slice reserved {largest} bytes at once", bytes.len());
+}
+
+/// Mythos final G, G-2: a proof's node count was checked at 2 bytes a node
+/// and reserved whole, 24 bytes a node, and empty nodes then filled it: 12
+/// times the input. A path that verifies has at most 65 nodes (root height
+/// at most 64), so a larger count is refused before anything is reserved.
+#[test]
+fn a_proof_node_count_past_a_path_is_refused_before_reserving() {
+    use cretula::proof::Proof;
+    let _serial = serial();
+    let filler = vec![0u8; 1 << 20];
+    let mut bytes = vec![1u8, 1];
+    bytes.extend_from_slice(&[0x11; 32]);
+    bytes.push(0);
+    bytes.extend_from_slice(&[1, b'a', 1, b'a', 0]);
+    leb((filler.len() / 2) as u64, &mut bytes);
+    bytes.extend_from_slice(&filler);
+    let (got, largest) = largest_during(|| Proof::decode(&bytes).is_ok());
+    assert!(!got, "the proof decoded");
+    assert!(largest < 64 << 10, "decoding a {}-byte proof reserved {largest} bytes at once", bytes.len());
+}

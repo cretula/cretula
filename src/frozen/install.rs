@@ -243,6 +243,42 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StateFault> {
     file.sync_all().map_err(|_| StateFault::Io("io-file-sync"))
 }
 
+/// Opens the update lock file at `path` as [`write_file`] and `read_state`
+/// treat the other names: a symbolic link is not followed and a named pipe
+/// or a device is not waited on. A missing file is made with `create_new`;
+/// one already there is opened only when it is a regular file (non-blocking
+/// where the flag's value is confirmed), and the handle must be a regular
+/// file and, on Unix, the very file looked at. Anything else is `io-lock`.
+fn open_lock(path: &Path) -> Result<File, StateFault> {
+    let fault = || StateFault::Io("io-lock");
+    let seen = match fs::symlink_metadata(path) {
+        Ok(seen) => seen,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match crate::fsperm::create_private_file(path) {
+            Ok(file) => return Ok(file),
+            // Another opener made it first: open that one as below.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(path).map_err(|_| fault())?,
+            Err(_) => return Err(fault()),
+        },
+        Err(_) => return Err(fault()),
+    };
+    if !seen.file_type().is_file() {
+        return Err(fault());
+    }
+    let file = crate::fsperm::private_options_nowait().write(true).open(path).map_err(|_| fault())?;
+    let opened = file.metadata().map_err(|_| fault())?;
+    if !opened.file_type().is_file() {
+        return Err(fault());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(fault());
+        }
+    }
+    Ok(file)
+}
+
 #[cfg(unix)]
 fn sync_directory(root: &Path) -> Result<(), StateFault> {
     File::open(root).and_then(|dir| dir.sync_all()).map_err(|_| StateFault::Io("io-dir-sync"))
@@ -296,12 +332,7 @@ impl Durable for FsDir {
         if self.held.is_some() {
             return Err(StateFault::Locked);
         }
-        let file = crate::fsperm::private_options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join(LOCK_NAME))
-            .map_err(|_| StateFault::Io("io-lock"))?;
+        let file = open_lock(&self.root.join(LOCK_NAME))?;
         match file.try_lock() {
             Ok(()) => {
                 self.held = Some(file);

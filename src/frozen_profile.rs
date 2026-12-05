@@ -693,6 +693,11 @@ fn fill_node(spec: &TableProfile, node: &SkelNode, rows: &[PackedRow], used: &mu
     Ok(SliceNode { bytes: node.bytes.clone(), children })
 }
 
+/// Finds the kept record by a linear search over every packed row. That is
+/// linear in the pack only while [`SLCW_MAX`] keeps the skeleton to about
+/// 1,800 records (Mythos final F, N-4). Before that cap is raised, this must
+/// become a binary search (`bind_release` sorts `rows` by table and id), or
+/// an honest pack takes time that grows with the square of its rows.
 fn field_parts(spec: &TableProfile, id: &str, rows: &[PackedRow], used: &mut [bool]) -> Result<Vec<FieldPart>> {
     let at = rows
         .iter()
