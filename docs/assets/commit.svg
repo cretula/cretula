@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="t d">
   <title id="t">Where the commit point is</title>
-  <desc id="d">A commit takes the writer lock, appends its frames to the log in one write, syncs, writes one of two superblock slots, and syncs again. That second sync is the commit point. The index file is brought forward afterwards. Power loss anywhere leaves the previous state or the new one, whole.</desc>
+  <desc id="d">A commit takes the writer lock, appends its frames to the log in one write, syncs, writes one of two superblock slots, and syncs again. That second sync is the commit point. The index file is brought forward afterwards. Power loss anywhere leaves the previous state or the new one, whole, on storage that keeps the platform facts in docs/security/FACTS.md.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0c1224"/>
@@ -26,7 +26,7 @@
 
   <g class="mono">
     <rect x="60" y="88" width="1080" height="34" rx="17" fill="#7aa2f7" fill-opacity="0.1" stroke="#7aa2f7" stroke-opacity="0.5"/>
-    <text x="600" y="110" font-size="14" fill="#a9c1fb" text-anchor="middle">power loss anywhere on this line leaves the previous state or the new one, whole</text>
+    <text x="600" y="110" font-size="14" fill="#a9c1fb" text-anchor="middle">power loss anywhere on this line leaves the previous state or the new one, whole, within the limits in FACTS.md</text>
   </g>
 
   <path d="M110 176 L870 176" stroke="#8fa0c2" stroke-width="3" stroke-linecap="round"/>

@@ -18,7 +18,7 @@ From 0.2.0 on, every release is signed by the maintainer before it is published.
   file: <sha256> <every file inside the .crate, sorted by path>
   ```
 
-  The format is strict; `sh scripts/release_manifest.sh check <list> [<version> <commit>]` enforces it, and a signing tool must refuse anything else:
+  The format is strict, and a signing tool must refuse anything else. `sh scripts/release_manifest.sh check <list> [<version> <commit>]` enforces these rules except the SBOM line: it does not check that a second artifact is there or what it is called. The release workflow does, when it compares the list with the one it rebuilds and requires exactly two artifacts. The rules:
 
   - The file is ASCII text with LF line endings (no CR), ends with exactly one newline, and has no BOM, no blank lines and no other kinds of lines. Fields are separated by exactly one space. Sign the file's exact bytes; never re-save it or convert its line endings.
   - Line 1 is exactly `cretula release manifest v1`.
@@ -26,7 +26,7 @@ From 0.2.0 on, every release is signed by the maintainer before it is published.
   - Line 3 is `commit: ` and the full 40-character commit SHA in lowercase hex.
   - Line 4 is `ci-run: ` and the id of the `ci` run (a positive decimal number, no leading zero).
   - Then one or more `artifact: <sha256> <name>` lines, all before any `file:` line. The first artifact is the `.crate` and its name ends in `-<version>.crate`; the next is the SBOM, `sbom.md` or `sbom.cdx.json`. Names use `A-Z a-z 0-9 . _ + -` and start with a letter or digit; none repeats.
-  - Then one or more `file: <sha256> <path>` lines, one for every file in the `.crate`, sorted by path in byte order with no duplicates. Paths are relative, use `A-Z a-z 0-9 . _ + - /`, and have no empty, `.` or `..` segments.
+  - Then one or more `file: <sha256> <path>` lines, one for every file in the `.crate`, sorted by path in byte order with no duplicates; `check` refuses a list whose paths are out of that order or repeated, also when the paths look like numbers. Paths are relative, use `A-Z a-z 0-9 . _ + - /`, and have no empty, `.` or `..` segments.
   - Every `<sha256>` is 64 lowercase hex digits.
 
 - `release-v<version>.txt.sig`, an SSH signature (`ssh-keygen -Y sign`) over that list with the namespace `cretula-release`.
@@ -63,7 +63,7 @@ You need `git`, `ssh-keygen` from OpenSSH 8.2 or later, and `sha256sum` or `shas
    sha256sum cretula-0.2.0.crate        # or: shasum -a 256 cretula-0.2.0.crate
    ```
 
-   The hash must equal the `.crate`'s `artifact:` line; the release workflow checked the same thing right after publishing. `cargo package` writes the same `.crate` for the same commit and toolchain: measured identical on Linux and macOS (RELEASING.md, "The `.crate` is reproducible"). To check file by file instead, unpack it (`tar -xzf cretula-0.2.0.crate`) and compare each file's SHA-256 with its `file:` line.
+   The hash must equal the `.crate`'s `artifact:` line; the release workflow checked the same thing right after publishing. `cargo package` writes the same `.crate` for the same commit and toolchain: measured identical on Linux and macOS ([RELEASING.md, "The `.crate` is reproducible"](https://github.com/cretula/cretula/blob/main/RELEASING.md#the-crate-is-reproducible)). To check file by file instead, unpack it (`tar -xzf cretula-0.2.0.crate`) and compare each file's SHA-256 with its `file:` line.
 
 4. Only after steps 2 and 3 pass, check that the commit in the list is the tag: `git rev-parse v0.2.0^{commit}` prints the same SHA as the `commit:` line. The tag, the GitHub release page and its notes are not signed; the signed list and the `.crate`'s hash are what count.
 
@@ -82,6 +82,7 @@ The keys are in `release-signatures/allowed_signers`, and each release's notes l
   ```
 
   If that signature is missing or does not verify, do not trust the new keys.
+- **There is no revocation of release keys, and no sequence number on `allowed_signers`.** Any key in the file you hold can sign a new file, also a key the maintainer has since taken out. If you skipped releases, do not check the newest `allowed_signers` against your old file directly: walk every release in between, in order, and wherever a release changed the file, check the `allowed_signers.sig` at that release's commit with the file of the release before it.
 - **Get the fingerprint from a release you trusted before, or from a channel outside this repository and GitHub account**, never from the release you are checking.
 
 The release workflow applies the same rule: it checks each release against the `allowed_signers` of the previous release on crates.io (the highest lower version, by SemVer order). 0.2.0 is the first signed release, so it has no previous file and its check is first use; the workflow then accepts only an `allowed_signers` that lists exactly the two release keys whose fingerprints are written in `.github/workflows/release.yml`. Once any release at or above 0.2.0 is on crates.io, the workflow never falls back to first use.

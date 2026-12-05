@@ -145,7 +145,7 @@ cargo install cretula
 cretula-verify
 ```
 
-Run without arguments, it prints its usage. It exits `0` when the math and the trust both pass, `2` when the math or the framing fails, `3` when the math passes and the trust does not, and `4` for a usage error.
+Run without arguments, it prints its usage. It exits `0` when the math and the trust both pass, `2` when the math or the framing fails, `3` when the math passes and the trust does not, `4` for a usage error, and `5` when a version or an algorithm is not supported. `member`, `proof`, and `slice` check no signature: their trust line (`trust claim-consistent`, `signature unchecked`) only says that the flags you gave agree with the rebuilt root. Only `pack` and `file` check signatures.
 
 ## How it works
 
@@ -183,7 +183,7 @@ Inside the writer lock the gate checks everything again, in a fixed order, and t
   <img src="https://raw.githubusercontent.com/cretula/cretula/main/docs/assets/commit.svg" alt="The six steps of a commit; the second sync is the commit point" width="100%">
 </p>
 
-The persistent backend is an append-only log with two superblock slots. Committed bytes are never written again. A commit appends its frames in one write, syncs, writes one slot, and syncs again; that second sync is the commit point. After power loss, the newest slot that passes every check wins, so the store opens in the previous state or the new one. The index file beside the log is a cache: delete it and the log replays to the same contents.
+The persistent backend is an append-only log with two superblock slots. Committed bytes are never written again. A commit appends its frames in one write, syncs, writes one slot, and syncs again; that second sync is the commit point. After power loss, the newest slot that passes every check wins, so the store opens in the previous state or the new one, on storage that keeps the platform facts listed in [Security facts](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md). The index file beside the log is a cache: delete it and the log replays to the same contents.
 
 ### Queries
 
@@ -237,7 +237,7 @@ cargo build --release
 | Platform | Reading, proofs, packs | Writing a store | Continuous integration |
 | --- | --- | --- | --- |
 | Linux | Yes | Yes | Tests and Clippy, six feature sets |
-| macOS | Yes | Yes | Tests and Clippy, six feature sets |
+| macOS | Yes | Yes | Tests and Clippy, one feature set (`--features raw`, Intel runner) |
 | Windows | Builds | No: returns an error | Tests are built, not run |
 
 The parts that read a Git repository (history replay, rebuild, and snapshots of a revision) call the `git` program and need it on the search path.
@@ -256,7 +256,7 @@ cargo run --release --example bench_e0
 cargo run --release --features accel --example bench_e0
 ```
 
-The hash functions are written for this crate and are slower than the tuned assembly in dedicated cryptography libraries. `accel` uses the SHA-256 instructions of aarch64 processors and is the only place the crate uses `unsafe`.
+The hash functions are written for this crate and are slower than the tuned assembly in dedicated cryptography libraries. `accel` uses the SHA-256 instructions of aarch64 processors and is the only place the crate uses `unsafe`. The continuous integration runners are all x86-64, so that path is not run there; it is tested on an aarch64 Mac outside continuous integration (`--features raw,accel`).
 
 ## Testing
 
@@ -275,7 +275,7 @@ cargo clippy --release --all-targets -- -D warnings
 cargo clippy --release --all-targets --features raw -- -D warnings
 ```
 
-A plain `cargo test --release` skips targets that require `raw`; `cargo test --release --features raw` runs them. Continuous integration also builds `--no-default-features --features raw`, `--features raw,install`, `--features raw,accel`, and `--features raw,accel,fault-injection` on Linux, macOS, and Windows.
+A plain `cargo test --release` skips targets that require `raw`; `cargo test --release --features raw` runs them. Continuous integration also builds `--no-default-features --features raw`, `--features raw,install`, `--features raw,accel`, and `--features raw,accel,fault-injection` on Linux and Windows.
 
 Some tests need Git on the search path. Set `CRETULA_SKIP_GIT_TESTS=1` to skip them.
 

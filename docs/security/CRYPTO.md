@@ -43,14 +43,23 @@ signature length, and byte layout are unset, and the code is not produced.
 |---|---|---|---|---|---|---|
 | 1 | Ed25519 | 32, the raw key | 64, R then S | sshsig-ed25519 (wire ssh-ed25519) | yes | implemented |
 | 2 | RSA-4096 | 535, the OpenSSH key blob | 512, big-endian, zero-padded | sshsig-rsa-sha2-512 (key ssh-rsa, signature rsa-sha2-512) | yes | implemented |
-| 3 | Ed25519 + ML-DSA composite | reserved, unset | reserved, unset | reserved, unset | no | reserved |
-| 4 | RSA-4096 + ML-DSA composite | reserved, unset | reserved, unset | reserved, unset | no | reserved |
+| 3 | Ed25519 + ML-DSA composite | reserved, unset | reserved, unset | reserved, unset | not assessed | reserved |
+| 4 | RSA-4096 + ML-DSA composite | reserved, unset | reserved, unset | reserved, unset | not assessed | reserved |
 
 Ed25519 verification is in `src/ed25519.rs` (RFC 8032, cofactorless
 equation, small-order points rejected). RSA-4096 verification is in
 `src/rsa.rs`: modulus 4096 bits, public exponent 65537, SHA-512,
 RSASSA-PKCS1-v1_5, the whole encoded block compared. The quantum-weakness
-column is `yes` only for these two signature algorithms.
+column is `yes` only for these two signature algorithms. For the
+reserved codes it is not assessed, because no parameter set is chosen;
+`crypto_assets.txt` carries `no` there only because that field takes
+`yes` or `no`.
+
+The names of codes 3 and 4 are labels in the registry, not a choice of
+algorithm. The roadmap
+(<https://github.com/cretula/cretula/blob/main/docs/ROADMAP.md>) names
+SLH-DSA, not ML-DSA, for the planned
+RSA-4096 composite; neither planned key type is bound to a code yet.
 
 ## Other algorithms
 
@@ -89,7 +98,11 @@ security category.
 長度維持 16 位元組，是為了保留既有承諾與已遮蔽紀錄的可驗性。
 
 On Unix, `os_nonce` in `src/record.rs` reads `/dev/urandom` and cuts
-16-byte values. There is no fallback source.
+16-byte values. There is no fallback source. A three-way merge draws no
+new nonce: a field whose merged value combines both sides gets the first
+16 bytes of SHA-256 over a domain string and the two source nonces
+(`merge_nonce` in `src/record.rs`), which anyone who can read the source
+nonces can compute; see `docs/security/FACTS.md`, Random nonces.
 
 The machine-readable bill sets the NIST quantum-security category field
 to 0 on every row. In that bill, 0 means none of the categories are met.
@@ -100,12 +113,15 @@ It is not a category this project claims to have earned.
 The following stance is the inventory's draft. It is not copied into the
 README until it is approved for publication.
 
-Algorithms follow FIPS 180-4 and FIPS 186-5 (and, in later versions,
-FIPS 204 and FIPS 205). They are checked against the published NIST test
-vectors and an independent Python reference implementation. This project
-has no FIPS 140 validation.
+SHA-256 and SHA-512 follow FIPS 180-4 and are checked against the NIST
+example vectors. Ed25519 follows RFC 8032 and RSA-4096 follows PKCS #1
+v1.5; they are checked against RFC 8032 vectors, the Wycheproof vectors,
+and an independent Python reference, not against NIST signature vectors.
+Ed25519 verification uses the cofactorless equation, which refuses some
+signatures that a cofactored check would accept. This project has no
+FIPS 140 validation.
 
-演算法依照 FIPS 180-4、186-5（以及之後的 204、205）實作，用 NIST 公開的測試向量與獨立的 Python 參考實作核對；本專案沒有 FIPS 140 驗證。
+SHA-256、SHA-512 依 FIPS 180-4，用 NIST 的範例向量核對；Ed25519 依 RFC 8032、RSA-4096 依 PKCS #1 v1.5，用 RFC 8032 向量、Wycheproof 向量與獨立的 Python 參考核對，沒有用 NIST 的簽章向量；Ed25519 驗章採不乘餘因子的等式。本專案沒有 FIPS 140 驗證。
 
 Hash and signature code in this crate is written here. It has not been
 reviewed by an independent laboratory, and this project does not hold a

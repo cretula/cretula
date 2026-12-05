@@ -17,7 +17,7 @@ Update this page before every release. It records the state of this tree. It is 
 | Wycheproof signature vectors | 0.2 | In this tree (`testdata/wycheproof/`). |
 | Key management note | 0.2 | In this tree (`KEY_MANAGEMENT.md`). |
 | OpenSSF Scorecard workflow | 0.2 | The workflow file is in this tree. This page does not quote a score. |
-| Format inventory | 0.2 | In this tree (`docs/spec/FORMAT_INVENTORY.md`). The format is not frozen. |
+| Format inventory | 0.2 | In this tree ([`docs/spec/FORMAT_INVENTORY.md`](https://github.com/cretula/cretula/blob/main/docs/spec/FORMAT_INVENTORY.md)). The format is not frozen. |
 | Disk encryption guidance | 0.2 | In this tree (`DISK_ENCRYPTION.md`). Guidance only. The library does not encrypt files. |
 | Evaluation guide | 0.2 | In this tree (`docs/EVALUATION.md`). Evaluation only. Do not store the only copy of production data. |
 | First stamp bound into the gate leaf | 0.3 | Not in this tree. See the residual in `FACTS.md`. |
@@ -27,7 +27,7 @@ Update this page before every release. It records the state of this tree. It is 
 | Caller-supplied randomness and store writes on Windows | 0.6 | Not in this tree. Windows has no store writes today, because `/dev/urandom` is absent. |
 | Windows mode 0600 and Windows directory sync | Not provided | Not in this tree, and not a 0.6 promise. `FACTS.md` states the current behavior. |
 | Stored-data encryption of the library files | Not in this version | Not in this tree. Use disk encryption. It is not a commitment of this version. |
-| Storage format and public API freeze (see `docs/ROADMAP.md`, section 3) | 1.0-rc | Not frozen. |
+| Storage format and public API freeze (see [`docs/ROADMAP.md`](https://github.com/cretula/cretula/blob/main/docs/ROADMAP.md), section 3) | 1.0-rc | Not frozen. |
 | Outside security review | Not started | Not underway. This project does not present one. |
 | Outside production use of a release candidate, as a 1.0 condition | Not underway | Not in this tree. |
 | This project's own move to composite signatures on the trust root | 1.0 condition | Not in this tree. It waits on the 0.4 verification work. |
