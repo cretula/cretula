@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Dry run of the signer scripts in Windows PowerShell 5.1: no token, no
-C:\cretula-sign, no pkcs11-tool or ssh-keygen, nothing sent to GitHub.
+%USERPROFILE%\cretula-sign, no pkcs11-tool or ssh-keygen, nothing sent to
+GitHub.
 
 .DESCRIPTION
 ASCII only. Takes functions out of run.ps1, sign_release.ps1 and
@@ -19,8 +20,10 @@ replaced by recorded answers, in a throwaway folder under %TEMP%:
     result, the reason shown for each refusal, a tag called main;
   - the one-time setup command from release-candidate.yml, run with the
     web requests replaced: it starts only the pinned install_signer.ps1;
-  - the other Windows sessions and SafeNet's single logon setting (read
-    from the registry; test keys are made under HKCU and removed);
+  - SafeNet's single logon setting (read from the registry; test keys are
+    made under HKCU and removed);
+  - the folders the one-time setup makes (in the throwaway folder), and
+    that sign_release.ps1 no longer looks at other Windows sessions;
   - every screen text the scripts name exists in messages.zh-TW.txt, the
     scripts are ASCII, and the functions install_signer.ps1 and
     sign_release.ps1 copy from run.ps1 are the same text.
@@ -135,7 +138,6 @@ $used = @()
 $signText = [IO.File]::ReadAllText($signPs1)
 $used += [regex]::Matches($signText, "(?:Say|T|Stop-Signing\s+\d)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
 $used += @('ok', 'refused', 'missing', 'unavailable') | ForEach-Object { 'rehearsal_github_' + $_ }
-$used += @('session_admin', 'session_unknown', 'session_admin_rehearsal', 'session_unknown_rehearsal')
 $used += @('not_in_repo', 'not_on_main', 'not_actions', 'not_success', 'other_list') | ForEach-Object { 'github_refused_' + $_ }
 $used += @('no_signer', 'not_listed', 'not_pinned', 'bad_answer') | ForEach-Object { 'update_refused_' + $_ }
 $used += [regex]::Matches([IO.File]::ReadAllText($runPs1), "(?:T|Stop-Run)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
@@ -151,6 +153,10 @@ $diff = @($shared | Where-Object { -not $insF.ContainsKey($_) -or $insF[$_] -cne
 Check 'install_signer.ps1 copies its GitHub functions from run.ps1 unchanged' ($diff.Count -eq 0) ($diff -join ', ')
 $diff = @(@('Get-Hex', 'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable', 'Get-GitHubWhy') | Where-Object { $signF[$_] -cne $runF[$_] })
 Check 'sign_release.ps1 has the same request functions as run.ps1' ($diff.Count -eq 0) ($diff -join ', ')
+$gone = @(@('Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Test-OtherSessions') | Where-Object { $signF.ContainsKey($_) })
+Check 'sign_release.ps1 no longer checks other Windows sessions (one account)' ($gone.Count -eq 0 -and -not $signText.Contains('quser')) ($gone -join ', ')
+$extraKeys = @($msgKeys.Keys | Where-Object { $_.StartsWith('session_') })
+Check 'messages.zh-TW.txt has no session_ texts left' ($extraKeys.Count -eq 0) ($extraKeys -join ', ')
 
 # ======================================================== A: the list against GitHub
 
@@ -284,72 +290,6 @@ Check 'screen: the manual check was asked' ($s -contains 'ask_list_hash' -and $s
 [void](ScreenCase 'screen: no network, y, manual 8 + 8 wrong' 'STOP 2 list_hash_mismatch' 0 0 "y`n00000000 00000000`n`n")
 [void](ScreenCase 'screen: no status yet, y, manual right' 'passed' (Compare-Answer 'identical' 0) @() "y`n$eight`n`n")
 [void](ScreenCase 'screen: rate limit, y, manual right, then n at the last question' 'STOP 1 cancelled' (Compare-Answer 'identical' 0) 403 "y`n$eight`nn`n")
-
-# ======================================================== other Windows sessions
-
-Write-Output 'sign_release.ps1: other Windows sessions'
-$fn = @('Invoke-Tool', 'Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Get-AccountSid', 'Test-OtherSessions', 'Show-StandardSessions')
-. ([scriptblock]::Create((Get-Defs $signPs1 $fn @())))
-
-# This machine, read only (quser and the Administrators group): the check
-# runs and gives an answer; the names are not printed.
-$here_s = Test-OtherSessions
-Check ('this machine: the check answers (stop=' + $here_s.Stop + ' ' + $here_s.Key + ', standard sessions ' + @($here_s.Standard).Count + ')') ($here_s -is [hashtable])
-
-$mySession = (Get-Process -Id $PID).SessionId
-$realInvokeTool = ${function:Invoke-Tool}
-# quser output recorded as a translated Windows prints it.
-function Quser([string[]]$lines) { return @{ Code = 0; Out = (($lines -join "`r`n") + "`r`n"); Err = '' } }
-$qHead = ' USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME'
-$qHeadZh = [regex]::Unescape(' \u4f7f\u7528\u8005\u540d\u7a31            \u5de5\u4f5c\u968e\u6bb5\u540d\u7a31       \u8b58\u5225\u78bc  \u72c0\u614b')
-$qSigner = ">signer                console            $mySession  Active      none   2026/12/5 10:00"
-$qPc = ' pc                                        12  Disc           31  2026/12/5 02:49'
-$qAdmin = ' pcadmin               rdp-tcp#3          14  Active          5  2026/12/5 09:00'
-$script:QuserAnswer = $null
-function Invoke-Tool([string]$exe, [string]$arguments, [string]$stdinFile) { return $script:QuserAnswer }
-$sidOf = @{ signer = 'S-1-5-21-1-1-1-1003'; pc = 'S-1-5-21-1-1-1-1001'; pcadmin = 'S-1-5-21-1-1-1-1004'; Administrator = 'S-1-5-21-1-1-1-500' }
-$script:AdminList = @('S-1-5-21-1-1-1-500', 'S-1-5-21-1-1-1-1004')
-function Get-AdminSids { if ($null -eq $script:AdminList) { return $null }; return , @($script:AdminList) }
-function Get-AccountSid([string]$name) { if ($sidOf.ContainsKey($name)) { return $sidOf[$name] }; return $null }
-$script:OtherIds = @()
-function Get-OtherSessions { return , @($script:OtherIds) }
-function SessionCase([string]$label, $answer, [bool]$stop, [string]$key, [string[]]$standard, $admins = @('S-1-5-21-1-1-1-500', 'S-1-5-21-1-1-1-1004'), $otherIds = @()) {
-    $script:QuserAnswer = $answer
-    $script:AdminList = $admins
-    $script:OtherIds = $otherIds
-    $s = Test-OtherSessions
-    $ok = ($s.Stop -eq $stop) -and ($s.Key -ceq $key) -and ((@($s.Standard) -join ',') -ceq ($standard -join ','))
-    Check $label $ok ("got stop=$($s.Stop) key=$($s.Key) why=$($s.Why) standard=$(@($s.Standard) -join ',')")
-}
-SessionCase 'sessions: only the signing account' (Quser @($qHead, $qSigner)) $false '' @()
-SessionCase 'sessions: pc (standard user) switched away, disconnected' (Quser @($qHead, $qPc, $qSigner)) $false '' @('pc')
-SessionCase 'sessions: same, quser header in Chinese' (Quser @($qHeadZh, $qPc, $qSigner)) $false '' @('pc')
-SessionCase 'sessions: pcadmin still signed in' (Quser @($qHead, $qAdmin, $qSigner)) $true 'session_admin' @()
-SessionCase 'sessions: pc and pcadmin' (Quser @($qHead, $qPc, $qAdmin, $qSigner)) $true 'session_admin' @('pc')
-SessionCase 'sessions: pc while pc is still an administrator' (Quser @($qHead, $qPc, $qSigner)) $true 'session_admin' @() @('S-1-5-21-1-1-1-1001')
-SessionCase 'sessions: a user name that does not resolve' (Quser @($qHead, ' someone             console   15  Active  none  2026/12/5 09:00', $qSigner)) $true 'session_unknown' @()
-SessionCase 'sessions: the Administrators group cannot be read' (Quser @($qHead, $qPc, $qSigner)) $true 'session_unknown' @() $null
-SessionCase 'sessions: a quser line with no session id' (Quser @($qHead, ' pc   Disc', $qSigner)) $true 'session_unknown' @() @('S-1-5-21-1-1-1-500') @(12)
-SessionCase 'sessions: quser fails, another session has programs' (@{ Code = 1; Out = ''; Err = 'error' }) $true 'session_unknown' @() @('S-1-5-21-1-1-1-500') @(12)
-SessionCase 'sessions: quser fails, no other session' (@{ Code = 1; Out = ''; Err = 'error' }) $false '' @() @('S-1-5-21-1-1-1-500') @()
-Set-Item -Path function:Invoke-Tool -Value $realInvokeTool
-
-# The screen: Invoke-Real's first lines, with the session answer recorded.
-function Run-SessionScreen($answer, $admins) {
-    $script:QuserAnswer = $answer
-    $script:AdminList = $admins
-    function Invoke-Tool([string]$exe, [string]$arguments, [string]$stdinFile) { return $script:QuserAnswer }
-    $sessions = Test-OtherSessions
-    try {
-        if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
-        $shown = (Show-StandardSessions $sessions 6>&1 | Out-String)
-        return 'passed ' + $shown.Trim()
-    } catch { return $_.Exception.Message }
-}
-$got = Run-SessionScreen (Quser @($qHead, $qPc, $qSigner)) @('S-1-5-21-1-1-1-1004')
-Check 'screen: pc open: one line, pc + session_standard (still signed in, standard user, go on)' ($got -ceq ('passed pc' + (T 'session_standard')).Trim()) $got
-$got = Run-SessionScreen (Quser @($qHead, $qAdmin, $qSigner)) @('S-1-5-21-1-1-1-1004')
-Check 'screen: pcadmin open: stop before anything else' ($got -ceq 'STOP 1 session_admin') $got
 
 # ======================================================== SafeNet single logon
 
@@ -568,6 +508,21 @@ Check 'setup: its current hash is recorded and the screen says so' ($rev['releas
 [void](InstallCase 'setup: no network: nothing written' 'branch-network' 'unavailable' { param($d) })
 [void](InstallCase 'setup: the command''s commit is main''s: installed' '' 'installed' { param($d) } $mainCommit)
 [void](InstallCase 'setup: main moved after the command read it: nothing written' '' 'refused' { param($d) } ('1' * 40))
+
+# The folders the setup makes: plain folders in one account, made when missing.
+. ([scriptblock]::Create((Get-Defs $installPs1 @('Test-PlainFolder', 'Initialize-SignFolders') @())))
+$fr = Join-Path $tmp 'folders\cretula-sign'
+$got = Initialize-SignFolders $fr
+$made = @('bin', 'inbox', 'outbox' | Where-Object { Test-PlainFolder (Join-Path $fr $_) }).Count
+Check 'setup folders: cretula-sign with bin, inbox and outbox are made' ($null -eq $got -and $made -eq 3) "got '$got', $made folders"
+[IO.File]::WriteAllText((Join-Path $fr 'inbox\release-v0.0.0.txt'), 'kept')
+$got = Initialize-SignFolders $fr
+Check 'setup folders: a second run keeps what is there' ($null -eq $got -and (Test-Path -LiteralPath (Join-Path $fr 'inbox\release-v0.0.0.txt'))) "got '$got'"
+$fr2 = Join-Path $tmp 'folders2\cretula-sign'
+[void](New-Item -ItemType Directory -Path $fr2)
+[IO.File]::WriteAllText((Join-Path $fr2 'outbox'), 'a file, not a folder')
+$got = Initialize-SignFolders $fr2
+Check 'setup folders: a file named outbox stops it' ($got -ceq (Join-Path $fr2 'outbox')) "got '$got'"
 
 # The one-time setup command, as release-candidate.yml shows it, run with
 # the web requests and the second PowerShell replaced: it starts

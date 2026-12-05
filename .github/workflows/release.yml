@@ -1,8 +1,10 @@
 name: release
 
-# The maintainer starts it by hand from main (Actions, release, Run
-# workflow) with a version, the candidate commit and a mode. There is no
-# tag trigger. Four jobs (RELEASING.md has the whole procedure):
+# Started from main with workflow_dispatch (Actions, release, Run workflow,
+# or the same request through the API) with a version, the candidate commit
+# and a mode. There is no tag trigger. No job waits for a person: the
+# maintainer's signature on the list, checked in verify-signed, is the
+# maintainer's consent. Four jobs (RELEASING.md has the whole procedure):
 #   gate           The run was started from main, the candidate commit is on
 #                  main, the tag v<version> does not exist (or is already on
 #                  the candidate commit, when a release is being finished),
@@ -14,18 +16,20 @@ name: release
 #                  allowed_signers (for the first signed release: exactly the
 #                  keys pinned below), and rebuilding the package and SBOM
 #                  from the commit gives the same hashes.
-#   github-release Waits in the `release` environment for the maintainer's
-#                  first approval, so nothing with `contents: write` runs
-#                  without it. Creates the tag v<version> on the commit gate
+#   github-release Runs in the `release` environment, which admits only
+#                  runs from main, and only after gate and verify-signed
+#                  passed. Creates the tag v<version> on the commit gate
 #                  checked (an existing tag is used only if it is on that
 #                  commit, and never moved), then the GitHub release as a
 #                  draft, checks its files against the signed list, and
 #                  publishes it. It runs before publish: if the tag name is
 #                  taken, the run stops while nothing is on crates.io yet.
-#   publish        Waits in the `release` environment for the second
-#                  approval, publishes through Trusted Publishing (no token
-#                  is stored here) unless crates.io has the version already,
-#                  and checks the crate crates.io serves.
+#   publish        Runs in the `release` environment too, publishes through
+#                  Trusted Publishing (no token is stored here) unless
+#                  crates.io has the version already, and checks the crate
+#                  crates.io serves. It is a separate job so that the job
+#                  that can publish never holds a token that can write to
+#                  the repository.
 # Mode `rehearsal` (the default) runs gate and verify-signed only: nothing
 # is published and no tag is created. Mode `release` runs all four jobs.
 # Every job can run again after a failure (Re-run failed jobs, or a new run
@@ -51,7 +55,7 @@ on:
         required: true
         type: string
       mode:
-        description: "rehearsal: checks only. release: also publishes, after approval."
+        description: "rehearsal: checks only. release: also publishes once the checks pass."
         required: true
         type: choice
         options:
@@ -327,8 +331,8 @@ jobs:
           f="$RUNNER_TEMP/release/fingerprints.txt"
           sh "$S/verify_signed.sh" fingerprints release-signatures/allowed_signers > "$f"
           list="$(sha256sum "$s/release-v$VERSION.txt" | cut -d ' ' -f 1)"
-          # What the maintainer compares before approving: the release keys
-          # with the paper, the commit and the list with the signing screen.
+          # For the record: the release keys (to compare with the paper),
+          # the commit and the list (to compare with the signing screen).
           {
             echo "### cretula $VERSION ($MODE)"
             echo

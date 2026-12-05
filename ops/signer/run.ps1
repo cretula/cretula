@@ -1,14 +1,18 @@
 <#
 .SYNOPSIS
-Fixed launcher in C:\cretula-sign\bin\: takes the signer scripts from main of
-cretula/cretula when they changed there, checks every file in bin against
-bin\reviewed.sha256, then runs sign_release.ps1.
+Fixed launcher in %USERPROFILE%\cretula-sign\bin\: takes the signer
+scripts from main of cretula/cretula when they changed there, checks every
+file in bin against bin\reviewed.sha256, then runs sign_release.ps1.
 
 .DESCRIPTION
 ASCII only. The desktop icon "Sign cretula release" (made by
 install_signer.ps1) starts it:
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File C:\cretula-sign\bin\run.ps1 [-Rehearsal]
+    powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\cretula-sign\bin\run.ps1 [-Rehearsal]
+
+It runs in the maintainer's everyday account, where AI assistants run too.
+The hash checks keep bin equal to what main pins; they do not stop a
+program in the same account, which can change bin and this file.
 
 1. Removes what an interrupted update may have left in bin (<name>.new for
    the three scripts and reviewed.sha256), then reads bin\reviewed.sha256
@@ -39,8 +43,8 @@ install_signer.ps1) starts it:
    versions: the run.ps1 that did the update starts the new one with it.
    The pin is in a workflow file so that changing a signer script also
    takes a change under .github/workflows/, which a token without the
-   Workflows permission cannot push or merge. Whoever can change main,
-   workflow files included, can still change these scripts.
+   Workflows permission cannot push. Whoever can change main, workflow
+   files included, can still change these scripts.
 3. Prints the SHA-256 of each file and stops if any differs from
    reviewed.sha256, a listed file is missing, or bin holds anything that is
    not listed. Only files whose hash matches are read: the screen texts
@@ -339,7 +343,7 @@ function Confirm-Update($u) {
         Stop-Run 'update_refused' 'STOP: nothing was updated or signed. Tell the GM. ' $u.Why
     }
     if ($u.Code -eq 'limit') {
-        Write-Host (T 'update_limit' 'GitHub refused more anonymous requests from this network for now (60 an hour, the working account counts too).') -ForegroundColor Yellow
+        Write-Host (T 'update_limit' 'GitHub refused more anonymous requests from this network for now (60 an hour, other programs on this network count too).') -ForegroundColor Yellow
     }
     Write-Host ((T 'update_offline' 'Could not ask GitHub whether the signer scripts are current: ') + $u.Why) -ForegroundColor Yellow
     Write-Host (T 'ask_update_offline' 'Type y and Enter to go on with the signer scripts already here; Enter alone cancels.')

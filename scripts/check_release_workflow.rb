@@ -428,7 +428,7 @@ when 'install-command'
 
 when 'signer-not-run'
   # No workflow step names a file under ops/signer/: the signer scripts
-  # run only in the signing account.
+  # run only on the maintainer's Windows machine.
   workflows.each do |b, w|
     (w['jobs'] || {}).each do |n, j|
       (j['steps'] || []).each do |s|

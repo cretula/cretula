@@ -4,40 +4,29 @@ Signs one cretula release manifest (release-v<version>.txt) with the release
 key on the inserted hardware token.
 
 .DESCRIPTION
-Runs in the signing account, started by bin\run.ps1 after the reviewed hash
-check. This file is ASCII only; every sentence the owner reads comes from
+Runs in the maintainer's everyday Windows account, started by
+bin\run.ps1 (desktop icon "Sign cretula release") after the hash check.
+This file is ASCII only; every sentence the owner reads comes from
 messages.zh-TW.txt next to it.
 
 Real mode:
-  0. Looks at the other Windows sessions (quser.exe, also the ones only
-     switched away from). It stops if one belongs to a member of the local
-     Administrators group (S-1-5-32-544), or if it cannot tell (quser or
-     the group cannot be read, a user name does not resolve); without
-     quser it stops for any other session, as before. A session of a
-     standard user, such as the AI account `pc` once it is one, may stay
-     open; the screen names it. Programs in that session keep running
-     while the owner signs: they cannot see this session's screen or
-     keyboard, but they may try the card reader, guess PINs and use up
-     the token's tries (which can lock it); whether the token's software
-     lets them use a login made here has not been tried with the token. An
-     elevated program in that session, started with an administrator's
-     password, is not seen. It stops if SafeNet Authentication Client's
-     "single logon" (a PIN reused by other programs) is set to anything but
-     0 under HKLM or HKCU, policies included (read only; off by default).
-     It also stops if a token is already inserted (it goes in only when
-     step 4 asks).
+  0. Stops if SafeNet Authentication Client's "single logon" (a PIN reused
+     by other programs) is set to anything but 0 under HKLM or HKCU,
+     policies included (read only; off by default). It also stops if a
+     token is already inserted (it goes in only when step 4 asks).
   1. Reads the release keys from bin\release-key.conf (next to this file):
      plain data, parsed line by line as key=value with a fixed set of keys,
      never run. Its SHA-256 is in bin\reviewed.sha256 like the scripts, and
      run.ps1 prints its content and hash before every run.
-  2. Takes exactly one release-v<version>.txt from C:\cretula-sign\inbox\.
+  2. Takes exactly one release-v<version>.txt from
+     %USERPROFILE%\cretula-sign\inbox\.
      Everything in inbox is untrusted: the size is checked before reading,
      the bytes are read once and checked against the strict manifest format
      (VERIFYING.md, "What is signed"; scripts/release_manifest.sh). Anything
      else stops the script.
   3. Shows the version, commit, ci run, every artifact with its hash and
-     the number of files. The list came from the AI account, so it is
-     checked against GitHub, not against this screen. The script asks
+     the number of files. The list was put there by the AI assistant, so
+     it is checked against GitHub, not against this screen. The script asks
      api.github.com (anonymous GET requests only) whether
        - the commit is on main of cretula/cretula (compare
          heads/main...<commit> says identical or behind; a tag called main
@@ -78,24 +67,30 @@ Real mode:
      RSA PKCS#1 v1.5 SHA-512 in .NET, and `ssh-keygen -Y verify`. If it was
      not made by the pinned release key, the output is deleted and the
      script stops.
-  7. Writes the exact signed bytes and the .sig to C:\cretula-sign\outbox\
-     as new files (never over an existing one).
+  7. Writes the exact signed bytes and the .sig to
+     %USERPROFILE%\cretula-sign\outbox\ as new files (never over an
+     existing one), and tells the owner to pull the token out.
 
 Pinning the release key guards against mistakes, not against an edited
-script or key file. What protects the signing is the separate account that
-runs no AI, the folder permissions, and the hashes in bin\reviewed.sha256
-that run.ps1 checks before every run. run.ps1 takes this file from main
-(ops/signer in cretula/cretula), so whoever can change main can change it.
+script or key file. AI assistants run in the same Windows account, and
+nothing on this machine keeps a program there from changing these files,
+reading the screen and keyboard, or using the token while it is inserted.
+What limits that: the token goes in only when step 4 asks and comes out
+right after; the release workflow accepts only a list for a commit on main
+whose ci passed and whose rebuild gives the same hashes. run.ps1 takes this
+file from main (ops/signer in cretula/cretula) only when its SHA-256 is
+pinned in a workflow file, so whoever can change workflow files on main
+can change it.
 
 -Rehearsal: the same steps with a throwaway Ed25519 key made in %TEMP% and
 the built-in `ssh-keygen -Y sign`; the token is never touched. The manifest
-is the one in -RehearsalInbox (or C:\cretula-sign\inbox\) when there is one,
+is the one in -RehearsalInbox (or the inbox above) when there is one,
 otherwise a built-in sample. A list from the inbox is checked against GitHub
 and the result is shown; nothing stops on it. With no GitHub page to read, a
 rehearsal then shows the 8 + 8 characters to type; ended input (no console)
 skips that question.
-A rehearsal only reports what the session check would do; it never looks
-for a token. -RehearsalWrongSigner signs with a second
+A rehearsal only reports what the single logon check would do; it never
+looks for a token. -RehearsalWrongSigner signs with a second
 throwaway key to show that the pinned-key check stops the script. A
 rehearsal also reports whether bin\release-key.conf is present and well
 formed, without needing it.
@@ -115,7 +110,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$SignRoot = 'C:\cretula-sign'
+$SignRoot = Join-Path $env:USERPROFILE 'cretula-sign'
 $Namespace = 'cretula-release'
 $Header = 'cretula release manifest v1'
 $Pkcs11Tool = 'C:\Program Files\OpenSC Project\OpenSC\tools\pkcs11-tool.exe'
@@ -129,8 +124,8 @@ $StatusContext = 'cretula/release-list'
 $ActionsBotLogin = 'github-actions[bot]'
 $ActionsBotId = 41898282
 
-# bin\release-key.conf: the release key of each token, written by the owner
-# in the signing account. ASCII, one key=value per line, blank lines and
+# bin\release-key.conf: the release key of each token, written once at
+# setup. ASCII, one key=value per line, blank lines and
 # lines starting with # skipped. key1 is required, key2 optional:
 #   key1.serial=<serial number as `pkcs11-tool -L` prints it>
 #   key1.id=<object ID of the release key, lowercase hex, as `pkcs11-tool -O` prints it>
@@ -673,89 +668,6 @@ function Get-NoAnswerCode($r) {
 
 # ---------------------------------------------------------------- main
 
-# Ids of the other interactive Windows sessions: any process outside
-# session 0 (services) and outside this session. A user who only switched
-# away keeps a session; one who signed out does not.
-function Get-OtherSessions {
-    $mine = (Get-Process -Id $PID).SessionId
-    $ids = @(Get-Process | Where-Object { $_.SessionId -ne 0 -and $_.SessionId -ne $mine } |
-        ForEach-Object { $_.SessionId } | Sort-Object -Unique)
-    return , $ids
-}
-
-# The users of the other Windows sessions as quser.exe lists them (also
-# disconnected ones): @( @{ Id; User } ), or $null when quser cannot be run
-# or a line cannot be read.
-function Get-SessionUsers {
-    $mine = (Get-Process -Id $PID).SessionId
-    $exe = Join-Path $env:SystemRoot 'System32\quser.exe'
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
-    $r = Invoke-Tool $exe '' $null
-    if ($r.Code -ne 0) { return $null }
-    $lines = @($r.Out.Replace("`r", '').Split([char]10) | Where-Object { $_.Trim() -ne '' })
-    if ($lines.Count -lt 2) { return $null }
-    $users = @()
-    # The first line is the (translated) header. A line is
-    # [>]USER [SESSIONNAME] ID STATE ...; a disconnected session has no name.
-    for ($i = 1; $i -lt $lines.Count; $i++) {
-        $t = @($lines[$i].Trim().TrimStart('>').Split([char[]]@(' ', "`t"), [StringSplitOptions]::RemoveEmptyEntries))
-        $id = $null
-        foreach ($k in 1, 2) {
-            if ($t.Count -gt $k -and $t[$k] -cmatch '^[0-9]{1,9}$') { $id = [int]$t[$k]; break }
-        }
-        if ($null -eq $id) { return $null }
-        if ($id -ne $mine -and $id -ne 0) { $users += @{ Id = $id; User = $t[0] } }
-    }
-    return , $users
-}
-
-# SIDs of the members of the local Administrators group, or $null.
-function Get-AdminSids {
-    try {
-        return , @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
-    } catch {
-        return $null
-    }
-}
-
-# The SID of a local account name, or $null.
-function Get-AccountSid([string]$name) {
-    try {
-        return (New-Object Security.Principal.NTAccount $name).Translate([Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        return $null
-    }
-}
-
-# Whether the other Windows sessions keep signing from starting:
-# @{ Stop; Key; Why; Standard = user names allowed to stay }. A session of
-# a member of the local Administrators group stops it, and so does one
-# whose user cannot be told apart. A session of a standard user may stay.
-# Without quser, any other session stops it, as before.
-function Test-OtherSessions {
-    $res = @{ Stop = $false; Key = ''; Why = ''; Standard = @() }
-    $users = Get-SessionUsers
-    if ($null -eq $users) {
-        $others = Get-OtherSessions
-        if ($others.Count -gt 0) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'quser.exe gave no list; other sessions: ' + ($others -join ', ') }
-        return $res
-    }
-    if ($users.Count -eq 0) { return $res }
-    $admins = Get-AdminSids
-    if ($null -eq $admins) {
-        $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'the members of Administrators cannot be read'
-        return $res
-    }
-    foreach ($u in $users) {
-        $label = $u.User + ' (' + $u.Id + ')'
-        $sid = Get-AccountSid $u.User
-        if ($null -eq $sid) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = $label; return $res }
-        if ($admins -contains $sid) { $res.Stop = $true; $res.Key = 'session_admin'; $res.Why = $label; return $res }
-        $res.Standard += $u.User
-    }
-    return $res
-}
-
 # Where SafeNet Authentication Client keeps its "single logon" setting,
 # which lets other programs reuse a PIN entered once. Read only.
 $SingleLogonKeys = @(
@@ -778,10 +690,6 @@ function Get-SingleLogonOn {
         if ($v.Trim() -ne '0') { $on += ($k + '\SingleLogon=' + (Get-Printable $v)) }
     }
     return , $on
-}
-
-function Show-StandardSessions($s) {
-    foreach ($name in $s.Standard) { Write-Host ($name + (T 'session_standard')) -ForegroundColor Yellow }
 }
 
 function Show-Manifest($info) {
@@ -866,10 +774,6 @@ function New-WorkDir([string]$prefix) {
 function Invoke-Rehearsal {
     Say 'title_rehearsal'
     Say 'intro_rehearsal'
-    $sessions = Test-OtherSessions
-    if ($sessions.Stop) { Say ($sessions.Key + '_rehearsal') (' ' + $sessions.Why) }
-    elseif ($sessions.Standard.Count -gt 0) { Show-StandardSessions $sessions }
-    else { Say 'session_none_rehearsal' }
     $singleLogon = Get-SingleLogonOn
     if ($singleLogon.Count -gt 0) { Say 'single_logon_on_rehearsal' (' ' + ($singleLogon -join '; ')) } else { Say 'single_logon_off_rehearsal' }
     Assert-Tool $SshKeygen
@@ -937,9 +841,6 @@ function Invoke-Rehearsal {
 
 function Invoke-Real {
     Say 'title_real'
-    $sessions = Test-OtherSessions
-    if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
-    Show-StandardSessions $sessions
     $singleLogon = Get-SingleLogonOn
     if ($singleLogon.Count -gt 0) { Stop-Signing 1 'single_logon_on' (' ' + ($singleLogon -join '; ')) }
     $ReleaseKeys = Read-ReleaseKeys $ReleaseKeyConf
