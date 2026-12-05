@@ -1,23 +1,570 @@
 name: release
 
-# Publishes to crates.io when a tag vX.Y.Z is pushed. The job waits in the
-# `release` environment for the maintainer's approval, then gets a short-lived
-# crates.io token through Trusted Publishing; no token is stored in this repository.
+# The maintainer starts it by hand from main (Actions, release, Run
+# workflow) with a version, the candidate commit and a mode. There is no
+# tag trigger. Four jobs (RELEASING.md has the whole procedure):
+#   gate           The run was started from main, the candidate commit is on
+#                  main, the tag v<version> does not exist (or is already on
+#                  the candidate commit, when a release is being finished),
+#                  and `ci` passed on the commit for a push to main, with all
+#                  13 matrix cells, agent-boundary and ref-py, in the ci run
+#                  that the signed list names.
+#   verify-signed  The maintainer's signature on release-v<version>.txt
+#                  (from main) checks out against the previous release's
+#                  allowed_signers (for the first signed release: exactly the
+#                  keys pinned below), and rebuilding the package and SBOM
+#                  from the commit gives the same hashes.
+#   github-release Waits in the `release` environment for the maintainer's
+#                  first approval, so nothing with `contents: write` runs
+#                  without it. Creates the tag v<version> on the commit gate
+#                  checked (an existing tag is used only if it is on that
+#                  commit, and never moved), then the GitHub release as a
+#                  draft, checks its files against the signed list, and
+#                  publishes it. It runs before publish: if the tag name is
+#                  taken, the run stops while nothing is on crates.io yet.
+#   publish        Waits in the `release` environment for the second
+#                  approval, publishes through Trusted Publishing (no token
+#                  is stored here) unless crates.io has the version already,
+#                  and checks the crate crates.io serves.
+# Mode `rehearsal` (the default) runs gate and verify-signed only: nothing
+# is published and no tag is created. Mode `release` runs all four jobs.
+# Every job can run again after a failure (Re-run failed jobs, or a new run
+# with the same inputs): what is already done is checked, not redone.
+#
+# No program from the candidate commit runs. The release scripts come from
+# the main commit the run started from (github.sha) and must match the
+# SHA-256 values below. On the candidate tree, cargo only packages and
+# uploads (`--no-verify`: nothing is compiled, so no build script runs); a
+# candidate with a .cargo folder (cargo configuration can name programs to
+# run) or a build script is refused first, and RUSTUP_TOOLCHAIN fixes the
+# toolchain, so the candidate's rust-toolchain.toml chooses nothing.
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, such as 0.2.0"
+        required: true
+        type: string
+      commit:
+        description: "Full SHA of the candidate commit"
+        required: true
+        type: string
+      mode:
+        description: "rehearsal: checks only. release: also publishes, after approval."
+        required: true
+        type: choice
+        options:
+          - rehearsal
+          - release
+        default: rehearsal
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The toolchain for every cargo and rustc call here; it overrides the
+  # candidate's rust-toolchain.toml. Keep it equal to that file's channel
+  # (scripts/test_release_scripts.sh checks).
+  RUSTUP_TOOLCHAIN: "1.97.0"
+  # SHA-256 of the scripts this workflow runs. Changing a script means
+  # changing these lines too, which takes the Workflows permission;
+  # scripts/test_release_scripts.sh checks that they match.
+  RELEASE_SCRIPTS_SHA256: |
+    aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
+    a7ac9720c2534ab75b8847300a58c1281bdf4c9d9d0c1408e06bdb0afe0e772c  scripts/check_sbom.sh
+    5976076d080b39a4f43d39768b30838f440ffe1e356708a4d0997bbeb5a5c8ba  scripts/release_manifest.sh
+    c7681f2bd554d7e0230e792b5a18bf628a48a4e42f57c9de4c0c30ed61086597  scripts/sbom.sh
+    fb475f0391dbbf187c086947fe1edfe1e8fba5e4094ea74a9d9019930e2f5a4c  scripts/verify_signed.sh
+  # The release keys of the first signed release (0.2.0), as printed on the
+  # maintainer's paper. With no earlier signed release on crates.io, the
+  # candidate's allowed_signers must list exactly these keys.
+  FIRST_USE_FINGERPRINTS: |
+    SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY
+    SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
 #   dtolnay/rust-toolchain 1.97.0              fa51344246423bb1896f389ae2a83b9784ddb363
 #   rust-lang/crates-io-auth-action v1.0.6     3268eb413133e2960fa4ae0e963ca76380c54cd9
+#   actions/upload-artifact v7.0.2             cf430e030ddbb5b0abf93d22962f4752f3646cd9
+#   actions/download-artifact v8.0.2           9000827ccba6bdab643e8b6fd33ac0654aef8333
 
 jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.target.outputs.version }}
+      mode: ${{ steps.target.outputs.mode }}
+      commit: ${{ steps.commit.outputs.commit }}
+      ci_run: ${{ steps.ci.outputs.run }}
+    steps:
+      - name: Started by hand from main
+        id: target
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          # Fixed messages: a refused input is never echoed into the log.
+          [ "$EVENT" = workflow_dispatch ] || { echo "not started by hand (workflow_dispatch)"; exit 1; }
+          [ "$REF" = refs/heads/main ] || { echo "not started from refs/heads/main"; exit 1; }
+          case "$IN_MODE" in
+            rehearsal | release) ;;
+            *) echo "mode must be rehearsal or release"; exit 1 ;;
+          esac
+          [[ "$IN_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full SHA (40 lowercase hex)"; exit 1; }
+          [[ "$IN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version such as 0.2.0"; exit 1; }
+          echo "version=$IN_VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$IN_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "mode=$IN_MODE" >> "$GITHUB_OUTPUT"
+          echo "$IN_MODE of $IN_VERSION from $IN_COMMIT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Release scripts are the pinned ones
+        shell: bash
+        working-directory: trusted
+        run: printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.commit }}
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The candidate commit is on main
+        id: commit
+        shell: bash
+        working-directory: candidate
+        env:
+          IN_COMMIT: ${{ steps.target.outputs.commit }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          [ "$commit" = "$IN_COMMIT" ] || { echo "checked out $commit, not $IN_COMMIT"; exit 1; }
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "$commit is not on main"; exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: The commit's Cargo.toml has this version
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "Cargo.toml says $cargo_version, not $VERSION"; exit 1
+          fi
+      - name: No tag v<version>, or only one on the candidate commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP/tag.json"
+          code="$(curl -sS --retry 3 -o "$t" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION")"
+          state="$(sh "$GITHUB_WORKSPACE/trusted/scripts/ci_gate.sh" tag "$VERSION" "$COMMIT" "$code" "$t")"
+          case "$state" in
+            absent) echo "no tag v$VERSION yet" ;;
+            present) echo "tag v$VERSION is already on $COMMIT: finishing that release" ;;
+          esac
+      - name: ci passed on this commit for a push to main, in the run the signed list names
+        id: ci
+        shell: bash
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          m="$RUNNER_TEMP/release-v$VERSION.txt"
+          git show "origin/main:release-signatures/v$VERSION/release-v$VERSION.txt" > "$m"
+          run="$(sed -n '4s/^ci-run: \([1-9][0-9]*\)$/\1/p' "$m")"
+          [ -n "$run" ] || { echo "the signed list has no ci-run line"; exit 1; }
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions"
+          get() {
+            curl -fsSL --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "$2" "$1"
+          }
+          # Only push runs on main: pull requests, which anyone can open,
+          # cannot add runs to this list.
+          get "$api/workflows/ci.yml/runs?head_sha=$COMMIT&event=push&branch=main&per_page=100" "$RUNNER_TEMP/runs.json"
+          sh "$S/ci_gate.sh" select "$COMMIT" "$RUNNER_TEMP/runs.json" "$run"
+          get "$api/runs/$run/jobs?filter=latest&per_page=100" "$RUNNER_TEMP/jobs.json"
+          sh "$S/ci_gate.sh" check "$COMMIT" "$RUNNER_TEMP/runs.json" "$RUNNER_TEMP/jobs.json" "$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  verify-signed:
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      list_sha256: ${{ steps.signed.outputs.list_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Release scripts are the pinned ones
+        shell: bash
+        working-directory: trusted
+        run: printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: Signature files from main
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          s="$RUNNER_TEMP/signed"
+          mkdir -p "$s"
+          git show "origin/main:release-signatures/v$VERSION/release-v$VERSION.txt" > "$s/release-v$VERSION.txt"
+          git show "origin/main:release-signatures/v$VERSION/release-v$VERSION.txt.sig" > "$s/release-v$VERSION.txt.sig"
+          if ! sed -n 4p "$s/release-v$VERSION.txt" | grep -qx "ci-run: $CI_RUN"; then
+            echo "the signed list does not name ci run $CI_RUN, the run gate checked"; exit 1
+          fi
+      - name: allowed_signers of the previous release
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The previous release is the highest version below this one that
+          # crates.io has (SemVer precedence), and its commit is the one
+          # recorded in the .crate crates.io serves (checked against the index
+          # checksum), so a tag moved or added on GitHub cannot choose the
+          # keys. First use is allowed only while crates.io has no signed
+          # release (0.2.0 or later) other than this version, and only for
+          # the pinned keys; after that, a previous signed release with
+          # allowed_signers is required.
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          p="$RUNNER_TEMP/previous"
+          mkdir -p "$p"
+          code="$(curl -sS --retry 3 -o "$p/index" -w '%{http_code}' https://index.crates.io/cr/et/cretula)"
+          case "$code" in
+            200) ;;
+            404) : > "$p/index" ;;
+            *) echo "crates.io index: HTTP $code"; exit 1 ;;
+          esac
+          prev="$(sh "$S/verify_signed.sh" previous "$VERSION" "$p/index")"
+          if [ "$prev" = first-use ]; then
+            printf '%s' "$FIRST_USE_FINGERPRINTS" > "$p/first-use"
+            echo "first-use:$p/first-use" > "$p/path"
+            echo "first use: the two release keys pinned in release.yml" > "$p/source"
+            cat "$p/source"
+            exit 0
+          fi
+          read -r pv ck <<< "$prev"
+          curl -fsSL --retry 3 -o "$p/prev.crate" "https://static.crates.io/crates/cretula/cretula-$pv.crate"
+          echo "$ck  $p/prev.crate" | sha256sum -c -
+          pc="$(tar -xzOf "$p/prev.crate" "cretula-$pv/.cargo_vcs_info.json" | sed -n 's/^ *"sha1": *"\([0-9a-f]\{40\}\)",*$/\1/p')"
+          [ -n "$pc" ] || { echo "cretula $pv on crates.io names no commit"; exit 1; }
+          git merge-base --is-ancestor "$pc" origin/main || { echo "commit $pc of $pv is not on main"; exit 1; }
+          if ! git cat-file -e "$pc:release-signatures/allowed_signers" 2> /dev/null; then
+            echo "cretula $pv (commit $pc) has no release-signatures/allowed_signers"; exit 1
+          fi
+          git show "$pc:release-signatures/allowed_signers" > "$p/allowed_signers"
+          echo "$p/allowed_signers" > "$p/path"
+          echo "the keys of cretula $pv (commit $pc)" > "$p/source"
+          cat "$p/source"
+      - name: Check the signatures
+        id: signed
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run }}
+          MODE: ${{ needs.gate.outputs.mode }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          s="$RUNNER_TEMP/signed"
+          sig=-
+          if [ -f release-signatures/allowed_signers.sig ]; then sig=release-signatures/allowed_signers.sig; fi
+          sh "$S/verify_signed.sh" verify "$(cat "$RUNNER_TEMP/previous/path")" \
+            release-signatures/allowed_signers "$sig" \
+            "$s/release-v$VERSION.txt" "$s/release-v$VERSION.txt.sig" "$VERSION" "$COMMIT"
+          mkdir -p "$RUNNER_TEMP/release"
+          f="$RUNNER_TEMP/release/fingerprints.txt"
+          sh "$S/verify_signed.sh" fingerprints release-signatures/allowed_signers > "$f"
+          list="$(sha256sum "$s/release-v$VERSION.txt" | cut -d ' ' -f 1)"
+          # What the maintainer compares before approving: the release keys
+          # with the paper, the commit and the list with the signing screen.
+          {
+            echo "### cretula $VERSION ($MODE)"
+            echo
+            echo "- Candidate commit: \`$COMMIT\`"
+            echo "- ci run: $CI_RUN"
+            echo "- SHA-256 of the signed list: \`$list\`"
+            echo "- Signature checked against: $(cat "$RUNNER_TEMP/previous/source")"
+            echo "- Release keys in the candidate's allowed_signers:"
+            sed 's/^/  - `/; s/$/`/' "$f"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # The later jobs check that the list they download is this one.
+          echo "list_sha256=$list" >> "$GITHUB_OUTPUT"
+      - name: The candidate sets no cargo configuration or build script
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          # cargo reads .cargo/config.toml in the folder it runs in and every
+          # parent, and runs the programs named there (wrappers, credential
+          # providers). A build script runs when the package is compiled;
+          # --no-verify compiles nothing, and none is allowed either.
+          for d in . ..; do
+            if [ -e "$d/.cargo" ]; then echo "refusing: $d/.cargo exists"; exit 1; fi
+          done
+          if [ -e build.rs ]; then echo "refusing: the candidate has build.rs"; exit 1; fi
+          if awk '/^\[/ { s = $0 } s == "[package]" && /^[[:space:]]*build[[:space:]]*=/ { f = 1 } END { exit !f }' Cargo.toml; then
+            echo "refusing: Cargo.toml [package] names a build script"; exit 1
+          fi
+          echo "no .cargo folder and no build script"
+      - name: Rebuild the package and the SBOM and compare
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          s="$RUNNER_TEMP/signed"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          cargo package --no-verify
+          cp "target/package/cretula-$VERSION.crate" "$out/"
+          sbom="$(sh "$S/release_manifest.sh" sbom "$out/cretula-$VERSION.crate" "$out")"
+          run="$(sed -n 's/^ci-run: //p' "$s/release-v$VERSION.txt")"
+          sh "$S/release_manifest.sh" build "$out/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$sbom" > "$RUNNER_TEMP/rebuilt.txt"
+          sh "$S/release_manifest.sh" compare "$s/release-v$VERSION.txt" "$RUNNER_TEMP/rebuilt.txt"
+          cp "$s/release-v$VERSION.txt" "$out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          overwrite: true
+
+  github-release:
+    needs: [gate, verify-signed]
+    if: needs.gate.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Release scripts are the pinned ones
+        shell: bash
+        working-directory: trusted
+        run: printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release
+      - name: The downloaded list is the one verify-signed checked
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          LIST_SHA256: ${{ needs.verify-signed.outputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "verify-signed gave no list hash"; exit 1; }
+          echo "$LIST_SHA256  $RUNNER_TEMP/release/release-v$VERSION.txt" | sha256sum -c --strict -
+      - name: Create the tag on the candidate commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          t="$RUNNER_TEMP/tag.json"
+          get_ref() {
+            curl -sS --retry 3 -o "$t" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION"
+          }
+          # An existing tag is used only if it is a plain tag on the
+          # candidate commit (a run being finished); anything else stops.
+          state="$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$(get_ref)" "$t")"
+          if [ "$state" = absent ]; then
+            # Creating a ref that already exists fails, so a tag someone
+            # made in the meantime is never moved. Not retried here; the
+            # answer is read again instead.
+            code="$(curl -sS -o "$t" -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -d "{\"ref\":\"refs/tags/v$VERSION\",\"sha\":\"$COMMIT\"}" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/refs")"
+            if [ "$code" = 201 ]; then
+              state="$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" 201 "$t")"
+            else
+              echo "creating tag v$VERSION answered HTTP $code"
+              state="$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$(get_ref)" "$t")"
+              if [ "$state" != present ]; then
+                echo "tag v$VERSION could not be created; see RELEASING.md, \"If a release stops\""; exit 1
+              fi
+            fi
+          fi
+          echo "tag v$VERSION: $state, on $COMMIT"
+      - name: Create, check and publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          R="$GITHUB_REPOSITORY"
+          r="$RUNNER_TEMP/release"
+          w="$RUNNER_TEMP/gh"
+          mkdir -p "$w"
+          url="$GITHUB_SERVER_URL/$R"
+          # The files to attach, with their hashes: the artifact lines of
+          # the signed list (the .crate and the SBOM).
+          sed -n 's/^artifact: \([0-9a-f]\{64\}\) \([A-Za-z0-9][A-Za-z0-9._+-]*\)$/\1  \2/p' \
+            "$r/release-v$VERSION.txt" > "$w/expected.sha256"
+          [ "$(wc -l < "$w/expected.sha256")" -eq 2 ] || { echo "expected two artifacts in the signed list"; exit 1; }
+          (cd "$r" && sha256sum -c --strict "$w/expected.sha256")
+          files=()
+          while read -r _ name; do files+=("$name"); done < "$w/expected.sha256"
+          {
+            echo "cretula $VERSION, built from $COMMIT."
+            echo
+            echo "The maintainer's signature and the signed list of files are in"
+            echo "[release-signatures/v$VERSION]($url/tree/main/release-signatures/v$VERSION)."
+            echo "How to check them: [VERIFYING.md]($url/blob/main/VERIFYING.md)."
+            echo
+            echo "Release keys (release-signatures/allowed_signers at this commit):"
+            echo
+            echo '```'
+            cat "$r/fingerprints.txt"
+            echo '```'
+            echo
+            echo "SHA-256 of the attached files (built by GitHub Actions):"
+            echo
+            echo '```'
+            (cd "$r" && sha256sum "${files[@]}")
+            echo '```'
+          } > "$w/notes.md"
+          # releases_for_tag: "<id> <draft>" of every release for the tag,
+          # drafts included.
+          releases_for_tag() {
+            gh api --paginate "repos/$R/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"v$VERSION\") | \"\(.id) \(.draft)\""
+          }
+          # check_release <id>: for the tag, with these notes, and exactly
+          # the two files of the signed list with the signed hashes.
+          check_release() {
+            local rid="$1" aid aname
+            [ -n "$rid" ] || { echo "no release id"; return 1; }
+            gh api "repos/$R/releases/$rid" > "$w/rel.json"
+            [ "$(jq -r .tag_name "$w/rel.json")" = "v$VERSION" ] || { echo "release $rid is not for v$VERSION"; return 1; }
+            if [ "$(jq -r '.body // ""' "$w/rel.json" | tr -d '\r')" != "$(tr -d '\r' < "$w/notes.md")" ]; then
+              echo "release $rid does not have the notes this workflow writes"; return 1
+            fi
+            jq -r '.assets[] | "\(.id) \(.name)"' "$w/rel.json" | LC_ALL=C sort -k 2 > "$w/assets"
+            if [ "$(cut -d ' ' -f 2 "$w/assets")" != "$(cut -d ' ' -f 3 "$w/expected.sha256" | LC_ALL=C sort)" ]; then
+              echo "release $rid has these files, not the two of the signed list:"; cat "$w/assets"; return 1
+            fi
+            rm -rf "$w/dl"
+            mkdir "$w/dl"
+            while read -r aid aname; do
+              gh api -H "Accept: application/octet-stream" "repos/$R/releases/assets/$aid" > "$w/dl/$aname"
+            done < "$w/assets"
+            (cd "$w/dl" && sha256sum -c --strict "$w/expected.sha256")
+          }
+          tag_on_commit() {
+            code="$(curl -sS --retry 3 -o "$w/tag.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$GITHUB_API_URL/repos/$R/git/ref/tags/v$VERSION")"
+            [ "$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$code" "$w/tag.json")" = present ]
+          }
+          releases_for_tag > "$w/found"
+          [ "$(wc -l < "$w/found")" -le 1 ] || { echo "more than one release for v$VERSION; check them in the browser"; cat "$w/found"; exit 1; }
+          if [ -s "$w/found" ]; then
+            read -r id draft < "$w/found"
+            if [ "$draft" = false ]; then
+              echo "release $id for v$VERSION is published already: checking it"
+              check_release "$id"
+              tag_on_commit
+              echo "release v$VERSION is published and matches the signed list"
+              exit 0
+            fi
+            # An unpublished draft (an earlier run that stopped) is not
+            # public; it is replaced, not trusted.
+            echo "deleting the unpublished draft $id and making it again"
+            gh api -X DELETE "repos/$R/releases/$id"
+          fi
+          gh release create "v$VERSION" --repo "$R" --verify-tag --draft \
+            --title "cretula $VERSION" --notes-file "$w/notes.md" \
+            "${files[@]/#/$r/}"
+          releases_for_tag > "$w/found"
+          [ "$(wc -l < "$w/found")" -eq 1 ] || { echo "expected one draft for v$VERSION"; cat "$w/found"; exit 1; }
+          read -r id draft < "$w/found"
+          check_release "$id"
+          # The tag once more, right before the release becomes public.
+          tag_on_commit
+          gh api -X PATCH "repos/$R/releases/$id" -F draft=false > /dev/null
+          check_release "$id"
+          tag_on_commit
+          echo "release v$VERSION published; immutable: $(jq -r '.immutable // "not reported"' "$w/rel.json")"
+
   publish:
+    needs: [gate, verify-signed, github-release]
+    if: needs.gate.outputs.mode == 'release'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -26,25 +573,101 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: trusted
           persist-credentials: false
-          fetch-depth: 0
+      - name: Release scripts are the pinned ones
+        shell: bash
+        working-directory: trusted
+        run: printf '%s' "$RELEASE_SCRIPTS_SHA256" | sha256sum -c --strict -
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          path: candidate
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
-      - name: The tag matches Cargo.toml and is on main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-v${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release
+      - name: The downloaded list is the one verify-signed checked
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          LIST_SHA256: ${{ needs.verify-signed.outputs.list_sha256 }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "$TAG" != "v$version" ]; then
-            echo "tag $TAG does not match Cargo.toml version $version"; exit 1
+          set -euo pipefail
+          [[ "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "verify-signed gave no list hash"; exit 1; }
+          echo "$LIST_SHA256  $RUNNER_TEMP/release/release-v$VERSION.txt" | sha256sum -c --strict -
+      - name: The candidate sets no cargo configuration or build script
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          # cargo reads .cargo/config.toml in the folder it runs in and every
+          # parent, and runs the programs named there (wrappers, credential
+          # providers). A build script runs when the package is compiled;
+          # --no-verify compiles nothing, and none is allowed either.
+          for d in . ..; do
+            if [ -e "$d/.cargo" ]; then echo "refusing: $d/.cargo exists"; exit 1; fi
+          done
+          if [ -e build.rs ]; then echo "refusing: the candidate has build.rs"; exit 1; fi
+          if awk '/^\[/ { s = $0 } s == "[package]" && /^[[:space:]]*build[[:space:]]*=/ { f = 1 } END { exit !f }' Cargo.toml; then
+            echo "refusing: Cargo.toml [package] names a build script"; exit 1
           fi
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "tag $TAG is not on main"; exit 1
+          echo "no .cargo folder and no build script"
+      - name: Is this version on crates.io already
+        id: state
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          i="$RUNNER_TEMP/index"
+          code="$(curl -sS --retry 3 -o "$i" -w '%{http_code}' https://index.crates.io/cr/et/cretula)"
+          case "$code" in
+            200) ;;
+            404) : > "$i" ;;
+            *) echo "crates.io index: HTTP $code"; exit 1 ;;
+          esac
+          if grep -Fq "\"vers\":\"$VERSION\"" "$i"; then
+            echo "cretula $VERSION is on crates.io already: not publishing it again, only checking it"
+            echo "published=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=no" >> "$GITHUB_OUTPUT"
           fi
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.state.outputs.published == 'no'
         id: auth
       - name: Publish
-        run: cargo publish
+        if: steps.state.outputs.published == 'no'
+        working-directory: candidate
+        # --no-verify: this commit was built and tested by ci; compiling it
+        # here would run its build scripts next to the publishing token.
+        run: cargo publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - name: The crate on crates.io matches the signed list
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          d="$RUNNER_TEMP/crates-io"
+          mkdir -p "$d"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsSL -o "$d/cretula-$VERSION.crate" "https://static.crates.io/crates/cretula/cretula-$VERSION.crate"; then
+              break
+            fi
+            [ "$i" -lt 10 ] || { echo "cretula $VERSION is not downloadable from crates.io yet; re-run this job later"; exit 1; }
+            sleep 30
+          done
+          sbom="$(sh "$S/release_manifest.sh" sbom "$d/cretula-$VERSION.crate" "$d")"
+          m="$RUNNER_TEMP/release/release-v$VERSION.txt"
+          run="$(sed -n 's/^ci-run: //p' "$m")"
+          sh "$S/release_manifest.sh" build "$d/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$sbom" > "$RUNNER_TEMP/crates-io.txt"
+          sh "$S/release_manifest.sh" compare "$m" "$RUNNER_TEMP/crates-io.txt"

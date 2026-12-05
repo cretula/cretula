@@ -44,15 +44,15 @@ Every record, table, and version hashes into one root. Hand someone that root an
 
 ## Status
 
-Version 0.1.0, under development. Until 1.0 the byte formats and the public API may change between releases. Do not rely on it for data you cannot regenerate.
+Version 0.2.0, under development. Until 1.0 the byte formats and the public API may change between releases. Do not rely on it for data you cannot regenerate.
 
-The crate also ships one small binary, `cretula-verify`, an offline checker for a single member file, proof, slice, or recompute container. It does not open a database, run Git, or use the network. Verifying a whole frozen pack (`cretula-verify pack`) is not available yet.
+The crate also ships one small binary, `cretula-verify`, an offline checker for a single member file, proof, slice, or recompute container. It does not open a database, run Git, or use the network. `cretula-verify pack` can check a formal data pack offline; the trust material and the minimum anchor have to be obtained separately.
 
 ## Quick start
 
 ```toml
 [dependencies]
-cretula = "0.1"
+cretula = "0.2"
 ```
 
 Build a table, take its root, prove one record, and check the proof with nothing but the root:
@@ -145,7 +145,7 @@ cargo install cretula
 cretula-verify
 ```
 
-Run without arguments, it prints its usage. It exits `0` when the math and the trust both pass, `2` when the math or the framing fails, `3` when the math passes and the trust does not, and `4` for a usage error.
+Run without arguments, it prints its usage. It exits `0` when the math and the trust both pass, `2` when the math or the framing fails, `3` when the math passes and the trust does not, `4` for a usage error, and `5` when a version or an algorithm is not supported. `member`, `proof`, and `slice` check no signature: their trust line (`trust claim-consistent`, `signature unchecked`) only says that the flags you gave agree with the rebuilt root. Only `pack` and `file` check signatures.
 
 ## How it works
 
@@ -183,7 +183,7 @@ Inside the writer lock the gate checks everything again, in a fixed order, and t
   <img src="https://raw.githubusercontent.com/cretula/cretula/main/docs/assets/commit.svg" alt="The six steps of a commit; the second sync is the commit point" width="100%">
 </p>
 
-The persistent backend is an append-only log with two superblock slots. Committed bytes are never written again. A commit appends its frames in one write, syncs, writes one slot, and syncs again; that second sync is the commit point. After power loss, the newest slot that passes every check wins, so the store opens in the previous state or the new one. The index file beside the log is a cache: delete it and the log replays to the same contents.
+The persistent backend is an append-only log with two superblock slots. Committed bytes are never written again. A commit appends its frames in one write, syncs, writes one slot, and syncs again; that second sync is the commit point. After power loss, the newest slot that passes every check wins, so the store opens in the previous state or the new one, on storage that keeps the platform facts listed in [Security facts](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md). The index file beside the log is a cache: delete it and the log replays to the same contents.
 
 ### Queries
 
@@ -221,7 +221,7 @@ A program that should read, preview, and judge, but never write, depends on the 
 
 ```toml
 [dependencies]
-cretula = { version = "0.1", default-features = false, features = ["agent"] }
+cretula = { version = "0.2", default-features = false, features = ["agent"] }
 ```
 
 ## Build
@@ -237,7 +237,7 @@ cargo build --release
 | Platform | Reading, proofs, packs | Writing a store | Continuous integration |
 | --- | --- | --- | --- |
 | Linux | Yes | Yes | Tests and Clippy, six feature sets |
-| macOS | Yes | Yes | Tests and Clippy, six feature sets |
+| macOS | Yes | Yes | Tests and Clippy, one feature set (`--features raw`, Intel runner) |
 | Windows | Builds | No: returns an error | Tests are built, not run |
 
 The parts that read a Git repository (history replay, rebuild, and snapshots of a revision) call the `git` program and need it on the search path.
@@ -256,7 +256,7 @@ cargo run --release --example bench_e0
 cargo run --release --features accel --example bench_e0
 ```
 
-The hash functions are written for this crate and are slower than the tuned assembly in dedicated cryptography libraries. `accel` uses the SHA-256 instructions of aarch64 processors and is the only place the crate uses `unsafe`.
+The hash functions are written for this crate and are slower than the tuned assembly in dedicated cryptography libraries. `accel` uses the SHA-256 instructions of aarch64 processors and is the only place the crate uses `unsafe`. The continuous integration runners are all x86-64, so that path is not run there; it is tested on an aarch64 Mac outside continuous integration (`--features raw,accel`).
 
 ## Testing
 
@@ -275,7 +275,7 @@ cargo clippy --release --all-targets -- -D warnings
 cargo clippy --release --all-targets --features raw -- -D warnings
 ```
 
-A plain `cargo test --release` skips targets that require `raw`; `cargo test --release --features raw` runs them. Continuous integration also builds `--no-default-features --features raw`, `--features raw,install`, `--features raw,accel`, and `--features raw,accel,fault-injection` on Linux, macOS, and Windows.
+A plain `cargo test --release` skips targets that require `raw`; `cargo test --release --features raw` runs them. Continuous integration also builds `--no-default-features --features raw`, `--features raw,install`, `--features raw,accel`, and `--features raw,accel,fault-injection` on Linux and Windows.
 
 Some tests need Git on the search path. Set `CRETULA_SKIP_GIT_TESTS=1` to skip them.
 
@@ -292,16 +292,11 @@ The crash tests stop the log backend at every event boundary of a commit, try th
 
 ## Where it fits
 
-cretula is a library for one writer on one machine. It suits data that is curated in the open, reviewed step by step, and then shipped to devices or handed to people who should not have to trust the sender: every change is attributed, every version is kept, and any record can be proven against a signed root.
+cretula is a library for one writer on one machine. It is not an encrypted database, and it is not a general-purpose database.
 
-It is not a general-purpose database. Other projects do these jobs well:
-
-| If you need | Look at |
-| --- | --- |
-| SQL, joins, and branches behind a server | [Dolt](https://github.com/dolthub/dolt) |
-| An immutable ledger with client-side proofs, as a server | [immudb](https://github.com/codenotary/immudb) |
-| A small embedded key-value store in Rust with a stable file format | [redb](https://github.com/cberner/redb) |
-| Git-style collaboration on documents and graphs | [TerminusDB](https://github.com/terminusdb/terminusdb) |
+- **A signed data pack, checked offline.** Curated data can be shipped to a device, or handed to someone who should not have to trust the sender. The pack is signed, the device can check it offline, and the pack is read-only there. The history keeps every version, and a record can be proved against a signed root. `cretula-verify pack` does that offline check. The trust material and the minimum anchor are obtained apart from the pack. When they come from the same place as the pack, a pass only says the pack matches what that place claims.
+- **A build for AI agents that has no write entry.** A program built on the `agent` feature can preview and judge a change. It has no write entry: the compiler removes that entry, and a separate crate checks the result from outside. This is a property of that build. It does not stop a process that can write the store files directly; file permissions do that.
+- **An audit record that can be erased.** Each field commits to its value under its own nonce. After the value is purged, the commitment stays, so the record hash and every root above it stay the same. The table name, the record id, and the field names are not purged, so none of them should hold personal data. A purge matches whole values only: a value inside a longer string, or stored in another encoding, is not found. In the store file the old bytes are gone only after the purge's whole-file rewrite finishes, and that rewrite does not wipe old disk blocks. Backups, Git history, and other copies are the user's responsibility. Whether what remains counts as anonymized is a legal judgment. This library does not make that judgment.
 
 What cretula does not have today: more than one writer, replication, a network protocol, joins, store writes on Windows, a stable format, and a third-party audit.
 
@@ -311,7 +306,22 @@ The cryptographic code is implemented in this crate and has not had a third-part
 
 Signature code is verify-only: there is no signing function and no secret key in the engine. Ed25519 uses the cofactorless equation, which is the stricter of the two in RFC 8032, and rejects small-order points. RSA accepts one shape only (a 4096-bit modulus, exponent 65537, SHA-512, PKCS #1 v1.5) and compares the whole encoded block instead of parsing it. Neither is constant-time, and every input to them is public.
 
-To report a vulnerability, see [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md).
+The data files are not encrypted. Use disk encryption on the disk that holds them: [Disk encryption](https://github.com/cretula/cretula/blob/main/docs/security/DISK_ENCRYPTION.md).
+
+On Unix, a new file is created as mode 0600, and the umask can only remove bits. Opening a store for writing tightens the existing log, the index, and the files an interrupted rewrite left beside them: the group and other permission bits are cleared, so mode 0644 becomes 0600. The open is refused if one of them is a symbolic link or anything else that is not a regular file, or if its mode cannot be changed (for example, the file belongs to another account). A read-only open does not change modes.
+
+To report a vulnerability, see [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md). The other notes under `docs/security/` are [Cryptographic inventory](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md), [machine-readable inventory](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt), [Key management](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md), [Public claims checklist](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md), [Software bill of materials](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md), [SBOM schema validation](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md), [Security facts](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md), [Threat model](https://github.com/cretula/cretula/blob/main/docs/security/THREAT_MODEL.md), and [Security and compliance status](https://github.com/cretula/cretula/blob/main/docs/security/STATUS.md).
+
+## Verifying releases
+
+From 0.2.0, a release is signed before it is published. The signature covers a list of what GitHub Actions built from the release commit: the `.crate`, the software bill of materials, and the hash of every file inside the crate. How to check that list is in [VERIFYING.md](https://github.com/cretula/cretula/blob/main/VERIFYING.md).
+
+The first check is trust on first use. You are trusting that the keys you obtained then were the right ones. After that, rely on key continuity: keep the `allowed_signers` file from a release you already checked, and use that file to check the next release. A release that changes `allowed_signers` also has to carry a signature over the new file, made by a key from the previous file. Take a fingerprint from a release you already trust, or from a channel outside this repository and its GitHub account, not from the release you are checking. This project does not publish such a channel today.
+
+Release public key fingerprints (either key signs a release; both are listed in `release-signatures/allowed_signers`):
+
+- `cretula-release-1`: `SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY` (RSA 4096)
+- `cretula-release-2`: `SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8` (RSA 4096)
 
 ## License
 

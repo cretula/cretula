@@ -1675,7 +1675,14 @@ mod publish_follow_up {
             let mut b = log_create(&vfs);
             replay::load_git(&mut b, &mut g, &hex(&chain[1]), &o).expect("to c1");
             rebuild::record_checkpoint(&mut b).expect("checkpoint");
-            replay::load_git(&mut b, &mut g, &hex(&chain[2]), &o).expect("to c2");
+            // Another handle keeps the store open, so the load cannot
+            // rewrite the file after it masks the version the first load
+            // stored in full.
+            let other = log_open(&vfs);
+            let rep = replay::load_git(&mut b, &mut g, &hex(&chain[2]), &o).expect("to c2");
+            drop(other);
+            assert_eq!(rep.masked_in_file, vec![xv]);
+            assert!(matches!(rep.rewrite, Some(Err(_))), "{rep:?}");
         }
         let active = |p: &str| p.ends_with(&format!("/{NAME}.vlog"));
         // Control: the scan does see the text in an append-only file that
@@ -1714,6 +1721,72 @@ mod publish_follow_up {
         let in_backup = with_secret(&vfs, &|p| p.contains(&r.backup));
         eprintln!("files still holding the erased text after the publish: {in_backup:?}");
         assert!(in_backup.is_empty(), "the backup holds no erased text (the old store was rewritten first)");
+    }
+
+    /// The old store has a checkpoint before the purge and no erasure yet,
+    /// so the new store loads the version in full and then the purge: that
+    /// load rewrites the new store, the published file holds no erased
+    /// text, and its generation is not the old store's (the old store was
+    /// rewritten once). With one rename failing anywhere after the old
+    /// store's view, a rebuild that publishes still publishes no erased
+    /// text, and the failure that hits the load's rewrite fails the
+    /// rebuild with the old store in force.
+    #[test]
+    fn a_rebuild_through_a_purge_after_a_checkpoint_rewrites_the_new_store() {
+        let mut rewrite_failures = 0;
+        for fail in [None, Some(0u64), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)] {
+            let (mut g, chain, xv) = secret_fixture();
+            let recog = |r: &Record| recognize(r);
+            let o = || Options {
+                purge: Some(&recog),
+                decide: &MaskAll,
+                policy: Hash([0x77; 32]),
+                ..Options::new(1)
+            };
+            let vfs = MemVfs::new();
+            {
+                let mut b = log_create(&vfs);
+                replay::load_git(&mut b, &mut g, &hex(&chain[1]), &o()).expect("to c1");
+                rebuild::record_checkpoint(&mut b).expect("checkpoint");
+                compact(&mut b);
+            }
+            let old_generation = log_open(&vfs).meta().generation;
+            assert_eq!(old_generation, 1);
+            let arm = |_: &mut dyn Backend| {
+                if let Some(skip) = fail {
+                    vfs.fail_op(FaultOp::Rename, skip, io::ErrorKind::Other);
+                }
+            };
+            let ro = RebuildOptions {
+                before_view: Some(&arm),
+                ..RebuildOptions::new(o())
+            };
+            let out = rebuild::rebuild_from_git(&vfs, dir(), NAME, &cfg(), &mut g, &hex(&chain[2]), &ro);
+            let active = |p: &str| p.ends_with(&format!("/{NAME}.vlog"));
+            if fail.is_some() {
+                match &out {
+                    Ok(RebuildOutcome::Published(_)) => {
+                        assert!(with_secret(&vfs, &active).is_empty(), "{fail:?}: a published store holds the erased text");
+                    }
+                    Err(Error::Invalid { what }) if what.contains("rewrite after a replayed purge did not run") => {
+                        rewrite_failures += 1;
+                        let b = log_open(&vfs);
+                        assert_eq!(b.meta().generation, old_generation, "the old store stays");
+                        assert_eq!(b.snapshot().expect("s").object(&xv).expect("o").map(|o| o.repr), Some(Repr::Full));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let r = published(out);
+            assert!(matches!(r.report.rewrite, Some(Ok(_))), "{:?}", r.report);
+            assert_eq!(r.report.masked_in_file, vec![xv]);
+            assert!(with_secret(&vfs, &active).is_empty(), "active file");
+            let b = log_open(&vfs);
+            assert_ne!(b.meta().generation, old_generation, "the published store has a generation of its own");
+            assert_eq!(b.snapshot().expect("s").object(&xv).expect("o").map(|o| o.repr), Some(Repr::Masked));
+        }
+        assert!(rewrite_failures > 0, "no rename failure reached the load's rewrite");
     }
 
     // ------------------------------------------------------------ masked import views

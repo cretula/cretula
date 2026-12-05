@@ -513,6 +513,241 @@ fn three_targets_one_purge() {
     assert!(commit::verify_commit(&*s, &c, false).is_ok(), "the P1 commit passes the publish check");
 }
 
+/// A target value equal to a fixed map key of the report (`actor`,
+/// `policy`, `version`, `budget`, and `Actor` by its normal form) purges:
+/// P1's own report and an earlier report hold the word as schema, not as
+/// a value (Hydrogen recheck, residue 3).
+#[test]
+fn a_target_equal_to_a_report_schema_key_purges() {
+    for word in ["actor", "policy", "Actor", "version", "budget"] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        let sysrow = report_row(plain_report(0x51), "r1");
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", &sysrow.id, Some(&sysrow))], &["S", "T"], None);
+        let vx = x.hash().expect("h");
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", vx)], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{word}: hits {:?}, refusal {:?}", pv.hits, pv.refusal);
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(done(&out), "{word}: {out:?}");
+        let s = b.snapshot().expect("s");
+        assert_eq!(repr(&*s, &vx), Some(Repr::Masked), "{word}: the target is masked");
+        assert_eq!(leaf(&*s, "t", "x"), None, "{word}");
+    }
+}
+
+/// The same word as a map key of a user record is a value of that record:
+/// the preview lists it.
+#[test]
+fn a_user_map_key_equal_to_the_target_still_hits() {
+    let mut b = mem();
+    let x = t("x", "actor", "alpha");
+    let m = Record {
+        table: "o".to_owned(),
+        id: "m".to_owned(),
+        fields: vec![Field {
+            name: "v".to_owned(),
+            nonce: nonce_of("o/m/v"),
+            value: Value::Map(vec![("actor".to_owned(), Value::Int(1))]),
+        }],
+    };
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("o", "m", Some(&m))], &["S", "T"], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let at: Vec<(&str, &str, &str)> = pv.hits.iter().map(|p| (p.table.as_str(), p.id.as_str(), p.field.as_str())).collect();
+    assert_eq!(at, vec![("o", "m", "v")]);
+    assert!(!done(&purge(&mut b, &req, &j, &opts())), "a hit outside the targets stops P1");
+}
+
+/// Structured binary of the four shapes of the second recheck, ended by
+/// `0xFF` so it is never a whole `CE` value.
+fn structured(shape: &str, len: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(len + 32);
+    let mut i: u32 = 0;
+    while b.len() < len {
+        match shape {
+            "counters" => b.extend_from_slice(&(i % 100).to_le_bytes()),
+            "index" => b.extend_from_slice(&i.to_le_bytes()),
+            "strings" => {
+                b.extend_from_slice(format!("name-{i}").as_bytes());
+                b.push(0);
+            }
+            _ => {
+                let mut block = [0u8; 16];
+                block[i as usize % 16] = (i % 50) as u8 + 1;
+                b.extend_from_slice(&block);
+            }
+        }
+        i += 1;
+    }
+    b.truncate(len - 1);
+    b.push(0xFF);
+    b
+}
+
+/// A store holding structured binary (small counters, an index, a string
+/// table, sparse data; 1 KiB and 15 MiB current, 4 KiB in history): the
+/// preview proves it clean and P1 completes.
+#[test]
+fn stored_structured_binaries_do_not_stop_a_purge() {
+    let mut b = mem();
+    let x = t("x", "x-secret", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut blobs = Vec::new();
+    for shape in ["counters", "index", "strings", "sparse"] {
+        for (len, tag) in [(1 << 10, "1k"), (15 << 20, "15m"), (4 << 10, "old")] {
+            blobs.push(rec_v("o", &format!("{shape}-{tag}"), vec![("v", Value::Bytes(structured(shape, len)))], "bin"));
+        }
+    }
+    let mut first: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w))];
+    first.extend(blobs.iter().map(|r| ("o", r.id.as_str(), Some(r))));
+    write(&mut b, "S", &first, &["S", "T"], None);
+    let later: Vec<Record> = blobs.iter().filter(|r| r.id.ends_with("-old")).map(|r| rec_v("o", &r.id, vec![("v", s("later"))], "later")).collect();
+    let edits: Vec<(&str, &str, Option<&Record>)> = later.iter().map(|r| ("o", r.id.as_str(), Some(r))).collect();
+    write(&mut b, "T", &edits, &[], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    assert!(pv.hits.is_empty() && pv.unproven.is_empty() && pv.refusal.is_none(), "{:?} {:?} {:?}", pv.hits, pv.unproven, pv.refusal);
+    let out = purge(&mut b, &req, &j, &opts());
+    assert!(done(&out), "{out:?}");
+}
+
+/// A value too costly to scan is a hit the preview cannot prove clean, not
+/// a failed preview: kept by the owner, the purge completes.
+#[test]
+fn a_value_too_costly_to_scan_can_be_kept_and_the_purge_completes() {
+    let mut b = mem();
+    let x = t("x", "x-secret", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut dense = Vec::new();
+    while dense.len() < (1 << 20) - 7 {
+        dense.extend_from_slice(&[0x05, 0x04, b'a', b'b', b'c', b'd']);
+    }
+    dense.push(0xFF);
+    let costly = rec_v("o", "costly", vec![("v", Value::Bytes(dense))], "costly");
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("o", "costly", Some(&costly))], &["S", "T"], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("the work budget does not fail the preview");
+    let at: Vec<(&str, &str)> = pv.hits.iter().map(|p| (p.table.as_str(), p.id.as_str())).collect();
+    assert_eq!(at, vec![("o", "costly")]);
+    assert_eq!(pv.unproven, pv.hits);
+    assert!(!done(&purge(&mut b, &req, &j, &opts())), "an unproven hit stops P1 like any hit");
+    let keep: BTreeSet<Position> = pv.hits.iter().cloned().collect();
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], keep);
+    let out = purge(&mut b, &req, &j, &opts());
+    assert!(done(&out), "{out:?}");
+}
+
+/// Third recheck N1: a copy of the target hidden behind 1 MiB of padding in
+/// a searched field is an unproven hit; added to the targets as the
+/// preview suggests, the purge completes and masks that version.
+#[test]
+fn an_unproven_searched_field_can_be_a_target() {
+    let mut b = mem();
+    let x = t("x", "x-secret", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut padded = Vec::new();
+    while padded.len() < (1 << 20) - 16 {
+        padded.extend_from_slice(&[0x05, 0x04, b'a', b'b', b'c', b'd']);
+    }
+    padded.extend_from_slice(&cretula::ce::encode(&s("x-secret")).expect("enc"));
+    padded.push(0xFF);
+    let y = rec_v("t", "y", vec![("name", Value::Bytes(padded)), ("tag", s("beta"))], "y");
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("t", "y", Some(&y))], &["S", "T"], None);
+    let (vx, vy) = (x.hash().expect("h"), y.hash().expect("h"));
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", vx)], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let at: Vec<(&str, &str, &str)> = pv.unproven.iter().map(|p| (p.table.as_str(), p.id.as_str(), p.field.as_str())).collect();
+    assert_eq!(at, vec![("t", "y", "name")]);
+    let req = request(&b, "P", vec![target("t", "x", vx), target("t", "y", vy)], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("an unproven target does not fail the preview");
+    assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{:?} {:?}", pv.hits, pv.refusal);
+    let out = purge(&mut b, &req, &j, &opts());
+    assert!(done(&out), "{out:?}");
+    let s = b.snapshot().expect("s");
+    assert_eq!(repr(&*s, &vy), Some(Repr::Masked), "the padded version is masked");
+    assert_eq!(repr(&*s, &vx), Some(Repr::Masked));
+}
+
+/// Third recheck N2: a report dimension value from user data equal to an
+/// engine code word still hits and still lists its unsalted key.
+#[test]
+fn a_report_dimension_equal_to_an_engine_code_still_hits() {
+    let mut b = mem();
+    let x = t("x", "purge", "alpha");
+    let w = t("w", "w-public", "alpha");
+    let mut rep = Report::new(Op::plain(OpKind::Work, Entry::Commit), h(0x61), "ana", "test:ana", PolicyRoots::default(), h(0x32), h(0x33), h(0x34));
+    rep.groups = vec![GroupRow {
+        group: GroupKey::new("t", Some(vec![s("purge")])),
+        before: 0,
+        inserted: 1,
+        changed: 0,
+        removed: 0,
+        moved_in: 0,
+        after: 1,
+    }];
+    let sysrow = report_row(guard::encode_report(&rep).expect("report"), "dims");
+    write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", &sysrow.id, Some(&sysrow))], &["S", "T"], None);
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let at: Vec<(&str, &str)> = pv.hits.iter().map(|p| (p.table.as_str(), p.field.as_str())).collect();
+    assert_eq!(at, vec![("_reports", "body")], "{:?}", pv.hits);
+    assert!(
+        pv.unerasable.iter().any(|u| matches!(u, Unerasable::UnsaltedKey { bound: true, .. })),
+        "{:?}",
+        pv.unerasable
+    );
+}
+
+/// A target value equal to an engine constant P1 writes itself (`purge`,
+/// `maintenance`, the `owner` actor of the claim) purges.
+#[test]
+fn a_target_equal_to_an_engine_constant_purges() {
+    for word in ["purge", "maintenance", "owner"] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        let sysrow = report_row(plain_report(0x51), "r1");
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", &sysrow.id, Some(&sysrow))], &["S", "T"], None);
+        let vx = x.hash().expect("h");
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", vx)], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{word}: hits {:?}, refusal {:?}", pv.hits, pv.refusal);
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(done(&out), "{word}: {out:?}");
+        assert_eq!(repr(&*b.snapshot().expect("s"), &vx), Some(Repr::Masked), "{word}");
+    }
+}
+
+/// A target value equal to the acting actor id or to the purge reason is
+/// refused, and the refusal names the field and what to change.
+#[test]
+fn an_output_hit_names_the_field_and_the_remedy() {
+    for (word, header, want) in [("alice-ops", "alice-ops", ["field actor", "actor id"]), (REASON, "P", ["field deletes", "reason"])] {
+        let mut b = mem();
+        let (x, w) = (t("x", word, "alpha"), t("w", "w-public", "alpha"));
+        write(&mut b, "S", &[("t", "x", Some(&x)), ("t", "w", Some(&w))], &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, header, vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        let refusal = pv.refusal.clone().unwrap_or_default();
+        assert!(refusal.contains("purge-output-hit"), "{word}: {refusal}");
+        for w in want {
+            assert!(refusal.contains(w), "{word}: {refusal}");
+        }
+        assert!(!refusal.contains(word), "{word}: the refusal must not repeat the value");
+        let claim = purge_claim(&req, pv.plan_hash, OWN);
+        let out = apply(&mut b, &req, &pv, &claim, &j, &opts());
+        assert!(what(&out).starts_with("purge-output-hit") && what(&out).contains(want[0]), "{out:?}");
+    }
+}
+
 fn header_at(r: &dyn BackendRead, c: &Commit) -> Session {
     let v = leaf(r, "_sessions", &c.session.to_hex()).expect("header row");
     Session::from_record(&Record::decode(&r.object(&v).expect("o").expect("s").bytes).expect("rec")).expect("header")
@@ -1859,4 +2094,315 @@ fn return_commit_uncertain_then_the_same_request_finishes_once() {
         assert_eq!(repr(&*s, &x.hash().expect("h")), Some(Repr::Masked));
     }
     assert!(uncertain > 0, "no sync fault gave CommitUncertain");
+}
+
+// ---------------------------------------------------------------- Mythos 0.2 C
+
+/// Mythos C-1: a `NonceMismatch` keeps the nonce of the version that opened
+/// it. P1 does not change the entry and the rewrite copies it, so after
+/// `Done` the new file still holds the nonce of a purged field. The preview
+/// lists the entry as what the purge cannot erase (before, it said
+/// nothing); a purge of another value lists no entry.
+#[test]
+fn mythos_c1_a_nonce_mismatch_entry_is_listed_as_unerasable() {
+    let a1 = rec_s("t", "a", &[("name", "c1-one-value")], "c1");
+    let mut a2 = rec_s("t", "a", &[("name", "c1-two-value")], "c1");
+    a2.fields[0].nonce = a1.fields[0].nonce;
+    let nonce = a1.fields[0].nonce;
+    let z = rec_s("t", "z", &[("name", "c1-zzz-value")], "c1");
+    let mut g = Fake::new(20);
+    let c0 = g.child(None, T0, &[("db/t/a.vtx", Some(file_of("t", "a", &[a1.clone(), z.clone()])))]);
+    let c1 = g.child(Some(&c0), T0 + 10, &[("db/t/a.vtx", Some(file_of("t", "a", &[a2.clone(), z.clone()])))]);
+    let vfs = MemVfs::new();
+    let mut b = log_create(&vfs);
+    replay::load_git(&mut b, &mut g, &hex(&c0), &Options::new(1)).expect("c0");
+    replay::load_git(&mut b, &mut g, &hex(&c1), &Options::new(1)).expect("c1");
+    assert_eq!(replay_common::open_kind(&*b.snapshot().expect("s"), "NonceMismatch").len(), 1, "the reused nonce opens one entry");
+    let j = J::new(Dims::new());
+    let listed = |pv: &PurgePreview| pv.unerasable.iter().any(|u| matches!(u, Unerasable::Pending { kind: replay::PendingKind::NonceMismatch, .. }));
+    let other = request(&b, "Q", vec![target("t", "z", z.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &other, &j).expect("preview");
+    assert!(!listed(&pv), "another value's purge lists no entry: {:?}", pv.unerasable);
+    let req = request(&b, "P", vec![target("t", "a", a1.hash().expect("h")), target("t", "a", a2.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    assert!(pv.hits.is_empty() && pv.refusal.is_none(), "{pv:?}");
+    assert!(listed(&pv), "the entry holding the nonce is listed: {:?}", pv.unerasable);
+    let claim = purge_claim(&req, pv.plan_hash, OWN);
+    let out = apply(&mut b, &req, &pv, &claim, &j, &opts());
+    assert!(done(&out), "{out:?}");
+    drop(b);
+    let bytes = vfs.contents(&dir().join(format!("{NAME}.vlog"))).expect("store file");
+    assert!(!contains(&bytes, b"c1-one-value") && !contains(&bytes, b"c1-two-value"), "the values are erased");
+    assert!(contains(&bytes, &nonce), "the listed entry still holds the nonce");
+}
+
+/// Whole trees of the fake repository by the strict rules.
+struct Trees<'a>(&'a Fake);
+
+impl rebuild::TreeSource for Trees<'_> {
+    fn tree(&mut self, rev: &str) -> Result<rebuild::TreeFiles> {
+        let c = self.0.commits.values().find(|c| hex(&c.oid) == rev).ok_or(Error::NotFound)?;
+        Ok(rebuild::TreeFiles {
+            oid: c.oid.clone(),
+            parents: c.parents.clone(),
+            committer_secs: c.secs,
+            files: c
+                .tree
+                .iter()
+                .map(|(p, b)| (p.as_bytes().to_vec(), dump::classify(p, b).map_err(|r| r.code().to_owned())))
+                .collect(),
+        })
+    }
+}
+
+/// Mythos C-3: `import_git_rev` waits like the other entrances while a
+/// purge waits for its rewrite: a Git version holding the target value is
+/// not stored in full past the purge gate, and the old file keeps its
+/// bytes. After `--resume` it runs again.
+#[test]
+fn mythos_c3_an_import_waits_while_the_purge_waits() {
+    let vfs = MemVfs::new();
+    let (mut g, c0, x) = replayed_log(&vfs);
+    let mut b = log_open(&vfs);
+    let j = J::new(Dims::new());
+    let req = x_request(&b, &x);
+    let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+    let o = PurgeOptions { fail_at: Some(&stop), ..opts() };
+    assert!(matches!(purge(&mut b, &req, &j, &o), Ok(PurgeOutcome::MaskedPendingRewrite { .. })));
+    let c1 = g.child(Some(&c0), T0 + 10, &[("db/t/b.vtx", Some(file_of("t", "b", &[t("z", "x-secret", "beta")])))]);
+    let vlog = dir().join(format!("{NAME}.vlog"));
+    let before = vfs.contents(&vlog);
+    let r = rebuild::import_git_rev(&mut b, &mut Trees(&g), &hex(&c1));
+    assert!(matches!(r, Err(Error::PurgePending)), "{r:?}");
+    assert_eq!(vfs.contents(&vlog), before, "nothing written");
+    assert!(done(&trash::purge_resume(&mut b, &opts())));
+    let r = rebuild::import_git_rev(&mut b, &mut Trees(&g), &hex(&c1));
+    assert!(matches!(r, Ok(Ok(_))), "it runs again after --resume: {r:?}");
+}
+
+/// Mythos C-6: the slot that publishes P1 is damaged while the purge waits
+/// for its rewrite. `.vidx` proves P1 committed, so the open refuses
+/// (`commit-slot-lost`) instead of settling on the state before P1, where
+/// the target is whole again and nothing says a purge ever ran.
+#[test]
+fn mythos_c6_a_damaged_p1_slot_is_not_undone_in_silence() {
+    let vfs = MemVfs::new();
+    let (_, _, x) = replayed_log(&vfs);
+    let mut b = log_open(&vfs);
+    let j = J::new(Dims::new());
+    let req = x_request(&b, &x);
+    let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+    let o = PurgeOptions { fail_at: Some(&stop), ..opts() };
+    assert!(matches!(purge(&mut b, &req, &j, &o), Ok(PurgeOutcome::MaskedPendingRewrite { .. })));
+    let txn = b.snapshot().expect("s").head().txn;
+    drop(b);
+    let vlog = dir().join(format!("{NAME}.vlog"));
+    let mut bytes = vfs.contents(&vlog).expect("vlog");
+    bytes[usize::try_from((txn % 2) * 4096).expect("slot") + 16] ^= 1;
+    let f = vfs.open(&vlog, OpenMode::Create).expect("open");
+    f.write_at(&bytes, 0).expect("write");
+    drop(f);
+    match LogBackend::open(vfs.clone(), dir(), NAME, cfg()) {
+        Err(Error::Corrupt { what, .. }) if what.contains("commit-slot-lost") => {}
+        Err(e) => panic!("another error: {e}"),
+        Ok(b) => panic!("opened at txn {} with P1 at txn {txn}", b.snapshot().expect("s").head().txn),
+    }
+}
+
+// ---------------------------------------------------------------- key positions only at their places (0.2 attack round, purge A)
+
+const ATK_V: &str = "zq-atk-person-77";
+
+fn atk_report_by(actor: &str, n: u8) -> Vec<u8> {
+    let r = Report::new(Op::plain(OpKind::Work, Entry::Commit), h(n), actor, "test:ana", PolicyRoots::default(), h(0x32), h(0x33), h(0x34));
+    guard::encode_report(&r).expect("report")
+}
+
+fn atk_report_actor(r: &dyn BackendRead, v: &Hash) -> String {
+    let o = r.object(v).expect("o").expect("stored");
+    assert_eq!(o.repr, Repr::Full, "the report row is stored in full");
+    let rec = Record::decode(&o.bytes).expect("rec");
+    guard::decode_report(&systables::Report::from_record(&rec).expect("row").body).expect("body").actor
+}
+
+/// A record id equal to the target value (any user table) does not turn
+/// an equal data value of a system record into a key position: the report
+/// row whose actor is the target is a hit, listed by the preview, and P1
+/// refuses; the row keeps its actor because nothing was written.
+#[test]
+fn key_id_equal_to_the_target_does_not_hide_a_report_actor() {
+    for with_key in [false, true] {
+        let mut b = mem();
+        let x = t("x", ATK_V, "alpha");
+        let w = t("w", "w-public", "beta");
+        let rep = report_row(atk_report_by(ATK_V, 0x61), "atk");
+        let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+        let mut edits: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w)), ("_reports", rep.id.as_str(), Some(&rep))];
+        if with_key {
+            edits.push(("people", ATK_V, Some(&k)));
+        }
+        write(&mut b, "S", &edits, &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(
+            pv.hits.iter().any(|p| p.table == "_reports" && p.id == rep.id && p.field == "body"),
+            "with_key={with_key}: the report actor is a hit: {:?}",
+            pv.hits
+        );
+        assert_eq!(
+            pv.unerasable.iter().any(|u| matches!(u, Unerasable::Key { table, id } if table == "people" && id == ATK_V)),
+            with_key,
+            "{:?}",
+            pv.unerasable
+        );
+        let out = purge(&mut b, &req, &j, &opts());
+        assert!(!done(&out), "with_key={with_key}: P1 refuses: {out:?}");
+        let s = b.snapshot().expect("s");
+        assert_eq!(repr(&*s, &x.hash().expect("h")), Some(Repr::Full), "nothing was masked");
+        assert_eq!(atk_report_actor(&*s, &rep.hash().expect("h")), ATK_V);
+    }
+}
+
+/// The same in the write gate while the rewrite waits: a new `_reports`
+/// row whose actor is the target is `purge-target-reintroduced`, with or
+/// without a record id equal to the target.
+#[test]
+fn key_id_equal_to_the_target_does_not_open_the_write_gate() {
+    for with_key in [false, true] {
+        let vfs = MemVfs::new();
+        let mut b = log_create(&vfs);
+        let x = t("x", ATK_V, "alpha");
+        let w = t("w", "w-public", "beta");
+        let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+        let mut edits: Vec<(&str, &str, Option<&Record>)> = vec![("t", "x", Some(&x)), ("t", "w", Some(&w))];
+        if with_key {
+            edits.push(("people", ATK_V, Some(&k)));
+        }
+        write(&mut b, "S", &edits, &["S", "T"], None);
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let stop = |p: PurgePoint| if p == PurgePoint::AfterP1 { Err(Error::invalid("stop")) } else { Ok(()) };
+        let o = PurgeOptions {
+            fail_at: Some(&stop),
+            ..opts()
+        };
+        let out = purge(&mut b, &req, &j, &o);
+        assert!(matches!(out, Ok(PurgeOutcome::MaskedPendingRewrite { .. })), "{out:?}");
+        let back = report_row(atk_report_by(ATK_V, 0x62), "atk-back");
+        let gate = {
+            let s = b.snapshot().expect("s");
+            trash::erase_gate(&*s, std::slice::from_ref(&back), None)
+        };
+        assert!(what(&gate).starts_with("purge-target-reintroduced"), "with_key={with_key}: {gate:?}");
+        let resumed = trash::purge_resume(&mut b, &opts());
+        assert!(done(&resumed), "with_key={with_key}: {resumed:?}");
+    }
+}
+
+/// A recorded key is a key position only at a place the layout fixes for
+/// a table name or record id: a session header's `touched` key and an
+/// adoption's `id` equal to the key are not hits; the same header's
+/// `scope` equal to it is.
+#[test]
+fn key_positions_are_the_fixed_key_places_only() {
+    let mut b = mem();
+    let x = t("x", ATK_V, "alpha");
+    let k = rec_s("people", ATK_V, &[("note", "n")], "p");
+    let mut hd = headers::header("atk-scope");
+    hd.scope = Some(ATK_V.to_owned());
+    hd.touched = vec![("people".to_owned(), ATK_V.to_owned())];
+    let hd = sys(&hd, "atk-scope");
+    let adopt = sys(
+        &systables::Adopt {
+            from: h(0x41),
+            kind: systables::AdoptKind::Write,
+            table: "people".to_owned(),
+            id: ATK_V.to_owned(),
+            field: None,
+            to: h(0x42),
+            by: h(0x43),
+            reason: None,
+            supersedes: None,
+        },
+        "atk",
+    );
+    write(
+        &mut b,
+        "S",
+        &[
+            ("t", "x", Some(&x)),
+            ("people", ATK_V, Some(&k)),
+            ("_sessions", hd.id.as_str(), Some(&hd)),
+            ("_adopts", adopt.id.as_str(), Some(&adopt)),
+        ],
+        &["S", "T"],
+        None,
+    );
+    let j = J::new(dims());
+    let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+    let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+    let hits: BTreeSet<(String, String, String)> = pv.hits.iter().map(|p| (p.table.clone(), p.id.clone(), p.field.clone())).collect();
+    let at = |table: &str, id: &str, field: &str| hits.contains(&(table.to_owned(), id.to_owned(), field.to_owned()));
+    assert!(at("_sessions", &hd.id, "scope"), "the scope is a data value: {hits:?}");
+    assert!(!at("_sessions", &hd.id, "touched"), "the touched key is a key position: {hits:?}");
+    assert!(!hits.iter().any(|(t, _, _)| t == "_adopts"), "the adoption's table and id are key positions: {hits:?}");
+}
+
+/// A `_guard` control row with the given fields, in order.
+fn guard_row(id: &str, fields: Vec<(&str, Value)>) -> Record {
+    rec_v("_guard", id, fields, "guard")
+}
+
+/// The target value is also a table name, and the `_guard` rows `groups`,
+/// `protected`, and an invariant rule name that table: those places are
+/// table names, so the preview lists no hit and the purge finishes. The
+/// same text as a protected field name is a data value: a hit, and P1
+/// refuses.
+#[test]
+fn a_table_name_equal_to_the_target_in_guard_rows_is_a_key() {
+    const TBL: &str = "zq-atk-table-78";
+    let l = Value::List;
+    for data in [false, true] {
+        let mut b = mem();
+        let x = t("x", TBL, "alpha");
+        let k = rec_s(TBL, "r1", &[("note", "n")], "tbl");
+        let groups = guard_row("groups", vec![("tables", l(vec![l(vec![s(TBL), l(vec![s("note")])])]))]);
+        let mut protected = vec![l(vec![s(TBL), s("note")])];
+        if data {
+            protected.insert(0, l(vec![s("t"), s(TBL)]));
+        }
+        let protected = guard_row("protected", vec![("fields", l(protected))]);
+        let rule = guard_row(
+            "inv-r1",
+            vec![("field", s("note")), ("kind", s("not_empty")), ("strength", s("soft")), ("table", s(TBL))],
+        );
+        write(
+            &mut b,
+            "S",
+            &[
+                ("t", "x", Some(&x)),
+                (TBL, "r1", Some(&k)),
+                ("_guard", "groups", Some(&groups)),
+                ("_guard", "inv-r1", Some(&rule)),
+                ("_guard", "protected", Some(&protected)),
+            ],
+            &["S", "T"],
+            None,
+        );
+        let j = J::new(dims());
+        let req = request(&b, "P", vec![target("t", "x", x.hash().expect("h"))], &["name"], BTreeSet::new());
+        let pv = trash::preview_purge(&b, &req, &j).expect("preview");
+        assert!(pv.unerasable.iter().any(|u| matches!(u, Unerasable::Key { table, .. } if table == TBL)), "{:?}", pv.unerasable);
+        let guard_hits: Vec<(String, String)> = pv.hits.iter().filter(|p| p.table == "_guard").map(|p| (p.id.clone(), p.field.clone())).collect();
+        let out = purge(&mut b, &req, &j, &opts());
+        if data {
+            assert_eq!(guard_hits, vec![("protected".to_owned(), "fields".to_owned())], "the field name is data");
+            assert!(!done(&out), "{out:?}");
+            continue;
+        }
+        assert!(guard_hits.is_empty(), "table names are keys: {guard_hits:?}");
+        assert!(done(&out), "{out:?}");
+        assert_eq!(repr(&*b.snapshot().expect("s"), &x.hash().expect("h")), Some(Repr::Masked));
+    }
 }

@@ -233,6 +233,18 @@ fn compact<V: Vfs>(b: &mut LogBackend<V>) -> Result<()> {
     Ok(())
 }
 
+/// A load of a rebuild whose whole-file rewrite after a replayed purge did
+/// not run ([`LoadReport::rewrite`]) fails the rebuild: the temporary store
+/// would keep the full text of the masked versions.
+fn rewritten(r: LoadReport) -> Result<LoadReport> {
+    match &r.rewrite {
+        Some(Err(e)) => Err(Error::invalid(&format!(
+            "rebuild: the whole-file rewrite after a replayed purge did not run ({e}); the temporary store would keep the erased text"
+        ))),
+        _ => Ok(r),
+    }
+}
+
 // ---------------------------------------------------------------- local roots
 
 /// `(replay state hash, local roots)` of a view: the state `None` when the
@@ -1445,13 +1457,17 @@ raw_pub! {
 /// `main`, cursor, replay state, and history do not move. Running it again
 /// rebuilds the import in the transaction and returns the reference when
 /// commit and masked set are the same, writing nothing; a reference naming
-/// anything else is an error. An invalid snapshot writes nothing.
+/// anything else is an error. An invalid snapshot writes nothing. While a
+/// purge waits for its rewrite (`Masked` or `Rewriting`) it is
+/// [`Error::PurgePending`], as `load_git` is: the import would store full
+/// versions the purge gate never judged.
 #[allow(clippy::too_many_lines)]
 pub fn import_git_rev(b: &mut dyn Backend, src: &mut dyn TreeSource, rev: &str) -> Result<std::result::Result<ImportReport, SnapshotInvalid>> {
     let tree = src.tree(rev)?;
     let reference = import_ref(&tree.oid);
     let budget = big_budget(b)?;
     let mut txn = b.begin(WriteClass::Normal, budget)?;
+    no_purge_in_progress(&*txn)?;
     let existing = txn.local().refs.get(&reference).copied();
     let winners = match collect(&tree) {
         Ok(w) => w,
@@ -2263,11 +2279,17 @@ fn copy_store(at: &storage::StorePath<'_>) -> std::result::Result<Option<(MemVfs
     }
     let want = (snap.identity(), snap.head());
     let path = at.dir.join(format!("{}.vlog", at.name));
-    let len = std::fs::metadata(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?.len();
+    let file = crate::storage::vfs::open_store_file(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    let len = file.metadata().map_err(|e| PreviewFault::Io(Error::Io(e)))?.len();
     if len > MAX_PREVIEW_COPY {
         return Err(PreviewFault::TooLarge);
     }
-    let bytes = std::fs::read(&path).map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_PREVIEW_COPY + 1), &mut bytes)
+        .map_err(|e| PreviewFault::Io(Error::Io(e)))?;
+    if bytes.len() as u64 > MAX_PREVIEW_COPY {
+        return Err(PreviewFault::TooLarge);
+    }
     let old_steps = chain_steps(&snap).map_err(PreviewFault::Store)?;
     let erased = !erased_versions(&snap).map_err(PreviewFault::Store)?.is_empty();
     drop(snap);
@@ -2634,7 +2656,7 @@ fn build_and_publish<V: Vfs + Clone>(
         }
         if start_seq < q {
             let git = &view.steps[q - 1].git;
-            steps += replay::load_git(&mut new, src, &hex(git), &opts.replay)?.steps.len();
+            steps += rewritten(replay::load_git(&mut new, src, &hex(git), &opts.replay)?)?.steps.len();
             if new.snapshot()?.head().commit != t {
                 return Err(Error::Diverged);
             }
@@ -2656,7 +2678,7 @@ fn build_and_publish<V: Vfs + Clone>(
     }
     for q in later.iter().filter(|q| **q > start_seq && **q <= chain.len()) {
         let Some(gc) = chain.get(q - 1) else { continue };
-        steps += replay::load_git(&mut new, src, &hex(&gc.oid), &opts.replay)?.steps.len();
+        steps += rewritten(replay::load_git(&mut new, src, &hex(&gc.oid), &opts.replay)?)?.steps.len();
         let same = {
             let s = new.snapshot()?;
             chain_steps(&*s)?.get(q - 1).map(|x| x.state_hash) == view.steps.get(q - 1).map(|x| x.state_hash)
@@ -2667,7 +2689,7 @@ fn build_and_publish<V: Vfs + Clone>(
             not_moved.push(format!("checkpoint at step {q}"));
         }
     }
-    let report = replay::load_git(&mut new, src, &hex(&target), &opts.replay)?;
+    let report = rewritten(replay::load_git(&mut new, src, &hex(&target), &opts.replay)?)?;
     steps += report.steps.len();
     // Local references, erasures, and import views.
     let mut moved = Vec::new();
@@ -2721,8 +2743,10 @@ fn build_and_publish<V: Vfs + Clone>(
         txn.commit(h, Durability::Full)?;
     }
     // A generation of its own: never the old store's (a whole-file rewrite
-    // gives the new store generation 1 when the old one is at 0).
-    if old_generation == 0 {
+    // gives the new store generation 1 when the old one is at 0). A load
+    // above may have rewritten the new store already
+    // ([`LoadReport::rewrite`]).
+    if new.meta().generation == old_generation {
         compact(&mut new)?;
     }
     // What was checked: the temporary store's transaction and generation.
@@ -2831,7 +2855,7 @@ fn build_and_publish<V: Vfs + Clone>(
         source_ref,
         target: &target,
     });
-    publish(vfs, dir, name, temp, &view, &verified, gate.as_mut(), t)?;
+    publish(vfs, dir, name, (temp, &temp_locks), &view, &verified, gate.as_mut(), t)?;
     drop(temp_locks);
     for ext in ["vidx", "lock", "open"] {
         let _ = remove_quiet(vfs, &path_of(dir, temp, ext));
@@ -2880,21 +2904,37 @@ fn lock_store<V: Vfs>(vfs: &V, dir: &Path, name: &str) -> Result<StoreLocks<V::F
     Ok(StoreLocks { open, writer })
 }
 
+/// The two lock files `locks` holds are still the files at the names of
+/// store `name`: a lock file removed while held (a writable directory is
+/// enough) is a new file at the next open, locked beside this one, as in
+/// `LogBackend`'s check before a rewrite or a swap.
+fn check_held<V: Vfs>(vfs: &V, dir: &Path, name: &str, locks: &StoreLocks<V::File>) -> Result<()> {
+    if vfs.still_names(&path_of(dir, name, "lock"), &locks.writer)? && vfs.still_names(&path_of(dir, name, "open"), &locks.open)? {
+        Ok(())
+    } else {
+        Err(Error::Busy {
+            what: "a lock file of the store was removed or replaced while the rebuild held it; the old store is kept",
+        })
+    }
+}
+
 /// Publishes the verified temporary store (module docs); each step done is
 /// recorded in `t`, the backup store name included. With a confirmation,
 /// the plan and the source revision are checked first under the locks.
+/// Before the first change to the old store, both stores' lock files must
+/// still be the ones locked (`Busy` otherwise, the old store kept).
 #[allow(clippy::too_many_arguments)]
 fn publish<V: Vfs>(
     vfs: &V,
     dir: &Path,
     name: &str,
-    temp: &str,
+    (temp, temp_locks): (&str, &StoreLocks<V::File>),
     view: &OldView,
     verified: &Hash,
     gate: Option<&mut Gate<'_, '_>>,
     t: &mut Track<'_>,
 ) -> Result<()> {
-    let _locks = lock_store(vfs, dir, name)?;
+    let locks = lock_store(vfs, dir, name)?;
     if let Some(g) = gate {
         if g.plan != g.confirm.plan {
             return t.stale(StaleReason::Plan);
@@ -2934,6 +2974,8 @@ fn publish<V: Vfs>(
     t.did(Step::Backup);
     vfs.sync_dir(dir)?;
     t.did(Step::BackupSynced);
+    check_held(vfs, dir, name, &locks)?;
+    check_held(vfs, dir, temp, temp_locks)?;
     if hash_copy(vfs, &path_of(dir, temp, "vlog"), None)? != *verified {
         return Err(Error::invalid("the verified rebuild store changed before publishing"));
     }

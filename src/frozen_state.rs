@@ -22,6 +22,19 @@
 //! backward only when a verified newer anchor reports [`Position::Voided`]
 //! for the stored path, and then only to that `last_good`
 //! ([`retreat_floor`]).
+//!
+//! `pack-state` is a file in a directory others may write. Its own path
+//! cannot show that it is the newest: an older `pack-state` written back,
+//! or none at all, looks like a device that never went further. What the
+//! app keeps (the [`DeviceConfig`] floors, from [`Device::durable_anchor`]
+//! and [`Device::durable_release`]) is what binds: a state whose path lacks
+//! the kept release is not served and no pack before it installs, unless a
+//! newer anchor in its trust file voids that release, and a missing or
+//! unreadable `pack-state` while a
+//! release is kept leaves [`Device::resume_blocked`] set. Without a kept
+//! release, a state written back from an older release under the same
+//! anchor is served. After each commit, pack files the state no longer
+//! names and partial writes are deleted.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,9 +42,9 @@ use std::sync::Arc;
 use crate::crc32c::crc32c;
 use crate::digest::Hash;
 use crate::evidence::trust_bundle::{
-    open_trust_bundle, seal_bytes, seal_from_bytes, BundleFault, TrustFloor, MAX_TRUST_BUNDLE_LEN,
+    open_trust_bundle, seal_bytes, seal_from_bytes, BundleFault, TrustFloor, VerifiedBundle, MAX_TRUST_BUNDLE_LEN,
 };
-use crate::evidence::{position_status, AnchorView, Position, Seal, MAX_SEAL_LEN};
+use crate::evidence::{position_status, AnchorView, Position, PublicKey, Role, Seal, MAX_SEAL_LEN};
 use crate::frozen::trust::{self, adopt, judge, Adopted, Judgment, TrustFault};
 use crate::frozen::verified::{TrustedInputs, Verified, verify_formal};
 
@@ -327,6 +340,19 @@ pub struct DeviceConfig {
     pub builtin: Seal,
     /// Highest anchor the caller already accepts. `None` pins genesis only.
     pub anchor_floor: Option<(u64, Hash)>,
+    /// Highest release `(seq, seal_id)` the caller already accepts, kept by
+    /// the app beside the anchor floor ([`Device::durable_release`]). `None`
+    /// before the first one. A stored `pack-state` whose path does not hold
+    /// this release is a rollback and is not served, and no pack before it
+    /// is installed, unless the trust file in use is under an anchor newer
+    /// than [`DeviceConfig::anchor_floor`] (the genesis when that is `None`)
+    /// that voids this release: it withdraws it, voids it on the device's
+    /// own stored path, revokes every key that was a release key up to the
+    /// pinned anchor with no cut or a cut below this `seq`, or its release
+    /// chain holds another seal at this `seq` above a cut. A newer anchor
+    /// that does none of these does not lift it. [`Device::durable_release`] is never handed out below it
+    /// otherwise.
+    pub release_floor: Option<(u64, Hash)>,
 }
 
 raw_pub! {
@@ -346,6 +372,30 @@ pub trait Durable {
     fn unlock(&mut self);
     /// Reads a file. Missing is `None`.
     fn read(&self, name: &str) -> Option<Vec<u8>>;
+    /// Reads a file and tells a missing one (`Ok(None)`) from one that is
+    /// there and could not be read (`Err`): a boot treats only the first as
+    /// a new device. The default cannot tell them apart.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Io`] when the file is there and does not read.
+    fn read_state(&self, name: &str) -> Result<Option<Vec<u8>>, StateFault> {
+        Ok(self.read(name))
+    }
+    /// Names of the files the device may sweep: pack files and their
+    /// partial writes. The default lists none, so nothing is swept.
+    fn list(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Deletes a pack file or a partial write. Missing is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Io`] when the file is there and does not go.
+    fn delete(&mut self, name: &str) -> Result<(), StateFault> {
+        let _ = name;
+        Ok(())
+    }
     /// Writes and syncs. `point` is the cut this write belongs to.
     ///
     /// # Errors
@@ -387,6 +437,8 @@ pub struct MemDir {
     ruin_on_sync: bool,
     /// When set, the directory reports that it cannot sync.
     no_dir_sync: bool,
+    /// Files that are there and do not read.
+    unreadable: Vec<String>,
     locked: bool,
     ops: Vec<String>,
 }
@@ -403,9 +455,16 @@ impl MemDir {
             cut: None,
             ruin_on_sync: false,
             no_dir_sync: false,
+            unreadable: Vec::new(),
             locked: false,
             ops: Vec::new(),
         }
+    }
+
+    /// From now on `name` is there and does not read (an I/O error), as
+    /// [`Durable::read_state`] reports it; [`Durable::read`] returns `None`.
+    pub fn make_unreadable(&mut self, name: &str) {
+        self.unreadable.push(name.to_owned());
     }
 
     /// From now on the directory reports that it cannot sync (a platform
@@ -486,7 +545,28 @@ impl Durable for MemDir {
     }
 
     fn read(&self, name: &str) -> Option<Vec<u8>> {
+        if self.unreadable.iter().any(|bad| bad == name) {
+            return None;
+        }
         self.files.get(name).map(|(b, _)| b.clone())
+    }
+
+    fn read_state(&self, name: &str) -> Result<Option<Vec<u8>>, StateFault> {
+        if self.unreadable.iter().any(|bad| bad == name) {
+            return Err(StateFault::Io("io-read"));
+        }
+        Ok(self.read(name))
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
+    fn delete(&mut self, name: &str) -> Result<(), StateFault> {
+        if self.files.remove(name).is_some() {
+            self.ops.push(format!("delete:{name}"));
+        }
+        Ok(())
     }
 
     fn write_sync(&mut self, name: &str, bytes: &[u8], point: Cut) -> Result<(), StateFault> {
@@ -558,6 +638,9 @@ struct Accepted {
     current: Option<PackId>,
     backup: Option<PackId>,
     service: Service,
+    /// The path lacks [`DeviceConfig::release_floor`] because this trust
+    /// file voided it ([`behind_release_floor`]).
+    floor_voided: bool,
 }
 
 impl Accepted {
@@ -588,6 +671,12 @@ pub struct Device {
     /// The highest anchor of a `pack-state` this process confirmed durable
     /// under the update lock: what [`Device::durable_anchor`] hands out.
     durable_high: Option<(u64, Hash)>,
+    /// The path head of that same `pack-state`: what
+    /// [`Device::durable_release`] hands out.
+    durable_release: Option<(u64, Hash)>,
+    /// The served path lacks [`DeviceConfig::release_floor`] because its
+    /// trust file voided that release.
+    floor_voided: bool,
     /// Set when a restart, or a reread after rename, could not confirm a network pack.
     blocked: bool,
     /// Slots whose pack file failed the whole-body check at the last read.
@@ -609,8 +698,19 @@ impl Device {
     #[must_use]
     pub fn boot(dir: &impl Durable, cfg: DeviceConfig) -> Device {
         let mut dev = Device::fresh(cfg);
-        let Some(bytes) = dir.read(STATE_NAME) else {
-            return dev;
+        let bytes = match dir.read_state(STATE_NAME) {
+            Ok(Some(bytes)) => bytes,
+            // A file that is there and does not read is not a new device.
+            Err(_) => {
+                dev.serve_builtin();
+                return dev;
+            }
+            // No file while the app holds a release past the built-in one:
+            // the state was lost or removed. Served as built-in, and said so.
+            Ok(None) => {
+                dev.blocked = past_builtin(&dev.cfg);
+                return dev;
+            }
         };
         match accept_stored(&dev.cfg, dev.anchor_floor, &bytes) {
             Ok(accepted) => {
@@ -652,6 +752,18 @@ impl Device {
         self.durable_high
     }
 
+    /// The release `(seq, seal_id)` at the head of the path of the same
+    /// confirmed `pack-state` as [`Device::durable_anchor`], under the same
+    /// rules, and never below [`DeviceConfig::release_floor`] unless that
+    /// state's trust file voided the kept release. An app keeps it with that anchor and boots with both
+    /// ([`DeviceConfig::release_floor`]): the anchor alone cannot tell two
+    /// releases under one anchor apart, so a `pack-state` written back from
+    /// an older release would otherwise be served.
+    #[must_use]
+    pub fn durable_release(&self) -> Option<(u64, Hash)> {
+        self.durable_release
+    }
+
     /// The handle a call holds.
     #[must_use]
     pub fn hold(&self) -> Arc<Hold> {
@@ -664,7 +776,9 @@ impl Device {
         self.service
     }
 
-    /// `true` after a bad pack-state file was ignored, or a reread after rename failed.
+    /// `true` after a bad pack-state file was ignored, or a reread after
+    /// rename failed; also when `pack-state` did not read, or is missing or
+    /// behind [`DeviceConfig::release_floor`].
     #[must_use]
     pub fn resume_blocked(&self) -> bool {
         self.blocked
@@ -799,6 +913,7 @@ impl Device {
             self.place_pack(dir, &base, plan.activation.bytes(), &id, &seal)?;
         }
         self.persist(dir, &accepted)?;
+        self.sweep(dir);
         Ok(self.service)
     }
 
@@ -857,15 +972,17 @@ impl Device {
     fn confirm_locked(&mut self, dir: &mut impl Durable) -> Result<Option<(u64, Hash)>, StateFault> {
         if !dir.syncs_dir() {
             self.durable_high = None;
+            self.durable_release = None;
             return Ok(None);
         }
         dir.sync_dir()?;
         if dir.read(STATE_NAME).is_none() {
             self.durable_high = None;
+            self.durable_release = None;
             return Ok(None);
         }
         self.reread(dir)?;
-        self.durable_high = self.high;
+        self.mark_durable();
         Ok(self.durable_high)
     }
 
@@ -881,6 +998,7 @@ impl Device {
             }
         }
         self.persist(dir, &accepted)?;
+        self.sweep(dir);
         Ok(self.service)
     }
 
@@ -898,8 +1016,35 @@ impl Device {
             backup: None,
             high: None,
             durable_high: None,
+            durable_release: None,
+            floor_voided: false,
             blocked: false,
             damaged: Vec::new(),
+        }
+    }
+
+    /// Records the served `pack-state` as confirmed durable. The release
+    /// handed out is its path head, but never below the release the app
+    /// kept ([`DeviceConfig::release_floor`]) unless the state's trust file
+    /// voided that release.
+    fn mark_durable(&mut self) {
+        self.durable_high = self.high;
+        let head = self.path.last().and_then(|seal| Some((seal.seq, seal.id().ok()?)));
+        let kept = self.cfg.release_floor.filter(|floor| !self.floor_voided && !holds_release(&self.path, *floor));
+        self.durable_release = self.high.and(kept.or(head));
+    }
+
+    /// After a commit that held: deletes the pack files the committed state
+    /// no longer names (an older pack, a withdrawn or voided one) and any
+    /// partial write. Runs under the update lock, so no other process is
+    /// writing one. A file that does not go stays for the next commit.
+    fn sweep(&self, dir: &mut impl Durable) {
+        let keep: Vec<String> = [&self.current, &self.backup].into_iter().flatten().map(PackId::file_name).collect();
+        for name in dir.list() {
+            let partial = name.strip_suffix(".part").is_some_and(is_pack_name);
+            if partial || (is_pack_name(&name) && !keep.contains(&name)) {
+                let _ = dir.delete(&name);
+            }
         }
     }
 
@@ -980,7 +1125,7 @@ impl Device {
         // A rename whose directory sync failed moves what is served (a
         // restart reads it now), never the durable anchor.
         if synced.is_ok() && reread.is_ok() && dir.syncs_dir() {
-            self.durable_high = self.high;
+            self.mark_durable();
         }
         synced?;
         if pointer {
@@ -1017,6 +1162,7 @@ impl Device {
         self.current = accepted.current.clone();
         self.backup = accepted.backup.clone();
         self.service = served.service;
+        self.floor_voided = accepted.floor_voided;
         self.blocked = false;
         self.damaged = served.damaged;
         let kind = match served.id {
@@ -1039,7 +1185,71 @@ fn clear_slot(base: &Base, name: &str) -> Result<Accepted, StateFault> {
         service: Service::Serving,
         current,
         backup,
+        // Only written, then read back and judged again.
+        floor_voided: false,
     })
+}
+
+/// A pack file name: `<pack_hash hex>-<seal_id hex>`.
+fn is_pack_name(name: &str) -> bool {
+    let raw = name.as_bytes();
+    raw.len() == 129
+        && raw.iter().enumerate().all(|(at, byte)| if at == 64 { *byte == b'-' } else { matches!(byte, b'0'..=b'9' | b'a'..=b'f') })
+}
+
+/// The app holds a release past the built-in one.
+fn past_builtin(cfg: &DeviceConfig) -> bool {
+    cfg.release_floor.is_some_and(|(seq, id)| seq != cfg.builtin.seq || cfg.builtin.id().ok() != Some(id))
+}
+
+/// `path` holds the release `(seq, seal_id)`.
+fn holds_release(path: &[Seal], (seq, id): (u64, Hash)) -> bool {
+    path.iter().any(|seal| seal.seq == seq && seal.id().ok() == Some(id))
+}
+
+/// `path` lacks the release the app holds and `bundle` does not void it:
+/// an older state written back, or a pack from before it. A trust file is
+/// anchors plus seals anyone may pair, so a newer anchor alone voids
+/// nothing. Under the anchor the app pinned nothing new can void it. A
+/// newer anchor voids it only when it withdraws it; when it voids it on the
+/// device's own stored path (the `kept` prefix of `stored` ends before it);
+/// when every key that was a release key up to the pinned anchor (one of
+/// them signed it) is revoked with no cut or a cut below its `seq`; or when
+/// the file's release chain holds another seal at its `seq` above a cut.
+/// The same chain, a chain that does not reach it, or a fork with no cut
+/// below it binds.
+fn behind_release_floor(cfg: &DeviceConfig, bundle: &VerifiedBundle, stored: &[Seal], kept: usize, path: &[Seal]) -> bool {
+    let Some((seq, id)) = cfg.release_floor else {
+        return false;
+    };
+    let is_floor = |seal: &Seal| seal.seq == seq && seal.id().ok() == Some(id);
+    if holds_release(path, (seq, id)) {
+        return false;
+    }
+    let pinned = cfg.anchor_floor.unwrap_or((0, cfg.genesis));
+    if bundle.anchor_head() == pinned {
+        return true;
+    }
+    let view = bundle.view();
+    if view.is_withdrawn(seq, &id) || stored.iter().position(is_floor).is_some_and(|at| at >= kept) {
+        return false;
+    }
+    let known: Vec<&PublicKey> = usize::try_from(pinned.0)
+        .ok()
+        .and_then(|n| bundle.chain().statements().get(..=n))
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|s| s.release_keys.iter().chain(s.revoked.iter().filter(|r| r.role == Role::Release).map(|r| &r.key)))
+        .collect();
+    let signer_cut = |key: &&PublicKey| view.revocation(key).is_some_and(|r| r.cut.is_none_or(|(cut, _)| cut < seq));
+    if !known.is_empty() && known.iter().all(signer_cut) {
+        return false;
+    }
+    let on_chain = usize::try_from(seq).ok().and_then(|s| s.checked_sub(1)).and_then(|at| bundle.seals().get(at));
+    match on_chain {
+        Some(seal) if seal.id().ok() != Some(id) => !view.cuts().any(|(cut, _)| cut < seq),
+        _ => true,
+    }
 }
 
 fn slot_uses(slot: &Option<PackId>, name: &str) -> bool {
@@ -1271,6 +1481,10 @@ fn decide(
             seal_id: adopted.seal_id,
         });
     }
+    if behind_release_floor(cfg, &bundle, &base.path, kept, &path) {
+        return Err(StateFault::Release("release-floor"));
+    }
+    let floor_voided = cfg.release_floor.is_some_and(|floor| !holds_release(&path, floor));
     let (current, backup) = slots(base, &path, adopted_id)?;
     let view = bundle.view();
     let position = if kept == 0 {
@@ -1286,6 +1500,7 @@ fn decide(
         current,
         backup,
         service,
+        floor_voided,
     })
 }
 

@@ -18,11 +18,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cretula::crc32c::crc32c;
 use cretula::rand::SplitMix64;
+use cretula::storage::log::open_snapshot;
 use cretula::storage::mem::MemStore;
 use cretula::storage::vfs::{FaultOp, MemFile, MemVfs, OpenMode, OsVfs, Vfs, VfsFile};
 use cretula::storage::{
     Backend, ReadStore, BackendConfig, BackendRead, ChangeSize, DerivedState, DigestHasher, Durability, Error, Hash,
-    Head, IndexFileState, KeyRange, Kv, LocalChange, LogBackend, ObjKind, ObjectHasher, Result,
+    Head, IndexFileState, KeyRange, Kv, LocalChange, LogBackend, ObjKind, ObjectHasher, OpenSnap, Result,
     RewritePlan, RewritePurpose, ScanStep, SpaceBudget, SpaceLimits, StepId, StoreIdentity, VerifyLevel,
     WriteClass, commit_landed, reachable,
 };
@@ -316,6 +317,12 @@ fn code<T>(r: Result<T>) -> String {
     }
 }
 
+/// The open refused because `.vidx` proves a later commit than the newest
+/// readable slot.
+fn slot_lost<T>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::Corrupt { what, .. }) if what.contains("commit-slot-lost"))
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -531,11 +538,14 @@ fn vidx_from_an_abandoned_branch_is_not_used() {
     let vidx = file("ab.vidx");
     let branch = vfs.contents(&vidx).expect("vidx");
     drop(a);
-    // Damage the slot of txn 2 so the store falls back to txn 1.
+    // Damage the slot of txn 2: `.vidx` proves txn 2 committed, so the open
+    // refuses rather than fall back; without `.vidx` it opens at txn 1.
     let vlog = file("ab.vlog");
     let mut bytes = vfs.contents(&vlog).expect("vlog");
     bytes[16] ^= 1;
     put_file(&vfs, &vlog, &bytes);
+    assert!(slot_lost(reopen(&vfs, "ab")), "a committed txn 2 is not dropped in silence");
+    vfs.remove(&vidx).expect("remove");
     let mut b = ok(reopen(&vfs, "ab"), "open");
     assert_eq!(b.snapshot().expect("snapshot").head().txn, 1);
     // A different txn 2 overwrites the abandoned one.
@@ -708,9 +718,11 @@ fn vidx_cut_inside_a_record_is_used_up_to_the_cut() {
     assert_eq!(dump(&ok(reopen(&vfs, "cut"), "open"), &objs), want);
 }
 
-/// Records past the newest valid slot (a reader racing a writer, or a lost
-/// slot) are left out, and a different transaction of the same number is
-/// not built on them.
+/// A `.vidx` whose records go past the newest valid slot proves a later
+/// commit: the open refuses (`commit-slot-lost`) rather than drop it in
+/// silence, also through the read-only open. Once the owner removes `.vidx`
+/// the store opens at the older transaction, and a different transaction of
+/// the same number is not built on the lost one.
 #[test]
 fn vidx_records_past_the_newest_slot_are_left_out() {
     let (vfs, mut a) = mem_store("ah");
@@ -719,15 +731,20 @@ fn vidx_records_past_the_newest_slot_are_left_out() {
     let at_two = dump(&a, &objs);
     objs.extend(commit_n(&mut a, 3));
     drop(a);
-    // Damage the slot of txn 3 so the store is at txn 2.
+    // Damage the slot of txn 3.
     let vlog = file("ah.vlog");
     let mut bytes = vfs.contents(&vlog).expect("vlog");
     bytes[4096 + 16] ^= 1;
     put_file(&vfs, &vlog, &bytes);
+    assert!(slot_lost(reopen(&vfs, "ah")), "txn 3 is proven committed");
+    assert!(
+        matches!(open_snapshot(vfs.clone(), dir(), "ah", config(SpaceLimits::default())), Err(OpenSnap::Corrupt(e)) if e.to_string().contains("commit-slot-lost")),
+        "the read-only open refuses too"
+    );
+    vfs.remove(&file("ah.vidx")).expect("remove");
     let mut b = ok(reopen(&vfs, "ah"), "open");
     assert_eq!(b.snapshot().expect("snapshot").head().txn, 2);
     assert_eq!(dump(&b, &objs[..4]), at_two);
-    assert_eq!(ok(b.verify(VerifyLevel::Full), "verify").index_file, Some(IndexFileState::Current));
     let mut x = ok(b.begin(WriteClass::Normal, big()), "begin");
     ok(x.kv_put(Kv::Dict, b"other", b"3"), "kv");
     let h = x.head();
@@ -1559,6 +1576,9 @@ fn vidx_of_a_twin_branch_is_refused_by_the_commit_crc() {
     let mut bytes = vfs.contents(&vlog).expect("vlog");
     bytes[20] ^= 1;
     put_file(&vfs, &vlog, &bytes);
+    // `.vidx` proves txn 2 committed: the owner removes it to go on at txn 1.
+    assert!(slot_lost(reopen(&vfs, "tw")));
+    vfs.remove(&vidx).expect("remove");
     let mut b = ok(reopen(&vfs, "tw"), "open");
     assert_eq!(b.snapshot().expect("snap").head().txn, 1);
     assert_eq!(put(&mut b, b"k", b"B").txn, 2);
@@ -1724,8 +1744,10 @@ fn open_with_the_wrong_config_leaves_a_pending_rewrite_alone() {
     assert_eq!(dump(&b, &objs), want);
 }
 
-/// The last commit frame is damaged (content, not its CRC field): opening
-/// with or without `.vidx` gives the same state, the previous one.
+/// The last commit frame is damaged (content, not its CRC field): the index
+/// file never decides which slot is valid. With `.vidx`, which proves the
+/// last commit, the open refuses (`commit-slot-lost`) rather than drop it
+/// in silence; without it the store opens at the previous state.
 #[test]
 fn damaged_last_commit_frame_reads_the_same_with_or_without_vidx() {
     let (vfs, mut a) = mem_store("tf");
@@ -1739,10 +1761,9 @@ fn damaged_last_commit_frame_reads_the_same_with_or_without_vidx() {
     let mut bytes = vfs.contents(&vlog).expect("vlog");
     bytes[end - 100] ^= 0x04;
     put_file(&vfs, &vlog, &bytes);
-    let with_index = dump(&ok(reopen(&vfs, "tf"), "open with .vidx"), &objs);
+    assert!(slot_lost(reopen(&vfs, "tf")), "open with .vidx");
     vfs.remove(&file("tf.vidx")).expect("remove");
     let b = ok(reopen(&vfs, "tf"), "open without .vidx");
-    assert_eq!(with_index, dump(&b, &objs), "the index file must not decide which slot is valid");
     assert_eq!(dump(&b, &objs[..4]), previous);
 }
 

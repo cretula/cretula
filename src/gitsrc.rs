@@ -26,10 +26,12 @@
 //!   object, time-out, I/O — returned as [`GitError`]. The first two are
 //!   replay events; the third stops the batch and changes nothing.
 //! - Replace refs are off (`--no-replace-objects`,
-//!   `GIT_NO_REPLACE_OBJECTS=1`), lazy fetch is off, user and system
+//!   `GIT_NO_REPLACE_OBJECTS=1`), every transport is refused
+//!   (`GIT_ALLOW_PROTOCOL`, so a partial clone's missing object is an error
+//!   and is never fetched, whatever `.git/config` allows), user and system
 //!   configuration are not read, pathspecs are literal, and the
-//!   environment variables that redirect a repository are removed. Every
-//!   command has a time limit and an output limit.
+//!   environment variables that redirect a repository are removed
+//!   (`command_for`). Every command has a time limit and an output limit.
 //! - `trust/anchor.vtx` changes are listed ([`Change::is_trust`]) but are a
 //!   trust input, read with [`Git::read_blob`]; they never enter a data
 //!   root. [`Git::changes_read`] leaves them out of the data files and keeps
@@ -430,6 +432,73 @@ fn joined(h: JoinHandle<io::Result<Collected>>) -> GitResult<Vec<u8>> {
     }
 }
 
+/// The time limit and the standard-output limit of one command.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) timeout: Duration,
+    pub(crate) max_output: usize,
+}
+
+/// `program` run on `repo` with the settings of every Git command of the
+/// engine: replace refs off, no user or system configuration, literal
+/// pathspecs, the variables that redirect a repository removed, and no
+/// transport at all. `GIT_NO_LAZY_FETCH` stops lazy fetch only in Git
+/// 2.45 or newer, or in a release with the May 2024 security fixes;
+/// `GIT_ALLOW_PROTOCOL` set to a name no transport has refuses every
+/// transport (Git 2.12 or newer), whatever `.git/config` allows, so a
+/// partial clone's missing object is an error and a configured `ext::`
+/// remote never runs. Reading local objects needs no transport.
+pub(crate) fn command_for(program: &std::ffi::OsStr, repo: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.arg("--no-replace-objects").arg("-C").arg(repo);
+    for k in REMOVED_ENV {
+        c.env_remove(k);
+    }
+    c.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C");
+    c
+}
+
+/// Runs `c` with `input` on standard input (written by a thread, so a large
+/// output cannot dead-lock against it): its exit status, standard output,
+/// and up to 64 KiB of standard error. Killed and an error past `limits`.
+pub(crate) fn run_limited(mut c: Command, what: &'static str, input: Option<Vec<u8>>, limits: Limits) -> GitResult<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut child = c
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().ok_or_else(|| protocol("no stdin"))?;
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    let out = collect(child.stdout.take().ok_or_else(|| protocol("no stdout"))?, limits.max_output, Arc::clone(&over));
+    let err = collect(child.stderr.take().ok_or_else(|| protocol("no stderr"))?, MAX_STDERR, Arc::new(AtomicBool::new(false)));
+    let status = wait_until(&mut child, Instant::now() + limits.timeout, &over)?;
+    let out = joined(out)?;
+    let err = joined(err)?;
+    if over.load(Ordering::SeqCst) {
+        return Err(GitError::Limit {
+            what,
+            max: limits.max_output as u64,
+        });
+    }
+    let Some(status) = status else {
+        return Err(GitError::Timeout { what });
+    };
+    Ok((status, out, err))
+}
+
 // ---------------------------------------------------------------- batch
 
 struct Batch {
@@ -695,20 +764,7 @@ impl Git {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(&self.program);
-        c.arg("--no-replace-objects").arg("-C").arg(&self.repo);
-        for k in REMOVED_ENV {
-            c.env_remove(k);
-        }
-        c.env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C");
-        c
+        command_for(&self.program, &self.repo)
     }
 
     fn run(&self, what: &'static str, args: &[&str]) -> GitResult<Vec<u8>> {
@@ -723,42 +779,10 @@ impl Git {
 
     fn run_command(&self, what: &'static str, args: &[&str], input: Option<Vec<u8>>, quiet_revision: bool) -> GitResult<Vec<u8>> {
         self.count();
-        let mut child = self
-            .command()
-            .args(args)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(input) = input {
-            let mut stdin = child.stdin.take().ok_or_else(|| protocol("no stdin"))?;
-            thread::spawn(move || {
-                let _ = stdin.write_all(&input);
-            });
-        }
-        let over = Arc::new(AtomicBool::new(false));
-        let out = collect(
-            child.stdout.take().ok_or_else(|| protocol("no stdout"))?,
-            self.max_output,
-            Arc::clone(&over),
-        );
-        let err = collect(
-            child.stderr.take().ok_or_else(|| protocol("no stderr"))?,
-            MAX_STDERR,
-            Arc::new(AtomicBool::new(false)),
-        );
-        let status = wait_until(&mut child, Instant::now() + self.timeout, &over)?;
-        let out = joined(out)?;
-        let err = joined(err)?;
-        if over.load(Ordering::SeqCst) {
-            return Err(GitError::Limit {
-                what,
-                max: self.max_output as u64,
-            });
-        }
-        let Some(status) = status else {
-            return Err(GitError::Timeout { what });
-        };
+        let mut c = self.command();
+        c.args(args);
+        let limits = Limits { timeout: self.timeout, max_output: self.max_output };
+        let (status, out, err) = run_limited(c, what, input, limits)?;
         if !status.success() {
             if quiet_revision && status.code() == Some(1) && trim(&err).is_empty() {
                 return Err(GitError::BadRevision { rev: String::new() });
@@ -1401,4 +1425,93 @@ fn committer_time(rest: &[u8]) -> i64 {
         .and_then(|t| t.split_ascii_whitespace().next())
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod transport_tests {
+    use super::*;
+
+    /// A repository whose `.git/config` allows the `ext::` transport: an
+    /// engine Git command still refuses it, so the command it names never
+    /// runs. Without `GIT_ALLOW_PROTOCOL` the same command does run (the
+    /// check is not vacuous on this Git).
+    #[test]
+    fn no_transport_runs_whatever_the_repository_config_allows() {
+        let base = std::env::temp_dir().join(format!("cretula-gitsrc-transport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        crate::fsperm::create_private_dir(&base).expect("dir");
+        let repo = base.join("repo");
+        let init = Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&repo)
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let allow = command_for(std::ffi::OsStr::new("git"), &repo).args(["config", "protocol.ext.allow", "always"]).status().expect("git config");
+        assert!(allow.success());
+        let marker = base.join("ran");
+        let remote = format!("ext::sh -c touch% {}", marker.display());
+        let limits = Limits { timeout: DEFAULT_TIMEOUT, max_output: 1 << 20 };
+
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.args(["ls-remote", &remote]);
+        let (status, _, err) = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(!status.success(), "the transport was refused");
+        assert!(!marker.exists(), "the configured ext:: command ran: {}", String::from_utf8_lossy(&err));
+
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.env_remove("GIT_ALLOW_PROTOCOL").args(["ls-remote", &remote]);
+        let _ = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(marker.exists(), "without GIT_ALLOW_PROTOCOL the ext:: command runs on this Git");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Item 3 of the final review (area D): the setting that refuses every
+    /// transport is the name no transport has, whatever Git runs here. With
+    /// `file` allowed, a partial clone fetched its missing objects from a
+    /// local promisor remote on Git without the May 2024 fixes (D-2).
+    #[test]
+    fn every_engine_git_command_allows_no_transport() {
+        let c = command_for(std::ffi::OsStr::new("git"), Path::new("."));
+        let env: Vec<_> = c.get_envs().filter(|(k, _)| *k == "GIT_ALLOW_PROTOCOL").map(|(_, v)| v).collect();
+        assert_eq!(env, [Some(std::ffi::OsStr::new("none"))]);
+    }
+
+    /// The same, run: a local repository at a plain path is the `file`
+    /// transport, and an engine Git command refuses it. With `file`
+    /// allowed the same command reads it (the check is not vacuous).
+    #[test]
+    fn a_local_path_remote_is_refused() {
+        let base = std::env::temp_dir().join(format!("cretula-gitsrc-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        crate::fsperm::create_private_dir(&base).expect("dir");
+        let (repo, other) = (base.join("repo"), base.join("other"));
+        for r in [&repo, &other] {
+            let init = Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(r)
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("git init");
+            assert!(init.success());
+        }
+        let limits = Limits { timeout: DEFAULT_TIMEOUT, max_output: 1 << 20 };
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.arg("ls-remote").arg(&other);
+        let (status, _, err) = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(!status.success(), "the file transport was refused");
+        assert!(String::from_utf8_lossy(&err).contains("transport 'file' not allowed"), "{}", String::from_utf8_lossy(&err));
+
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.env("GIT_ALLOW_PROTOCOL", "file").arg("ls-remote").arg(&other);
+        let (status, _, err) = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(status.success(), "with file allowed the local remote is read: {}", String::from_utf8_lossy(&err));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

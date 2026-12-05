@@ -858,25 +858,29 @@ fn a_store_of_e8_step_9_is_rebuilt_from_git() {
         pre.extend_from_slice(rule);
         Hash(sha256(&pre))
     };
-    assert_eq!(digest(b"e8-step-10"), replay::formal_config_digest(), "the digest of the rule in force");
-    let old = digest(b"e8-step-9");
-    assert_ne!(old, replay::formal_config_digest());
+    assert_eq!(digest(b"e8-step-11"), replay::formal_config_digest(), "the digest of the rule in force");
     let mut line = Line::new(&[]);
     line.push("A", "G", T0 + 10, &insert_step("ada", "a", 1));
-    let mut b = mem();
-    to(&mut b, &line, "G");
-    {
-        let mut txn = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 24)).expect("txn");
-        let mut st = replay::state(&*txn).expect("state").expect("replayed");
-        st.config = old;
-        let sh = txn.put_object(ObjKind::PENDING, &st.encode().expect("state")).expect("state");
-        replay::set_state_keeping_roots(&mut *txn, sh).expect("pending");
-        let hd = txn.head();
-        txn.commit(hd, Durability::Full).expect("commit");
+    // `e8-step-10` judged reveals before its masks were settled: its
+    // stores are rebuilt too.
+    for rule in [&b"e8-step-9"[..], b"e8-step-10"] {
+        let old = digest(rule);
+        assert_ne!(old, replay::formal_config_digest());
+        let mut b = mem();
+        to(&mut b, &line, "G");
+        {
+            let mut txn = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 24)).expect("txn");
+            let mut st = replay::state(&*txn).expect("state").expect("replayed");
+            st.config = old;
+            let sh = txn.put_object(ObjKind::PENDING, &st.encode().expect("state")).expect("state");
+            replay::set_state_keeping_roots(&mut *txn, sh).expect("pending");
+            let hd = txn.head();
+            txn.commit(hd, Durability::Full).expect("commit");
+        }
+        let mut src = line.g.clone();
+        let got = replay::load_git(&mut b, &mut src, &line.fake_hex("A"), &replay::formal_options(1));
+        assert!(got.as_ref().is_err_and(j1_state::is_rebuild_from_git), "{got:?}");
     }
-    let mut src = line.g.clone();
-    let got = replay::load_git(&mut b, &mut src, &line.fake_hex("A"), &replay::formal_options(1));
-    assert!(got.as_ref().is_err_and(j1_state::is_rebuild_from_git), "{got:?}");
 }
 
 // ---------------------------------------------------------------- a store built from Git alone
@@ -913,4 +917,112 @@ fn a_rebuild_from_git_alone_masks_the_target() {
     assert!(in_purged(&*s, &vx));
     assert!(masked_in_dump(&*s, &vx));
     assert_eq!(open_holds(&*s), 0);
+}
+
+// ---------------------------------------------------------------- the store file after a replayed purge (0.2 attack round, purge B)
+
+fn file_bytes(vfs: &cretula::storage::vfs::MemVfs, p: &Path) -> Vec<u8> {
+    use cretula::storage::vfs::{OpenMode, Vfs, VfsFile};
+    let f = vfs.open(p, OpenMode::ReadOnly).expect("open file");
+    let n = usize::try_from(f.len().expect("len")).expect("n");
+    let mut b = vec![0u8; n];
+    let mut off = 0;
+    while off < n {
+        let k = f.read_at(&mut b[off..], off as u64).expect("read");
+        if k == 0 {
+            break;
+        }
+        off += k;
+    }
+    b
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A store following `main` in two loads, the owner's `purge` in the
+/// second: the version the first load wrote in full is masked, and the
+/// load rewrites the whole file, so its full text is not left in
+/// `<name>.vlog`. With another handle open the rewrite cannot run: the
+/// load lands and its report says the full bytes are still in the file.
+#[test]
+fn a_replayed_purge_of_a_version_already_in_the_file_rewrites_the_file() {
+    use cretula::storage::RewriteState;
+    use cretula::storage::log::LogBackend;
+    use cretula::storage::vfs::MemVfs;
+    for busy in [false, true] {
+        let x = secret();
+        let vx = hash_of(&x);
+        let p = owner_purge(&x, "file-two-loads");
+        let mut line = Line::new(&[]);
+        line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+        line.push("P", "D", T0 + 20, &[put(&p)]);
+        let vfs = MemVfs::new();
+        let dir = Path::new("/two-loads");
+        let vlog = Path::new("/two-loads/s.vlog");
+        let cfg = || replay::engine_config([0x5d; 16], genesis());
+        let secret_bytes = b"zq-replay-purge-71";
+        {
+            let mut b = LogBackend::create(vfs.clone(), dir, "s", cfg()).expect("create");
+            let mut src = line.g.clone();
+            let rep = replay::load_git(&mut b, &mut src, &line.fake_hex("D"), &replay::formal_options(1)).expect("D");
+            assert!(rep.masked_in_file.is_empty() && rep.rewrite.is_none(), "{rep:?}");
+        }
+        assert!(has(&file_bytes(&vfs, vlog), secret_bytes), "the first load wrote the version in full");
+        let rep = {
+            let other = busy.then(|| LogBackend::open(vfs.clone(), dir, "s", cfg()).expect("other handle"));
+            let mut b = LogBackend::open(vfs.clone(), dir, "s", cfg()).expect("open");
+            let mut src = line.g.clone();
+            let rep = replay::load_git(&mut b, &mut src, &line.fake_hex("P"), &replay::formal_options(1)).expect("P");
+            drop(other);
+            rep
+        };
+        assert_eq!(rep.masked_in_file, vec![vx], "busy={busy}");
+        let b = LogBackend::open(vfs.clone(), dir, "s", cfg()).expect("open");
+        let s = b.snapshot().expect("s");
+        assert_eq!(repr(&*s, &vx), Some(Repr::Masked));
+        assert_eq!(hold_state(&*s, &id(&p)), Some(HoldState::Masked));
+        assert!(in_purged(&*s, &vx));
+        assert_eq!(s.local().rewrite, RewriteState::None);
+        let in_file = has(&file_bytes(&vfs, vlog), secret_bytes);
+        assert_eq!(in_file, busy, "busy={busy}: the full text in the store file: {in_file}; rewrite {:?}", rep.rewrite);
+        match &rep.rewrite {
+            Some(Ok(r)) => {
+                assert!(!busy, "{r:?}");
+                assert_eq!(b.meta().generation, r.generation);
+            }
+            Some(Err(e)) => assert!(busy, "the rewrite failed: {e}"),
+            None => panic!("busy={busy}: no rewrite after a mask of a version in the file: {rep:?}"),
+        }
+    }
+}
+
+/// One cold walk through the purge (the way `publish` and
+/// `rebuild_from_git` replay): the full frame never reaches the file, and
+/// the load does not rewrite it.
+#[test]
+fn a_replayed_purge_in_one_walk_needs_no_rewrite() {
+    use cretula::storage::log::LogBackend;
+    use cretula::storage::vfs::MemVfs;
+    let x = secret();
+    let vx = hash_of(&x);
+    let p = owner_purge(&x, "file-one-walk");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+    line.push("P", "D", T0 + 20, &[put(&p)]);
+    line.push("Z", "P", T0 + 30, &insert_step("ada", "z", 1));
+    let vfs = MemVfs::new();
+    let dir = Path::new("/one-walk");
+    let cfg = || replay::engine_config([0x5e; 16], genesis());
+    let rep = {
+        let mut b = LogBackend::create(vfs.clone(), dir, "s", cfg()).expect("create");
+        let mut src = line.g.clone();
+        replay::load_git(&mut b, &mut src, &line.fake_hex("Z"), &replay::formal_options(1)).expect("Z")
+    };
+    assert!(rep.masked_in_file.is_empty() && rep.rewrite.is_none(), "{rep:?}");
+    let b = LogBackend::open(vfs.clone(), dir, "s", cfg()).expect("open");
+    let s = b.snapshot().expect("s");
+    assert_eq!(repr(&*s, &vx), Some(Repr::Masked));
+    assert!(!has(&file_bytes(&vfs, Path::new("/one-walk/s.vlog")), b"zq-replay-purge-71"));
 }

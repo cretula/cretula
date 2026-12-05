@@ -17,12 +17,24 @@
 //!   or finding it damaged only costs a replay of the log.
 //! - `<name>.lock`: writer lock. `<name>.open`: every open handle holds a
 //!   shared lock; maintenance holds it exclusively. Neither is ever written.
+//!   A lock belongs to the open file, so a writable open first checks that
+//!   no other account may remove them ([`Vfs::secure_dir`]), and under the
+//!   locks a handle checks that both are still the files at their names
+//!   before a transaction starts, before its commit writes (the log too),
+//!   and before a rewrite or a swap goes on ([`Vfs::still_names`]).
 //! - `<name>.rewrite-pending`: a whole-file rewrite being written.
 //!
 //! Everything a transaction publishes is in the log: objects, key-value
 //! operations, the new local state object, and a commit frame carrying the
 //! transaction's commit log records. So `.vidx` is only a cache; deleting it
-//! and reopening gives the same logical contents.
+//! and reopening gives the same logical contents. An open that uses it
+//! checks it against the log only where that needs no replay: it must end
+//! at the newest commit frame (offset, end, CRC), and the head, the local
+//! state, and that commit's log records must be the frame's; each object
+//! is checked against its frame when read. The key-value tables and the
+//! older commit log records are taken as `.vidx` holds them: a `.vidx`
+//! changed by someone who can write it (its CRCs take no key) is served
+//! until [`VerifyLevel::Full`] compares the index with the log.
 //!
 //! # Commit (both [`Durability`] levels)
 //!
@@ -114,6 +126,13 @@
 //! creates and whole-file rewrites rests on NTFS metadata journaling and is
 //! not promised beyond it; commits into an existing file are covered.
 //!
+//! Each commit is published by one slot write. An open never settles in
+//! silence on a transaction older than one `.vidx` proves committed (the
+//! index is written only after the slot is synced): that is
+//! [`Error::Corrupt`] naming `commit-slot-lost`. Without a `.vidx` that
+//! reaches the later transaction (missing, damaged, or behind), a damaged
+//! newest slot opens the store at the transaction before it.
+//!
 //! A store opened by a handle is synced (file and directory) once, and a
 //! writer syncs the file before building on a transaction it did not sync
 //! itself, so what a fresh handle sees is durable; `commit_landed` read
@@ -127,6 +146,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -172,6 +192,10 @@ const RENAME_RETRIES: usize = 3;
 const VIDX_MIN_RECORDS: u64 = 64 << 10;
 /// Times a reader samples the slots again when a sample does not settle.
 const SAMPLE_TRIES: usize = 3;
+/// An open that would settle on a transaction older than one `.vidx`
+/// proves committed: a damaged slot never undoes a commit in silence.
+const SLOT_LOST: &str = "commit-slot-lost: the .vidx index records a committed transaction later than the newest readable slot; \
+keep a copy of every store file, then remove .vidx only to accept opening at the older transaction";
 
 fn not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
@@ -209,6 +233,10 @@ struct Shared<V: Vfs> {
     name: String,
     cfg: BackendConfig,
     candidate: bool,
+    /// This open, unique in the process ([`super::ViewOrigin::open`]).
+    open: u64,
+    /// The commits this open made ([`super::ViewOrigin::committed_by`]).
+    committed: super::Committed,
 }
 
 struct Live<V: Vfs> {
@@ -241,6 +269,24 @@ impl<V: Vfs> Shared<V> {
         local.limits.unwrap_or(self.cfg.limits)
     }
 
+    /// A writable open takes the group and other permissions off the log,
+    /// the index, the two lock files, and every file a rewrite or a create
+    /// leaves beside them (a store made by 0.1.0 or with a wide umask),
+    /// before a pending rewrite can be renamed over the log. A lock file
+    /// another account may open is one it can hold locked: `flock` needs no
+    /// write access. A file that is not a regular file (a symbolic link is
+    /// never followed) or whose mode cannot be changed (another account's)
+    /// fails the open. A read-only open ([`open_snapshot`]) never changes
+    /// them. The directory is checked first ([`Vfs::secure_dir`]): another
+    /// account that may remove a lock file there makes a second lock.
+    fn tighten_files(&self) -> Result<()> {
+        self.vfs.secure_dir(&self.dir)?;
+        for ext in [VLOG, VIDX, VIDX_TMP, PENDING, PENDING_GIT, CREATING, LOCK, OPEN] {
+            self.vfs.tighten(&self.path(ext))?;
+        }
+        Ok(())
+    }
+
     fn exists(&self, ext: &str) -> Result<bool> {
         match self.vfs.open(&self.path(ext), OpenMode::ReadOnly) {
             Ok(_) => Ok(true),
@@ -260,6 +306,18 @@ impl<V: Vfs> Shared<V> {
             Err(e) if not_found(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn clear_rewrite_index(&self, step: &mut dyn FnMut(Published), purge: bool) -> Result<()> {
+        if self.remove_existing(VIDX)? {
+            step(Published::IndexRemoved);
+        }
+        self.remove_if_exists(VIDX_TMP)?;
+        if purge {
+            // Make removal durable before the main-file rename can land.
+            self.vfs.sync_dir(&self.dir)?;
+        }
+        Ok(())
     }
 
     fn open_main(&self) -> Result<Arc<V::File>> {
@@ -290,6 +348,10 @@ impl<V: Vfs> Shared<V> {
     /// and the transaction it publishes are checked from the log whether or
     /// not `.vidx` is used, so both paths give the same state.
     fn load(&self, file: Arc<V::File>) -> Result<Live<V>> {
+        self.load_as(file, !self.candidate)
+    }
+
+    fn load_as(&self, file: Arc<V::File>, use_vidx: bool) -> Result<Live<V>> {
         for _ in 0..SAMPLE_TRIES {
             let slots = logfmt::read_slots(&*file)?;
             let cands = match slots.candidates() {
@@ -298,7 +360,7 @@ impl<V: Vfs> Shared<V> {
                 Err(_) => continue,
             };
             let Some(first) = cands.first().copied() else { continue };
-            let (via_index, mut vidx) = match (!self.candidate).then(|| self.read_vidx(&file, &cands)).flatten() {
+            let (via_index, mut vidx) = match use_vidx.then(|| self.read_vidx(&file, &cands)).flatten() {
                 Some((base, tail)) => (self.settle(&file, base, &cands)?, Some(tail)),
                 None => (None, None),
             };
@@ -310,6 +372,14 @@ impl<V: Vfs> Shared<V> {
                 }
             };
             if let Some(ix) = ix {
+                if use_vidx {
+                    match self.later_commit_seen(&file, &slots, &cands, ix.txn)? {
+                        Some(true) => return Err(corrupt(SLOT_LOST)),
+                        // A writer committed while this open read: sample again.
+                        Some(false) => continue,
+                        None => {}
+                    }
+                }
                 let raw = if slots.newest_seen == Some(ix.txn) { slots.raw } else { Vec::new() };
                 return Ok(Live {
                     file,
@@ -321,6 +391,32 @@ impl<V: Vfs> Shared<V> {
             }
         }
         Err(corrupt("superblock does not match the log"))
+    }
+
+    /// Whether a transaction later than `txn`, the one the open settled
+    /// on, was committed to this file: `.vidx` is written only after a
+    /// commit's slot is synced, so a `.vidx` of this file's store and
+    /// generation that checks out and ends past `txn` names a commit
+    /// whose slot (or log) is damaged now. `Some(true)` when the slots read
+    /// again are still the bytes this open settled on; `Some(false)` when
+    /// they changed (a writer committed meanwhile); `None` without such a
+    /// `.vidx`. Read only when the open did not settle on the newer of two
+    /// valid slots.
+    fn later_commit_seen(&self, file: &V::File, slots: &logfmt::Slots, cands: &[Superblock], txn: u64) -> Result<Option<bool>> {
+        let Some(first) = cands.first() else { return Ok(None) };
+        if cands.len() == 2 && first.txn == txn {
+            return Ok(None);
+        }
+        let max_len = cands.iter().map(|c| c.log_len).max().unwrap_or(0);
+        let Ok(f) = self.vfs.open(&self.path(VIDX), OpenMode::ReadOnly) else { return Ok(None) };
+        let Some(flen) = f.len().ok().filter(|n| *n <= max_len.saturating_mul(8).saturating_add(1 << 20)) else { return Ok(None) };
+        let Some(buf) = usize::try_from(flen).ok().and_then(|n| logfmt::read_upto(&f, 0, n).ok()) else { return Ok(None) };
+        drop(f);
+        let Ok((_, tail)) = logfmt::decode_vidx(&buf, &first.store_uuid, first.generation, first.genesis, u64::MAX) else { return Ok(None) };
+        if tail.txn <= txn {
+            return Ok(None);
+        }
+        Ok(Some(logfmt::read_slots(file)?.raw == slots.raw))
     }
 
     /// The `.vidx` index if it belongs to this file and lineage, with where
@@ -344,15 +440,36 @@ impl<V: Vfs> Shared<V> {
             return None;
         }
         // Bound to the exact commit frame it was taken at: same offset,
-        // same end, and the same CRC, recomputed over the frame.
-        let frame = logfmt::read_upto(file, ix.head_frame, usize::try_from(ix.log_len - ix.head_frame).ok()?).ok()?;
-        let fh = logfmt::frame_head(&frame).ok()?;
-        let bound = fh.crc == ix.commit_crc
-            && fh.kind == 0
-            && fh.codec == META_COMMIT
-            && ix.head_frame + HDR as u64 + u64::from(fh.len) == ix.log_len
-            && crc32c(frame.get(4..).unwrap_or_default()) == fh.crc;
+        // same end, and the same CRC, recomputed over the frame. The header
+        // is checked first, so the span `.vidx` names sizes nothing.
+        let fh = logfmt::frame_head(&logfmt::read_upto(file, ix.head_frame, HDR).ok()?).ok()?;
+        if fh.crc != ix.commit_crc
+            || fh.kind != 0
+            || fh.codec != META_COMMIT
+            || fh.len > logfmt::MAX_META_FRAME
+            || ix.head_frame + HDR as u64 + u64::from(fh.len) != ix.log_len
+        {
+            return None;
+        }
+        let frame = logfmt::read_upto(file, ix.head_frame, HDR + fh.len as usize).ok()?;
+        let bound = frame.len() == HDR + fh.len as usize && crc32c(frame.get(4..).unwrap_or_default()) == fh.crc;
         if !bound {
+            return None;
+        }
+        // The frame is the log's own, so the newest commit log records
+        // `.vidx` claims must be the ones it carries. Only those: the rest of
+        // the commit log and the key-value tables are taken from `.vidx` as
+        // they are (a full verify compares them with the log). Its head,
+        // transaction, and local state need no comparison here: `settle`
+        // keeps the base only at a slot of its transaction with the same
+        // head and local state whose commit frame passes `check_tail`
+        // (`logfmt::choose`); a base behind the slots is followed by the
+        // transactions parsed after it, which must continue its transaction
+        // number and replace its head and local state.
+        let commit = logfmt::CommitRec::decode(frame.get(HDR..)?).ok()?;
+        let records = commit.records();
+        let newest = ix.log.len().checked_sub(records.len())?;
+        if records.iter().enumerate().any(|(i, r)| ix.log.get(&(newest + i)) != Some(r)) {
             return None;
         }
         let loc = ix.objects.get(&ix.local_hash)?;
@@ -541,6 +658,10 @@ pub struct LogBackend<V: Vfs = OsVfs> {
     /// every pending file; it renames one only through
     /// `Maintenance::adopt_bound_pending`, behind the Git check.
     git_resume: bool,
+    /// The last rewrite wrote and synced its candidate, then left that
+    /// file in place: the Git check, the check of the file, or the rename
+    /// failed.
+    wrote_candidate: AtomicBool,
 }
 
 /// What a recovery under the writer lock and the exclusive open lock did
@@ -553,6 +674,11 @@ pub struct Recovered {
     pub purge_id: Option<Hash>,
     /// Generation of the file in force afterwards.
     pub generation: u64,
+    /// Head the renamed purge rewrite commits, transaction included.
+    /// `Some` when a purge rewrite was renamed (`purge_id` is `Some`).
+    /// After a durable rename the file read back is checked against it.
+    /// `None` when a pending file that was not a purge rewrite was removed.
+    pub head: Option<Head>,
 }
 
 /// The error a recovery gives when something failed after it renamed a
@@ -643,7 +769,7 @@ fn interrupted(recovered: Recovered, renamed: Option<RenamedRewrite>, durable: b
 /// file's local state: which purge it finished, from which file.
 /// The storage layer writes it in the rewrite only; no transaction does.
 pub const PURGE_DONE_UPPER_ID: u16 = 0x0E5E;
-const PURGE_DONE_KEY: &[u8] = b"purge-done";
+pub(super) const PURGE_DONE_KEY: &[u8] = b"purge-done";
 
 /// Records in `local`, the local state of a purge's new file, the purge
 /// and the generation and transaction of the file it copies. Every
@@ -667,6 +793,86 @@ pub fn finished_purge(local: &LocalState) -> Option<(Hash, (u64, u64))> {
     let generation: [u8; 8] = v.get(32..40)?.try_into().ok()?;
     let txn: [u8; 8] = v.get(40..48)?.try_into().ok()?;
     (v.len() == 48).then(|| (Hash(id), (u64::from_be_bytes(generation), u64::from_be_bytes(txn))))
+}
+
+struct ProvenPurgeMark {
+    marker: (Hash, (u64, u64)),
+    publish_local: Hash,
+}
+
+/// If `ix.local` carries a `0x0E5E/purge-done` marker proven to have been
+/// written by an engine purge rewrite (either this generation's own first
+/// checkpoint or a prior purge generation's `LocalState` carried forward by
+/// `Compact`), returns the marker and its publish `LocalState` hash.
+fn proven_purge_mark<V: Vfs>(
+    sh: &Shared<V>,
+    f: &V::File,
+    ix: &Index,
+) -> Result<Option<ProvenPurgeMark>> {
+    let Some(marker @ (_, source @ (generation, txn))) = finished_purge(&ix.local) else {
+        return Ok(None);
+    };
+    let (Some(purge_gen), Some(purge_txn)) = (generation.checked_add(1), txn.checked_add(1)) else {
+        return Ok(None);
+    };
+    if purge_gen > ix.generation || ix.source.is_none() {
+        return Ok(None);
+    }
+    let Some(checkpoint) = logfmt::first_checkpoint(f, sh.hasher(), ix.log_len)? else {
+        return Ok(None);
+    };
+    if checkpoint.commit.txn < purge_txn {
+        return Ok(None);
+    }
+    let mut steps = checkpoint.log.iter().filter(|r| r.id.txn == purge_txn);
+    let Some(pub_rec) = steps.next() else {
+        return Ok(None);
+    };
+    if steps.next().is_some()
+        || pub_rec.id.index != 0
+        || pub_rec.kind != StepKind::Publish
+        || pub_rec.digest != TxnDigest::new(purge_txn).finish(&pub_rec.head, &pub_rec.local_hash)
+    {
+        return Ok(None);
+    }
+    let pub_local = if purge_gen == ix.generation {
+        if ix.source != Some(source)
+            || checkpoint.commit.txn != purge_txn
+            || pub_rec.local_hash != checkpoint.commit.local_hash
+        {
+            return Ok(None);
+        }
+        let Some(local) = checkpoint.local else {
+            return Ok(None);
+        };
+        local
+    } else {
+        // After a later Compact, verify the marker against the exact LocalState
+        // object bound by `pub_rec.local_hash`, never against Compact's own
+        // checkpoint.local.
+        let Some(loc) = ix.objects.get(&pub_rec.local_hash) else {
+            return Ok(None);
+        };
+        if loc.kind != ObjKind::LOCAL_STATE || loc.repr != Repr::Full {
+            return Ok(None);
+        }
+        let bytes = read_object(f, loc, &pub_rec.local_hash, sh.hasher())?;
+        Arc::new(LocalState::decode(&bytes)?)
+    };
+    if pub_local.rewrite != RewriteState::None {
+        return Ok(None);
+    }
+    Ok(finished_purge(&pub_local)
+        .filter(|m| *m == marker)
+        .map(|m| ProvenPurgeMark {
+            marker: m,
+            publish_local: pub_rec.local_hash,
+        }))
+}
+
+fn check_disk_mark_table<V: Vfs>(sh: &Shared<V>, f: &V::File, ix: &Index) -> Result<()> {
+    let proven = proven_purge_mark(sh, f, ix)?.map(|p| p.marker);
+    super::check_mark_table(&sh.cfg, &ix.local, proven)
 }
 
 /// Whether the store file `ix` read back is the renamed purge rewrite `n`:
@@ -866,7 +1072,7 @@ impl PreparedCheckBase {
     fn shared(image: Arc<Vec<u8>>, boundary: usize, name: &str, cfg: BackendConfig) -> Result<Shared<CandidateVfs>> {
         let dir = PathBuf::from("/ci");
         let vfs = CandidateVfs::new(dir.join(format!("{name}.{VLOG}")), image, boundary)?;
-        Ok(Shared { vfs, dir, name: name.to_owned(), cfg, candidate: true })
+        Ok(Shared { vfs, dir, name: name.to_owned(), cfg, candidate: true, open: super::next_origin(), committed: super::Committed::default() })
     }
 
     pub(crate) fn genesis(&self) -> Hash {
@@ -898,6 +1104,7 @@ impl PreparedCheckBase {
             adopted: Mutex::new(None),
             expect: None,
             git_resume: false,
+            wrote_candidate: AtomicBool::new(false),
         })
     }
 }
@@ -914,7 +1121,10 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
+        sh.vfs.secure_dir(&sh.dir)?;
         let open_lock = sh.vfs.open(&sh.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
             return Err(Error::Busy {
@@ -1008,6 +1218,8 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !sh.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
@@ -1019,6 +1231,10 @@ impl<V: Vfs> LogBackend<V> {
     /// no open hook, nothing created but a missing `<name>.open` lock file.
     /// A store that needs recovery is [`needs_recovery`]'s error.
     pub(crate) fn open_existing(vfs: V, dir: &Path, name: &str, cfg: BackendConfig) -> Result<Self> {
+        Self::open_existing_as(vfs, dir, name, cfg, false)
+    }
+
+    fn open_existing_as(vfs: V, dir: &Path, name: &str, cfg: BackendConfig, git_resume: bool) -> Result<Self> {
         cfg.validate()?;
         check_name(name)?;
         let sh = Arc::new(Shared {
@@ -1027,14 +1243,17 @@ impl<V: Vfs> LogBackend<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !sh.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
         }
-        Self::open_shared(sh, false, None, false)
+        Self::open_shared(sh, false, None, git_resume)
     }
 
     fn open_shared(shared: Arc<Shared<V>>, repair: bool, expect: Option<RenamedRewrite>, git_resume: bool) -> Result<Self> {
+        shared.tighten_files()?;
         let mode = if repair { OpenMode::Create } else { OpenMode::ReadWrite };
         // A read or a lock may create `<name>.open`; nothing else is created
         // without repair.
@@ -1050,13 +1269,14 @@ impl<V: Vfs> LogBackend<V> {
             adopted: Mutex::new(None),
             expect,
             git_resume,
+            wrote_candidate: AtomicBool::new(false),
         };
         let mut slot = None;
         // A rewrite left by a crash is finished only under both locks.
         if repair && (be.shared.exists(PENDING)? || be.shared.exists(PENDING_GIT)?) && be.writer.try_lock()? {
             let r = match be.open_lock.try_lock() {
                 Ok(true) => {
-                    let r = be.resolve_pending(&mut slot);
+                    let r = be.check_held().and_then(|()| be.resolve_pending(&mut slot));
                     let _ = be.open_lock.unlock();
                     r
                 }
@@ -1083,7 +1303,7 @@ impl<V: Vfs> LogBackend<V> {
                 what: "store is being rewritten",
             });
         }
-        if !repair && be.shared.exists(PENDING)? {
+        if !repair && be.has_unhandled_pending()? {
             return Err(needs_recovery());
         }
         let mut live = match slot {
@@ -1343,6 +1563,23 @@ impl<V: Vfs> LogBackend<V> {
         })
     }
 
+    /// The two lock files this handle locks are still the files at their
+    /// names. A lock belongs to an open file: once someone removes the name
+    /// (a writable directory is enough) the next opener makes a new file
+    /// there and locks it beside this one, so neither lock excludes the
+    /// other. Checked under the locks before a transaction starts, before
+    /// its commit, and before a maintenance session or a rewrite goes on.
+    fn check_held(&self) -> Result<()> {
+        let sh = &*self.shared;
+        if sh.vfs.still_names(&sh.path(LOCK), &self.writer)? && sh.vfs.still_names(&sh.path(OPEN), &self.open_lock)? {
+            Ok(())
+        } else {
+            Err(Error::Busy {
+                what: "a lock file of the store was removed or replaced while this handle held it; reopen the store",
+            })
+        }
+    }
+
     /// Takes the shared open lock again; a few tries.
     fn relock_shared(&self) -> bool {
         for _ in 0..3 {
@@ -1411,6 +1648,10 @@ impl<V: Vfs> LogBackend<V> {
         self.resolve_pending_as(slot, PENDING, None)
     }
 
+    fn has_unhandled_pending(&self) -> Result<bool> {
+        Ok(self.shared.exists(PENDING)? || (!self.git_resume && self.shared.exists(PENDING_GIT)?))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn resolve_pending_as(&self, slot: &mut Option<Live<V>>, file: &str, gate: Option<&mut dyn FnMut() -> Result<()>>) -> Result<Option<Recovered>> {
         let sh = &self.shared;
@@ -1440,7 +1681,9 @@ impl<V: Vfs> LogBackend<V> {
         // whether it is bound to a Git plan; if unreadable, the file is kept.
         // The view is dropped at once: no handle of the main file may stay
         // open across its rename (Windows refuses to replace an open file).
-        let bound = super::purge_bound(&LogSnap { shared: sh.clone(), file: cur.file.clone(), ix: cur.index.clone() });
+        let snap = LogSnap { shared: sh.clone(), file: cur.file.clone(), ix: cur.index.clone() };
+        let bound = super::purge_bound(&snap, git_file);
+        drop(snap);
         let bound = match bound {
             Ok(b) => b,
             Err(e) => {
@@ -1466,7 +1709,7 @@ impl<V: Vfs> LogBackend<V> {
             (false, false) if git_file => {
                 drop(pf);
                 *slot = Some(cur);
-                if sh.vfs.remove(&pending).is_ok() {
+                if self.expect.is_none() && sh.vfs.remove(&pending).is_ok() {
                     let _ = sh.vfs.sync_dir(&sh.dir);
                 }
                 return Ok(None);
@@ -1475,7 +1718,7 @@ impl<V: Vfs> LogBackend<V> {
         }
         // Only a file that is certainly no complete rewrite is unreadable;
         // an I/O error keeps it for the next locked recovery.
-        let (kind, pending_ix) = match sh.load(pf.clone()) {
+        let (kind, pending_ix) = match sh.load_as(pf.clone(), false) {
             Ok(p) => (judge_pending(&cur.index, &p.index, sh.hasher()), Some(p.index)),
             Err(e) if undecided(&e) => {
                 *slot = Some(cur);
@@ -1508,28 +1751,40 @@ impl<V: Vfs> LogBackend<V> {
                 }
                 PendingAction::Leave | PendingAction::Nothing => false,
             };
-            let r = removed.then_some(Recovered { purge_id: None, generation });
+            let r = removed.then_some(Recovered { purge_id: None, generation, head: None });
             if let Some(r) = r {
                 self.note_recovered(r);
             }
             return Ok(r);
         };
-        // The bytes read may only be in the cache of a process that died
-        // before its sync: make them durable before the name points at them.
-        if let Err(e) = pf.sync() {
+        let Some(p) = pending_ix else {
             *slot = Some(cur);
-            return Err(e.into());
-        }
-        // Hash of the renamed image, to verify the file read back against.
-        let image = match hash_copy(&*pf, None) {
+            return Err(corrupt("the pending purge has no index"));
+        };
+        let prepared = (|| {
+            check_disk_mark_table(sh, &cur.file, &cur.index)?;
+            if pf.len()? != p.log_len {
+                return Err(corrupt("the pending purge has bytes outside its committed log"));
+            }
+            // The bytes may only be in the cache of a process that died
+            // before its sync. Make them durable before publishing them.
+            pf.sync()?;
+            let image = hash_copy(&*pf, None)?;
+            if image.0 != p.log_len {
+                return Err(corrupt("the pending purge has bytes outside its committed log"));
+            }
+            sh.clear_rewrite_index(&mut |_| {}, true)?;
+            Ok(image)
+        })();
+        let image = match prepared {
             Ok(i) => i,
             Err(e) => {
                 *slot = Some(cur);
-                return Err(e.into());
+                return Err(e);
             }
         };
-        // Re-check the Git source immediately before the rename; a drift
-        // keeps the synced file as it is.
+        // Re-check the Git source before the final image check and rename; a
+        // drift keeps the synced file as it is.
         if let Some(gate) = gate
             && let Err(e) = gate()
         {
@@ -1537,6 +1792,20 @@ impl<V: Vfs> LogBackend<V> {
             return Err(e);
         }
         drop(pf);
+        // Re-verify the candidate at its path immediately before rename so an
+        // external replacement during index removal or `gate` cannot overwrite
+        // `.vlog`.
+        let final_check = (|| {
+            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
+            if f.len()? != image.0 || hash_copy(&f, None)? != image {
+                return Err(corrupt("the rewrite on disk is not the one verified"));
+            }
+            Ok(())
+        })();
+        if let Err(e) = final_check {
+            *slot = Some(cur);
+            return Err(e);
+        }
         drop(cur);
         if sh.vfs.rename(&pending, &sh.path(VLOG)).is_err() {
             *slot = Some(sh.load(sh.open_main()?)?);
@@ -1545,8 +1814,9 @@ impl<V: Vfs> LogBackend<V> {
         let r = Recovered {
             purge_id: Some(purge_id),
             generation,
+            head: Some(p.head),
         };
-        let renamed = pending_ix.map(|p| RenamedRewrite {
+        let renamed = Some(RenamedRewrite {
             purge_id,
             store_uuid: p.store_uuid,
             genesis: p.genesis,
@@ -1560,16 +1830,18 @@ impl<V: Vfs> LogBackend<V> {
         if let Err(e) = sh.vfs.sync_dir(&sh.dir) {
             return Err(interrupted(r, renamed, false, e.into()));
         }
-        self.note_recovered(r);
-        if let Some(n) = renamed {
-            *self.adopted.lock().unwrap_or_else(PoisonError::into_inner) = Some(n);
-        }
         let mut l = sh.open_main().and_then(|f| sh.load(f)).map_err(|e| interrupted(r, renamed, true, e))?;
         // The file read back is the one renamed, or the rename is
-        // contradicted (an invariant fault, never a success).
+        // contradicted (an invariant fault, never a success). Record the
+        // recovery only after that check: a contradicted rename must not
+        // stay on the handle for a later session to report as finished.
         let read_back = hash_copy(&*l.file, None).map_err(|e| interrupted(r, renamed, true, e.into()))?;
         if renamed.is_none_or(|n| !is_renamed(&l.index, &n)) || read_back != image {
             return Err(interrupted(r, renamed, true, corrupt("the reopened file is not the renamed rewrite")));
+        }
+        self.note_recovered(r);
+        if let Some(n) = renamed {
+            *self.adopted.lock().unwrap_or_else(PoisonError::into_inner) = Some(n);
         }
         match sh.write_vidx(&l.index) {
             Ok(tail) => l.vidx = Some(tail),
@@ -1593,6 +1865,7 @@ impl<V: Vfs> LogBackend<V> {
     /// this handle has not synced it itself (a repairing handle always does
     /// this), so nothing is decided on bytes a crash may still take back.
     fn locked_base(&self, maintenance: bool, durable: bool) -> Result<(Arc<V::File>, Arc<Index>)> {
+        self.check_held()?;
         // A kept Git candidate stops a controlled writer's ordinary
         // transactions too; the purge's own maintenance continues it.
         if !self.repair && (self.shared.exists(PENDING)? || (!maintenance && self.shared.exists(PENDING_GIT)?)) {
@@ -1638,6 +1911,7 @@ impl<V: Vfs> LogBackend<V> {
             budget,
             spent: 0,
             maintenance,
+            serial: super::next_origin(),
             #[cfg(feature = "fault-injection")]
             locked_at: None,
         }
@@ -1710,6 +1984,7 @@ impl<V: Vfs> LogBackend<V> {
     }
 
     fn rewrite_now(&self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: Option<&mut dyn FnMut() -> Result<()>>) -> Result<RewriteReport> {
+        self.wrote_candidate.store(false, Ordering::Relaxed);
         let p = self.prepare_rewrite(plan, walker, gate.is_some())?;
         let RewritePurpose::Purge { purge_id } = plan.purpose else {
             return self.publish_rewrite(&p, &mut |_| {}, gate);
@@ -1738,7 +2013,12 @@ impl<V: Vfs> LogBackend<V> {
                     head: p.head,
                     local_hash: p.local_hash,
                 };
-                Err(interrupted(Recovered { purge_id: Some(purge_id), generation }, Some(evidence), synced, e))
+                Err(interrupted(
+                    Recovered { purge_id: Some(purge_id), generation, head: Some(p.head) },
+                    Some(evidence),
+                    synced,
+                    e,
+                ))
             }
             other => other,
         }
@@ -1769,9 +2049,14 @@ impl<V: Vfs> LogBackend<V> {
         };
         check_rewrite_plan(plan, &identity, &ix.head, &ix.local, &ix.local_hash, &closure)?;
         let purge = matches!(plan.purpose, RewritePurpose::Purge { .. });
-        super::check_mark_table(&sh.cfg, &plan.purpose)?;
-        if purge && !gated && super::purge_bound(&snap)? {
-            return Err(git_resume_required());
+        if purge {
+            check_disk_mark_table(sh, &file, &ix)?;
+            if !gated && super::purge_bound(&snap, false)? {
+                return Err(git_resume_required());
+            }
+        }
+        if sh.exists(PENDING_GIT)? {
+            return Err(candidate_kept());
         }
         let mut keep = closure;
         let (new_txn, new_local, new_local_hash, new_local_bytes) = if purge {
@@ -1788,6 +2073,9 @@ impl<V: Vfs> LogBackend<V> {
             (ix.txn + 1, l, h, Some(b))
         } else {
             keep.insert(ix.local_hash);
+            if let Some(proven) = proven_purge_mark(sh, &file, &ix)? {
+                keep.insert(proven.publish_local);
+            }
             (ix.txn, (*ix.local).clone(), ix.local_hash, None)
         };
         let new_head = Head { txn: new_txn, ..ix.head };
@@ -1827,11 +2115,7 @@ impl<V: Vfs> LogBackend<V> {
         // drift, or evidence that did not match) is never written over: only
         // the Git resume's judgement adopts or removes it.
         let name = if gated { PENDING_GIT } else { PENDING };
-        if gated {
-            if sh.exists(PENDING_GIT)? {
-                return Err(candidate_kept());
-            }
-        } else {
+        if !gated {
             sh.remove_if_exists(PENDING)?;
         }
         let pending = sh.path(name);
@@ -1842,20 +2126,13 @@ impl<V: Vfs> LogBackend<V> {
             local_bytes: new_local_bytes.as_deref(),
         };
         let written = self.write_pending(&pending, &file, &ix, &keep, &target, &kv, &log);
-        // A purge's file is hashed as written: the file read back after its
-        // rename must match this image.
-        let written = written.and_then(|v| {
-            if !purge {
-                return Ok((v, None));
-            }
-            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
-            Ok((v, Some(hash_copy(&f, None)?)))
-        });
-        let ((end, kept), image) = match written {
+        let WrittenPending { end, kept, image } = match written {
             Ok(v) => v,
             Err(e) => {
-                let _ = sh.vfs.remove(&pending);
-                let _ = sh.vfs.sync_dir(&sh.dir);
+                if !gated || !matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::AlreadyExists) {
+                    let _ = sh.vfs.remove(&pending);
+                    let _ = sh.vfs.sync_dir(&sh.dir);
+                }
                 return Err(e);
             }
         };
@@ -1889,32 +2166,54 @@ impl<V: Vfs> LogBackend<V> {
             let _ = sh.vfs.remove(&pending);
             return Err(Error::Stale);
         }
-        if let Some(image) = p.image {
-            let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
-            if hash_copy(&f, None)? != image {
-                return Err(corrupt("the rewrite on disk is not the one written"));
-            }
-        }
-        // The old generation's index must not outlive a purge: remove it
-        // (and any temporary) before the new file is published.
-        let removed = sh.remove_existing(VIDX).map(|there| {
-            if there {
-                step(Published::IndexRemoved);
-            }
-        });
-        if let Err(e) = removed.and_then(|()| sh.remove_if_exists(VIDX_TMP)) {
+        // Another opener may hold a lock of its own beside this session's
+        // ([`Self::check_held`]): nothing is published then.
+        if let Err(e) = self.check_held() {
             if !p.git {
                 let _ = sh.vfs.remove(&pending);
+            } else {
+                self.wrote_candidate.store(true, Ordering::Relaxed);
             }
             return Err(e);
         }
-        // Check the Git source last, immediately before the rename.
-        if let Some(gate) = gate {
-            gate()?;
+        // The old generation's index must not outlive a purge: remove it
+        // (and any temporary) before the new file is published.
+        if let Err(e) = sh.clear_rewrite_index(step, p.image.is_some()) {
+            if !p.git {
+                let _ = sh.vfs.remove(&pending);
+            } else {
+                // The Git candidate was synced and is left in place.
+                self.wrote_candidate.store(true, Ordering::Relaxed);
+            }
+            return Err(e);
+        }
+        // Check the Git source before the final image check and rename.
+        // The candidate is already written and synced; a refusal keeps it.
+        if let Some(gate) = gate
+            && let Err(e) = gate()
+        {
+            self.wrote_candidate.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
+        // Final check immediately before rename so an external replacement
+        // during index removal or `gate` cannot overwrite `.vlog`.
+        if let Some(image) = p.image {
+            let checked = (|| {
+                let f = sh.vfs.open(&pending, OpenMode::ReadOnly)?;
+                if f.len()? != image.0 || hash_copy(&f, None)? != image {
+                    return Err(corrupt("the rewrite on disk is not the one written"));
+                }
+                Ok(())
+            })();
+            if let Err(e) = checked {
+                self.wrote_candidate.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
         }
         *g = None;
         step(Published::RenameTried);
         if let Err(e) = sh.vfs.rename(&pending, &sh.path(VLOG)) {
+            self.wrote_candidate.store(true, Ordering::Relaxed);
             *g = Some(sh.load(sh.open_main()?)?);
             return Err(e.into());
         }
@@ -1969,11 +2268,12 @@ impl<V: Vfs> LogBackend<V> {
             objects_dropped: p.dropped,
             bytes_before: p.bytes_before,
             bytes_after: p.end,
+            head: new_ix.head,
         })
     }
 
-    /// Writes the pending file and syncs it. Returns its committed length
-    /// and the number of objects copied.
+    /// Writes the pending file and syncs it. Returns its committed length,
+    /// the number of objects copied, and for a purge the written image hash.
     #[allow(clippy::too_many_arguments)]
     fn write_pending(
         &self,
@@ -1984,7 +2284,7 @@ impl<V: Vfs> LogBackend<V> {
         target: &NewFile<'_>,
         kv: &KvTables,
         log: &[StepRecord],
-    ) -> Result<(u64, u64)> {
+    ) -> Result<WrittenPending> {
         let sh = &self.shared;
         let f = sh.vfs.open(path, OpenMode::CreateNew)?;
         let mut w = FrameWriter {
@@ -2046,8 +2346,25 @@ impl<V: Vfs> LogBackend<V> {
         };
         f.write_at(&slot_bytes(&sb), slot_offset(target.txn))?;
         f.sync().map_err(pending_sync_failed)?;
-        Ok((end, kept))
+        // Keep the expected image on the handle that wrote it. A later
+        // path open is only a comparison, never the source of that proof.
+        let image = if target.local_bytes.is_some() {
+            let image = hash_copy(&f, None)?;
+            if image.0 != end {
+                return Err(corrupt("the newly written purge has bytes outside its committed log"));
+            }
+            Some(image)
+        } else {
+            None
+        };
+        Ok(WrittenPending { end, kept, image })
     }
+}
+
+struct WrittenPending {
+    end: u64,
+    kept: u64,
+    image: Option<(u64, Hash)>,
 }
 
 /// What publishing a prepared rewrite got done, as it happens.
@@ -2215,10 +2532,11 @@ impl<V: Vfs> Backend for LogBackend<V> {
                 });
             }
         }
-        let m = LogMaint { be: &*self };
+        let m = LogMaint { be: &*self, session_recovered: std::cell::Cell::new(None) };
+        m.be.check_held()?;
         // A controlled handle never finishes or removes a pending file;
         // explicit resume owns that recovery.
-        if !m.be.repair && m.be.shared.exists(PENDING)? {
+        if !m.be.repair && m.be.has_unhandled_pending()? {
             return Err(needs_recovery());
         }
         {
@@ -2235,6 +2553,9 @@ impl<V: Vfs> Backend for LogBackend<V> {
                     Some(r) => interrupted(r, m.be.adopted(), true, e),
                     None => e,
                 });
+            }
+            if let Some(r) = adopted {
+                m.session_recovered.set(Some(r));
             }
         }
         Ok(Box::new(m))
@@ -2279,6 +2600,9 @@ impl<V: Vfs> Drop for LogBackend<V> {
 
 struct LogMaint<'a, V: Vfs> {
     be: &'a LogBackend<V>,
+    /// A purge rewrite this session renamed and read back. Not an earlier
+    /// recovery stored on the handle.
+    session_recovered: std::cell::Cell<Option<Recovered>>,
 }
 
 impl<V: Vfs> Drop for LogMaint<'_, V> {
@@ -2301,13 +2625,25 @@ impl<V: Vfs> Maintenance for LogMaint<'_, V> {
         self.be.rewrite_now(plan, walker, None)
     }
 
-    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut dyn FnMut() -> Result<()>) -> Result<RewriteReport> {
-        self.be.rewrite_now(plan, walker, Some(gate))
+    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut super::BoundGate<'_>) -> Result<RewriteReport> {
+        self.be.rewrite_now(plan, walker, Some(&mut || gate.check()))
     }
 
-    fn adopt_bound_pending(&mut self, gate: &mut dyn FnMut() -> Result<()>) -> Result<Option<Recovered>> {
+    fn rewrite_kept_candidate(&self) -> bool {
+        self.be.wrote_candidate.load(Ordering::Relaxed)
+    }
+
+    fn last_recovered(&self) -> Option<Recovered> {
+        self.session_recovered.get()
+    }
+
+    fn adopt_bound_pending(&mut self, gate: &mut super::BoundGate<'_>) -> Result<Option<Recovered>> {
         let mut g = self.be.live();
-        self.be.resolve_pending_as(&mut g, PENDING_GIT, Some(gate))
+        let out = self.be.resolve_pending_as(&mut g, PENDING_GIT, Some(&mut || gate.check()))?;
+        if let Some(r) = out.filter(|r| r.purge_id.is_some()) {
+            self.session_recovered.set(Some(r));
+        }
+        Ok(out)
     }
 
     fn candidate_kept(&self) -> Result<bool> {
@@ -2459,10 +2795,13 @@ impl<V: Vfs> LockedStore<V> {
             name: name.to_owned(),
             cfg,
             candidate: false,
+            open: super::next_origin(),
+            committed: super::Committed::default(),
         });
         if !shared.exists(VLOG)? {
             return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
         }
+        shared.tighten_files()?;
         let open_lock = shared.vfs.open(&shared.path(OPEN), OpenMode::Create)?;
         if !open_lock.try_lock()? {
             return Err(Error::Busy {
@@ -2484,8 +2823,9 @@ impl<V: Vfs> LockedStore<V> {
             adopted: Mutex::new(None),
             expect: None,
             git_resume: false,
+            wrote_candidate: AtomicBool::new(false),
         };
-        match Self::settle(&be) {
+        match be.check_held().and_then(|()| Self::settle(&be)) {
             Ok(physical) => Ok(LockedStore {
                 be,
                 physical,
@@ -2564,6 +2904,9 @@ impl<V: Vfs> LockedStore<V> {
     /// it is (it is kept); [`Error::Invalid`] once the view is closed.
     pub fn pending(&self) -> Result<PendingFile> {
         let sh = &self.be.shared;
+        if sh.exists(PENDING_GIT)? {
+            return Err(candidate_kept());
+        }
         let pf = match sh.vfs.open(&sh.path(PENDING), OpenMode::ReadOnly) {
             Ok(f) => Arc::new(f),
             Err(e) if not_found(&e) => return Ok(PendingFile::None),
@@ -2571,8 +2914,17 @@ impl<V: Vfs> LockedStore<V> {
         };
         let g = self.be.live();
         let cur = g.as_ref().ok_or_else(closed)?;
-        match sh.load(pf) {
-            Ok(p) => Ok(judge_pending(&cur.index, &p.index, sh.hasher())),
+        match sh.load_as(pf.clone(), false) {
+            Ok(p) => {
+                let kind = judge_pending(&cur.index, &p.index, sh.hasher());
+                if pf.len()? != p.index.log_len {
+                    return match kind {
+                        PendingFile::Purge { .. } => Err(corrupt("the pending purge has bytes outside its committed log")),
+                        _ => Ok(PendingFile::Unreadable),
+                    };
+                }
+                Ok(kind)
+            }
             Err(e) if undecided(&e) => Err(e),
             Err(_) => Ok(PendingFile::Unreadable),
         }
@@ -2780,6 +3132,7 @@ impl<V: Vfs> LockedStore<V> {
         if matches!(self.pending()?, PendingFile::Purge { .. }) {
             return Err(Error::PurgePending);
         }
+        self.be.check_held()?;
         let main = sh.path(VLOG);
         let (_, now) = hash_copy(&sh.vfs.open(&main, OpenMode::ReadOnly)?, None)?;
         if now != self.physical.file_hash {
@@ -3058,6 +3411,14 @@ impl<V: Vfs> BackendRead for LogSnap<V> {
     fn file_identity(&self) -> Option<super::FileIdentity> {
         Some(super::FileIdentity { identity: identity_of(&self.ix), source: self.ix.source })
     }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        Some(super::ViewOrigin {
+            open: self.shared.open,
+            txn: None,
+            committed_by: self.shared.committed.by((self.ix.generation, self.ix.txn)),
+        })
+    }
 }
 
 impl<V: Vfs> BackendSnap for LogSnap<V> {}
@@ -3160,6 +3521,8 @@ fn open_snapshot_as<V: Vfs>(
         name: name.to_owned(),
         cfg,
         candidate: false,
+        open: super::next_origin(),
+        committed: super::Committed::default(),
     });
     let io_err = |e: io::Error| OpenSnap::Io(Error::Io(e));
     if !shared.exists(VLOG).map_err(OpenSnap::Io)? {
@@ -3208,6 +3571,11 @@ impl<V: Vfs> StoreSnapshot<V> {
     #[must_use]
     pub fn genesis(&self) -> Hash {
         self.snap.ix.genesis
+    }
+
+    /// The directory and the name of the store this view reads.
+    pub(crate) fn location(&self) -> (&Path, &str) {
+        (&self.snap.shared.dir, &self.snap.shared.name)
     }
 
     fn view(&self) -> LogSnap<V> {
@@ -3262,6 +3630,10 @@ impl<V: Vfs> BackendRead for StoreSnapshot<V> {
 
     fn file_identity(&self) -> Option<super::FileIdentity> {
         self.snap.file_identity()
+    }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        self.snap.origin()
     }
 }
 
@@ -3485,7 +3857,9 @@ pub(crate) fn candidate_kept() -> Error {
 /// to a Git plan and an open, a writer's start, a maintenance session, a
 /// rewrite, or a resume without its Git plan reached its rename or its
 /// pending file. Nothing was written or removed; run the Git resume
-/// (`trash::purge_resume_git_os`).
+/// (`trash::purge_resume_git_os`), or, when its source can never check
+/// out again, the owner's release of the Git promise
+/// (`trash::purge_release_git_os`).
 #[must_use]
 pub fn is_git_resume_required(e: &Error) -> bool {
     matches!(e, Error::Invalid { what } if what == GIT_RESUME_REQUIRED)
@@ -3503,6 +3877,13 @@ pub(crate) fn open_controlled_writer_on<V: Vfs>(vfs: V, at: &super::StorePath<'_
     LogBackend::open_existing(vfs, at.dir, at.name, crate::replay::engine_config(at.store_uuid, at.genesis))
 }
 
+/// A controlled Git apply may see a kept candidate. After locking it
+/// either resumes the bound purge or refuses before starting another P1.
+#[cfg(feature = "admin")]
+pub(crate) fn open_git_apply_writer_on<V: Vfs>(vfs: V, at: &super::StorePath<'_>) -> Result<LogBackend<V>> {
+    LogBackend::open_existing_as(vfs, at.dir, at.name, crate::replay::engine_config(at.store_uuid, at.genesis), true)
+}
+
 impl OsSnapshot {
     /// Id, generation, and transaction of the view.
     #[must_use]
@@ -3514,6 +3895,11 @@ impl OsSnapshot {
     #[must_use]
     pub fn genesis(&self) -> Hash {
         self.0.genesis()
+    }
+
+    /// The directory and the name of the store this view reads.
+    pub(crate) fn location(&self) -> (&Path, &str) {
+        self.0.location()
     }
 }
 
@@ -3560,6 +3946,10 @@ impl BackendRead for OsSnapshot {
 
     fn file_identity(&self) -> Option<super::FileIdentity> {
         self.0.file_identity()
+    }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        self.0.origin()
     }
 }
 
@@ -3679,6 +4069,8 @@ struct LogTxn<'a, V: Vfs> {
     budget: SpaceBudget,
     spent: u64,
     maintenance: bool,
+    /// This transaction ([`super::ViewOrigin::txn`]).
+    serial: u64,
     /// When [`LogBackend::begin_planned`] took the writer lock (the commit
     /// probe's in-lock phase).
     #[cfg(feature = "fault-injection")]
@@ -3953,6 +4345,15 @@ impl<V: Vfs> BackendRead for LogTxn<'_, V> {
     fn store_uuid(&self) -> Option<[u8; 16]> {
         Some(self.base.store_uuid)
     }
+
+    fn origin(&self) -> Option<super::ViewOrigin> {
+        let sh = &self.be.shared;
+        Some(super::ViewOrigin {
+            open: sh.open,
+            txn: Some(self.serial),
+            committed_by: sh.committed.by((self.base.generation, self.base.txn)),
+        })
+    }
 }
 
 impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
@@ -4025,6 +4426,14 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
         self.objects
             .iter()
             .filter(|(_, o)| o.repr == Repr::Masked)
+            .map(|(h, _)| *h)
+            .collect()
+    }
+
+    fn masked_in_file(&self) -> Vec<Hash> {
+        self.objects
+            .iter()
+            .filter(|(h, o)| o.repr == Repr::Masked && self.base.objects.get(*h).is_some_and(|l| l.repr == Repr::Full))
             .map(|(h, _)| *h)
             .collect()
     }
@@ -4258,6 +4667,16 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
             local_hash,
             digest,
         };
+        // Under the writer lock, nothing written yet: the lock files and the
+        // log are still the files at their names. Another opener's lock
+        // beside this one, or a rewrite renamed over the log meanwhile,
+        // would take this commit's bytes away once acknowledged.
+        be.check_held()?;
+        if !sh.vfs.still_names(&sh.path(VLOG), &*self.file)? {
+            return Err(Error::Busy {
+                what: "the store file was replaced under this transaction; reopen the store",
+            });
+        }
         #[cfg(feature = "fault-injection")]
         let write_started = std::time::Instant::now();
         write_all(&*self.file, &buf, start)?;
@@ -4265,6 +4684,7 @@ impl<V: Vfs> BackendTxn for LogTxn<'_, V> {
         let uncertain = |_| Error::CommitUncertain { id: Box::new(id) };
         self.file.write_at(&slot_bytes(&sb), slot_offset(txn)).map_err(uncertain)?;
         self.file.sync().map_err(uncertain)?;
+        sh.committed.note((ix.generation, txn), self.serial);
         #[cfg(feature = "fault-injection")]
         LAST_COMMIT.with(|c| {
             c.set(Some(CommitProbe {

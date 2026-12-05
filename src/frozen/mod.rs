@@ -40,6 +40,10 @@ pub mod handoff;
 /// Real directory for the device pack state: synced files, rename, update lock.
 #[cfg(feature = "build")]
 pub mod install;
+/// Offline check of a formal pack against trust material the caller got
+/// apart from the pack: the facade of `cretula-verify pack`.
+#[cfg(feature = "build")]
+pub mod offline;
 
 /// Compiled byte automaton.
 pub use automaton::Automaton;

@@ -44,15 +44,15 @@
 
 ## 目前狀態
 
-版本 0.1.0，開發中。1.0 之前，位元組格式與公開 API 在版本之間可能變動。請不要用在無法重新產生的資料上。
+版本 0.2.0，開發中。1.0 之前，位元組格式與公開 API 在版本之間可能變動。請不要用在無法重新產生的資料上。
 
-本 crate 另附一支小工具 `cretula-verify`，離線檢查單一成員檔、證明、切片或重算容器。它不開資料庫、不呼叫 Git、不連網路。驗證整個凍結包（`cretula-verify pack`）目前還不能用。
+本 crate 另附一支小工具 `cretula-verify`，離線檢查單一成員檔、證明、切片或重算容器。它不開資料庫、不呼叫 Git、不連網路。`cretula-verify pack` 已能離線檢查正式資料包；信任材料與最低錨要另外取得。
 
 ## 快速開始
 
 ```toml
 [dependencies]
-cretula = "0.1"
+cretula = "0.2"
 ```
 
 建一張表、取得它的根、證明其中一筆紀錄，再只憑這個根檢查證明：
@@ -145,7 +145,7 @@ cargo install cretula
 cretula-verify
 ```
 
-不帶參數執行會印出用法。數學與信任都通過時結束碼是 `0`；數學或外層格式不通過是 `2`；數學通過但信任不通過是 `3`；用法錯誤是 `4`。
+不帶參數執行會印出用法。數學與信任都通過時結束碼是 `0`；數學或外層格式不通過是 `2`；數學通過但信任不通過是 `3`；用法錯誤是 `4`；版本或演算法不支援是 `5`。`member`、`proof`、`slice` 不驗任何簽章：它們的信任那一行（`trust claim-consistent`、`signature unchecked`）只表示你給的旗標跟重建出來的根一致。只有 `pack` 和 `file` 會驗簽章。
 
 ## 運作方式
 
@@ -183,7 +183,7 @@ cretula-verify
   <img src="https://raw.githubusercontent.com/cretula/cretula/main/docs/assets/commit.svg" alt="一次提交的六個步驟，第二次 sync 是提交點" width="100%">
 </p>
 
-持久後端是只追加的日誌，加上兩個超級區塊槽位。已提交的位元組不會再被改寫。一次提交用一次寫入追加所有資料框、sync、寫入一個槽位、再 sync；第二次 sync 就是提交點。斷電之後，通過所有檢查的最新槽位勝出，所以資料庫開起來不是前一個狀態，就是新的狀態。日誌旁邊的索引檔只是快取：刪掉它，重放日誌會得到相同的內容。
+持久後端是只追加的日誌，加上兩個超級區塊槽位。已提交的位元組不會再被改寫。一次提交用一次寫入追加所有資料框、sync、寫入一個槽位、再 sync；第二次 sync 就是提交點。斷電之後，通過所有檢查的最新槽位勝出，所以資料庫開起來不是前一個狀態，就是新的狀態；前提是儲存裝置符合[安全事實](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md)列出的平台條件。日誌旁邊的索引檔只是快取：刪掉它，重放日誌會得到相同的內容。
 
 ### 查詢
 
@@ -221,7 +221,7 @@ text ~ "clay seal" as of time 2026-11-30T00:00:00Z
 
 ```toml
 [dependencies]
-cretula = { version = "0.1", default-features = false, features = ["agent"] }
+cretula = { version = "0.2", default-features = false, features = ["agent"] }
 ```
 
 ## 建置
@@ -237,7 +237,7 @@ cargo build --release
 | 平台 | 讀取、證明、凍結包 | 寫入資料庫 | 持續整合 |
 | --- | --- | --- | --- |
 | Linux | 可以 | 可以 | 測試與 Clippy，六組 features |
-| macOS | 可以 | 可以 | 測試與 Clippy，六組 features |
+| macOS | 可以 | 可以 | 測試與 Clippy，一組 features（`--features raw`，Intel runner） |
 | Windows | 可建置 | 不行：回傳錯誤 | 只建置測試、不執行 |
 
 讀取 Git 倉庫的部分（歷史重放、重建、某個版本的快照）會呼叫 `git` 程式，搜尋路徑上要有它。
@@ -256,7 +256,7 @@ cargo run --release --example bench_e0
 cargo run --release --features accel --example bench_e0
 ```
 
-雜湊函式是為本 crate 自己寫的，比專門的密碼學函式庫裡調校過的組合語言慢。`accel` 使用 aarch64 處理器的 SHA-256 指令，也是整個 crate 唯一用到 `unsafe` 的地方。
+雜湊函式是為本 crate 自己寫的，比專門的密碼學函式庫裡調校過的組合語言慢。`accel` 使用 aarch64 處理器的 SHA-256 指令，也是整個 crate 唯一用到 `unsafe` 的地方。持續整合的 runner 全是 x86-64，所以那裡不會跑到這條路徑；它是在持續整合以外、在 aarch64 的 Mac 上測試（`--features raw,accel`）。
 
 ## 測試
 
@@ -275,7 +275,7 @@ cargo clippy --release --all-targets -- -D warnings
 cargo clippy --release --all-targets --features raw -- -D warnings
 ```
 
-單純的 `cargo test --release` 會略過需要 `raw` 的測試目標；`cargo test --release --features raw` 會跑它們。持續整合另外在 Linux、macOS、Windows 上建置 `--no-default-features --features raw`、`--features raw,install`、`--features raw,accel`、`--features raw,accel,fault-injection`。
+單純的 `cargo test --release` 會略過需要 `raw` 的測試目標；`cargo test --release --features raw` 會跑它們。持續整合另外在 Linux、Windows 上建置 `--no-default-features --features raw`、`--features raw,install`、`--features raw,accel`、`--features raw,accel,fault-injection`。
 
 部分測試需要搜尋路徑上有 Git。設 `CRETULA_SKIP_GIT_TESTS=1` 可以略過。
 
@@ -292,16 +292,11 @@ cargo test --release --doc
 
 ## 適用範圍
 
-cretula 是給單一寫入者、單一機器用的函式庫。它適合這樣的資料：公開整理、逐步審查，再發到裝置上，或交給不該被要求信任來源的人。每一次修改都有歸屬，每一個版本都留著，任何一筆紀錄都能對著簽過的根被證明。
+cretula 是給單一寫入者、單一機器用的函式庫。它不是加密資料庫，也不是通用資料庫。
 
-它不是通用資料庫。下面這些需求，別的專案做得很好：
-
-| 如果你需要 | 可以看 |
-| --- | --- |
-| SQL、join 和分支，以伺服器提供 | [Dolt](https://github.com/dolthub/dolt) |
-| 不可竄改的帳本加上用戶端驗證，以伺服器提供 | [immudb](https://github.com/codenotary/immudb) |
-| 小巧、檔案格式穩定的 Rust 嵌入式鍵值儲存 | [redb](https://github.com/cberner/redb) |
-| 文件與圖資料的 Git 式協作 | [TerminusDB](https://github.com/terminusdb/terminusdb) |
+- **離線簽章資料包。** 整理好的資料可以發到裝置上，或交給不該被要求信任發送者的人。資料包有簽章，裝置上可以離線檢查，而且在那裡只能讀。歷史留著每一個版本，一筆紀錄可以對著簽過的根被證明。`cretula-verify pack` 做這個離線檢查。信任材料與最低錨要跟資料包分開取得。若它們和資料包來自同一處，通過只表示資料包跟那一處自己說的一致。
+- **給 AI agent 用的建置沒有寫入入口。** 用 `agent` 功能建出來的程式可以預覽和判斷一項變更，但沒有寫入入口：入口由編譯器拿掉，另有一個獨立的 crate 從外部檢查。這是那個建置的性質；它擋不住能直接寫庫檔的程序，那要靠檔案權限。
+- **可抹除的稽核紀錄。** 每個欄位用自己的 nonce 對值做承諾。值被抹除後承諾還在，紀錄雜湊和上面所有的根都不變。表名、紀錄的 id 和欄位名稱都抹不掉，所以這三樣都不能放個資。抹除只比對完整的值：藏在較長字串裡、或換了一種編碼存的值找不到。庫檔裡的舊位元組要等抹除的整檔重寫完成才會消失，而且重寫不會清掉磁碟上的舊區塊。備份、Git 歷史和其他複本由使用者負責。留下的承諾算不算已經匿名，是法律判斷，這個函式庫不替任何人做這個判斷。
 
 cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 Windows 上寫入資料庫、穩定的格式，以及第三方稽核。
 
@@ -311,7 +306,22 @@ cretula 目前沒有的：多個寫入者、複寫、網路協定、join、在 W
 
 簽章程式只做驗證：引擎裡沒有簽章函式，也沒有私鑰。Ed25519 採用不乘餘因子的等式（RFC 8032 兩個等式裡較嚴格的那一個），並拒絕小階點。RSA 只接受一種形式（4096 位元模數、指數 65537、SHA-512、PKCS #1 v1.5），而且是比對整個編碼區塊，不做解析。兩者都不是常數時間，它們的輸入全部是公開的。
 
-回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。
+資料檔沒有加密。請搭配磁碟加密（disk encryption），見 [磁碟加密](https://github.com/cretula/cretula/blob/main/docs/security/DISK_ENCRYPTION.md)。
+
+在 Unix 上，新建的檔案是模式 0600，umask 只會再拿掉一些位元。以寫入模式開啟資料庫時，會收緊既有的日誌、索引，以及中斷的重寫留在旁邊的檔：拿掉群組與其他人的權限位元，所以模式 0644 會變成 0600。其中任何一個是符號連結或不是一般檔，或改不了模式（例如檔案屬於別的帳號），就拒絕以寫入模式開啟。唯讀開啟不會改模式。
+
+回報安全問題請看 [SECURITY.md](https://github.com/cretula/cretula/blob/main/SECURITY.md)。`docs/security/` 下的其他文件：[密碼學清單](https://github.com/cretula/cretula/blob/main/docs/security/CRYPTO.md)、[機器可讀清單](https://github.com/cretula/cretula/blob/main/docs/security/crypto_assets.txt)、[金鑰管理](https://github.com/cretula/cretula/blob/main/docs/security/KEY_MANAGEMENT.md)、[公開說法檢查表](https://github.com/cretula/cretula/blob/main/docs/security/CLAIMS_CHECKLIST.md)、[軟體物料清單](https://github.com/cretula/cretula/blob/main/docs/security/sbom.md)、[SBOM 綱要驗證](https://github.com/cretula/cretula/blob/main/docs/security/SBOM_VALIDATION.md)、[安全事實](https://github.com/cretula/cretula/blob/main/docs/security/FACTS.md)、[威脅模型](https://github.com/cretula/cretula/blob/main/docs/security/THREAT_MODEL.md)、[安全與合規進度](https://github.com/cretula/cretula/blob/main/docs/security/STATUS.md)。
+
+## 核對發版（Verifying releases）
+
+從 0.2.0 起，發版在公開之前會先簽章。簽章蓋住的是 GitHub Actions 從發版那筆提交建出來的清單：`.crate`、軟體物料清單，以及 crate 裡每個檔的雜湊。檢查步驟在 [VERIFYING.md](https://github.com/cretula/cretula/blob/main/VERIFYING.md)。
+
+第一次核對是首次信任：你信任的是當時拿到的鑰確實是對的。之後靠金鑰連續性：留著已經核對過的那個發版的 `allowed_signers`，用它核對下一個發版。若新的發版改了 `allowed_signers`，還必須附上由上一份檔裡的鑰對新檔做的簽章。指紋取自先前信任過的發版，或這個儲存庫與其 GitHub 帳號以外的管道，不要取自正在核對的這一版。本專案目前沒有公布這樣的管道。
+
+發版公鑰指紋（兩把任一把都可以簽發版；兩把都列在 `release-signatures/allowed_signers`）：
+
+- `cretula-release-1`：`SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY`（RSA 4096）
+- `cretula-release-2`：`SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8`（RSA 4096）
 
 ## 授權
 

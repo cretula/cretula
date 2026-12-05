@@ -21,11 +21,22 @@
 //! Who counts is the structural stand-in this module can see without a store:
 //! a readable claim whose session is not in `_reverts`. Signature, seal, and
 //! supersede judgements stay with the grade owner; this file does not invent
-//! a second condition language. A batch that lists claims, and any control
+//! a second condition language. Because no claim signature is judged, a
+//! container with any `_claims` row is [`Verdict::Insufficient`]
+//! (`claims unsigned`), whatever its columns: an exact level comes only from
+//! a slice whose grade needs no claim. A batch that lists claims, and any control
 //! row that is cut or sealed, is incomplete: version 1 has no seal judge on
 //! the `frozen` feature. Writer families are the version-1 superset documented
 //! on [`crate::rules`]: touching sessions that are not reverted, plus every
 //! adoption's `to` actor.
+//!
+//! The container has no erasure holds: those live in the replay state, not
+//! under the database root. A version an open erasure holds is read here as
+//! an ordinary row while its bytes are in the slice, where the engine treats
+//! it as unreadable, so the result can differ from the engine's (an exact
+//! level where the engine has none). A writer family of `unattributed` also
+//! counts as a named family here. Binding the container to a state with its
+//! holds is planned for 0.3.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -228,6 +239,12 @@ pub fn recompute(input: &Input<'_>) -> Result<Verdict> {
     let Some(policy) = mat.policy.as_ref() else {
         return Ok(Verdict::Insufficient("policy"));
     };
+    // No claim signature is judged here, so a claim this module would count
+    // may be one the grade owner refuses. Until it is judged, any claim row
+    // makes the grade insufficient (not only a row whose columns differ).
+    if !mat.claims.is_empty() {
+        return Ok(Verdict::Insufficient("claims unsigned"));
+    }
     let outcome = rules::grade(&target, &mat, &mat, Some(policy));
     Ok(verdict_of(outcome))
 }

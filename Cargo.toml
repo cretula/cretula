@@ -1,6 +1,6 @@
 [package]
 name = "cretula"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 license = "AGPL-3.0-only"
@@ -21,6 +21,12 @@ include = [
     "/SECURITY.md",
     "/CONTRIBUTING.md",
     "/CHANGELOG.md",
+    "/VERIFYING.md",
+    "/docs/EVALUATION.md",
+    "/docs/security/**",
+    "/docs/security/FACTS.md",
+    "/docs/security/STATUS.md",
+    "/docs/security/THREAT_MODEL.md",
 ]
 
 [lib]
@@ -262,6 +268,21 @@ path = "tests/e6b_verify.rs"
 required-features = ["raw"]
 
 [[test]]
+name = "verify_cli_pack"
+path = "tests/verify_cli_pack.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "verify_pack_binding"
+path = "tests/verify_pack_binding.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
+name = "device_rollback"
+path = "tests/device_rollback.rs"
+required-features = ["raw", "admin"]
+
+[[test]]
 name = "e6b5_state"
 path = "tests/e6b5_state.rs"
 required-features = ["raw"]
@@ -397,6 +418,11 @@ path = "tests/storage_vfs.rs"
 required-features = ["raw"]
 
 [[test]]
+name = "atk_store"
+path = "tests/atk_store.rs"
+required-features = ["raw"]
+
+[[test]]
 name = "v06_harness"
 path = "tests/v06_harness.rs"
 required-features = ["raw"]
@@ -470,3 +496,8 @@ required-features = ["raw", "admin"]
 name = "replay_reveal_regressions"
 path = "tests/replay_reveal_regressions.rs"
 required-features = ["raw", "admin"]
+
+[[test]]
+name = "robust_parsers"
+path = "tests/robust_parsers.rs"
+required-features = ["raw"]

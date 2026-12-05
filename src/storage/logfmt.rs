@@ -95,7 +95,7 @@ pub(crate) const FRAME_TARGET: usize = 1 << 20;
 /// Every transaction ends on a multiple of this.
 pub(crate) const SECTOR: u64 = 512;
 /// Largest meta frame a reader accepts before reading it.
-const MAX_META_FRAME: u32 = 256 << 20;
+pub(crate) const MAX_META_FRAME: u32 = 256 << 20;
 const READ_CHUNK: usize = 1 << 20;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
@@ -535,9 +535,19 @@ pub(crate) struct Loc {
 }
 
 /// Reads and checks the object at `loc`: header fields, hash prefix, and
-/// the full hash.
+/// the full hash. The length is checked before anything is reserved: no
+/// longer than an object of its kind may be ([`check_object`]), and a frame
+/// longer than one read chunk must end within the file.
 pub(crate) fn read_object<F: VfsFile + ?Sized>(f: &F, loc: &Loc, h: &Hash, hasher: &dyn ObjectHasher) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; HDR + loc.len as usize];
+    check_object(loc.kind, loc.repr, loc.len as usize).map_err(|_| corrupt("object frame header"))?;
+    let total = HDR + loc.len as usize;
+    if total > READ_CHUNK {
+        let len = f.len()?;
+        if loc.off.checked_add(total as u64).is_none_or(|end| end > len) {
+            return Err(corrupt("object frame is past the end"));
+        }
+    }
+    let mut buf = vec![0u8; total];
     f.read_exact_at(&mut buf, loc.off)
         .map_err(|e| eof_is_corrupt(e, "object frame is past the end"))?;
     let fh = frame_head(&buf)?;
@@ -588,6 +598,23 @@ fn step_kind(b: u8, what: &'static str) -> Result<StepKind> {
 }
 
 impl CommitRec {
+    /// The commit log records this commit adds: its steps, then (unless it
+    /// is a checkpoint) its publish record.
+    pub(crate) fn records(&self) -> Vec<StepRecord> {
+        let record = |index: usize, kind: StepKind, head: Head| StepRecord {
+            id: StepId { txn: self.txn, index: u32::try_from(index).unwrap_or(u32::MAX) },
+            kind,
+            head,
+            local_hash: self.local_hash,
+            digest: self.digest,
+        };
+        let mut out: Vec<StepRecord> = self.steps.iter().enumerate().map(|(i, (kind, head))| record(i, *kind, *head)).collect();
+        if !self.checkpoint {
+            out.push(record(self.steps.len(), StepKind::Publish, self.head));
+        }
+        out
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(COMMIT_FIXED + self.steps.len() * STEP_LEN);
         b.extend_from_slice(&self.txn.to_le_bytes());
@@ -886,25 +913,8 @@ impl Index {
             self.log.insert(self.log.len(), *record);
         }
         let c = &t.commit;
-        let mut index = 0u32;
-        for (kind, head) in &c.steps {
-            self.log.insert(self.log.len(), StepRecord {
-                id: StepId { txn: c.txn, index },
-                kind: *kind,
-                head: *head,
-                local_hash: c.local_hash,
-                digest: c.digest,
-            });
-            index += 1;
-        }
-        if !c.checkpoint {
-            self.log.insert(self.log.len(), StepRecord {
-                id: StepId { txn: c.txn, index },
-                kind: StepKind::Publish,
-                head: c.head,
-                local_hash: c.local_hash,
-                digest: c.digest,
-            });
+        for record in c.records() {
+            self.log.insert(self.log.len(), record);
         }
         self.head = c.head;
         self.txn = c.txn;
@@ -990,11 +1000,19 @@ impl<F: VfsFile + ?Sized> Chunks<'_, F> {
 pub(crate) fn parse<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check) -> ParseOut {
     let mut out = ParseOut::default();
     if to > base.log_len
-        && let Err(e) = parse_into(f, hasher, base, to, check, &mut out)
+        && let Err(e) = parse_into(f, hasher, base, to, check, false, &mut out)
     {
         out.err = Some(e);
     }
     out
+}
+
+/// The first committed transaction's checkpoint, read without the sidecar.
+pub(crate) fn first_checkpoint<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, to: u64) -> Result<Option<ParsedTxn>> {
+    let base = Index { log_len: LOG_START, ..Index::default() };
+    let mut out = ParseOut::default();
+    parse_into(f, hasher, &base, to, Check::Hashes, true, &mut out)?;
+    Ok(out.txns.pop().filter(|t| t.commit.checkpoint))
 }
 
 #[derive(Default)]
@@ -1006,7 +1024,7 @@ struct Pending {
     log: Vec<StepRecord>,
 }
 
-fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check, out: &mut ParseOut) -> Result<()> {
+fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Index, to: u64, check: Check, first_only: bool, out: &mut ParseOut) -> Result<()> {
     let mut rd = Chunks {
         f,
         to,
@@ -1142,6 +1160,9 @@ fn parse_into<F: VfsFile + ?Sized>(f: &F, hasher: &dyn ObjectHasher, base: &Inde
                         log: done.log,
                         local,
                     });
+                    if first_only {
+                        return Ok(());
+                    }
                     t.start = end;
                 }
                 _ => return Err(corrupt("frame type")),
@@ -1181,7 +1202,14 @@ pub(crate) fn check_tail<F: VfsFile + ?Sized>(f: &F, c: &Superblock) -> Result<b
     if rec.first_frame < LOG_START || rec.first_frame > c.head_frame {
         return Ok(false);
     }
-    let mut crcs = Vec::with_capacity(rec.frames as usize);
+    // Every frame takes at least a header, so a count the bytes before the
+    // commit frame cannot hold is damage, found before it sizes anything.
+    if u64::from(rec.frames) > (c.head_frame - rec.first_frame) / HDR as u64 {
+        return Ok(false);
+    }
+    // Grown as frames are read: the span above follows the file's apparent
+    // length, which a sparse file makes large without the bytes to back it.
+    let mut crcs = Vec::new();
     let mut rd = Chunks {
         f,
         to: c.head_frame,
@@ -1384,6 +1412,15 @@ fn read_loc(r: &mut Rd<'_>) -> Result<(Hash, Loc)> {
     Ok((h, Loc { off, len, kind, repr }))
 }
 
+/// Whether the `.vidx` entry `loc` names a frame inside the log before
+/// `end` that is no longer than an object of its kind may be: an entry
+/// stands for bytes of the log, and a read reserves its length.
+fn loc_within(loc: &Loc, end: u64) -> bool {
+    loc.off >= LOG_START
+        && loc.off.checked_add(HDR as u64 + u64::from(loc.len)).is_some_and(|e| e <= end)
+        && check_object(loc.kind, loc.repr, loc.len as usize).is_ok()
+}
+
 /// The record that appends transaction `t` after bytes ending in `prev`,
 /// and the CRC it ends with.
 pub(crate) fn encode_vidx_record(t: &ParsedTxn, prev: u32) -> (Vec<u8>, u32) {
@@ -1504,6 +1541,9 @@ pub(crate) fn decode_vidx(b: &[u8], uuid: &[u8; 16], generation: u64, genesis: H
     let n = r.count()?;
     for _ in 0..n {
         let (h, loc) = read_loc(&mut r)?;
+        if !loc_within(&loc, ix.log_len) {
+            return Err(corrupt(W));
+        }
         ix.objects.insert(h, loc);
     }
     let n = r.count()?;
@@ -1529,7 +1569,7 @@ pub(crate) fn decode_vidx(b: &[u8], uuid: &[u8; 16], generation: u64, genesis: H
     };
     let mut pos = base.len();
     while let Some((t, next, crc)) = next_record(b, pos, tail.crc, tail.txn.wrapping_add(1))? {
-        if t.commit_off < ix.log_len {
+        if t.commit_off < ix.log_len || t.objects.iter().any(|(_, loc)| !loc_within(loc, t.commit_off)) {
             return Err(corrupt(W));
         }
         if t.end > max_len {

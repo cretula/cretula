@@ -18,6 +18,9 @@
 //! 0x04 ‖ cache_key             0x01
 //! ```
 //!
+//! The `0x04` rows list the signatures that verified. The engine never reads
+//! them back as verified: anyone who can write the store file can add one.
+//!
 //! Formats this module assumes until `_schema` defines them:
 //! the one `_policy` record holds `policy` = Bytes([`Policy::encode`]); an
 //! `_actors` record's id is the actor, with `keys` (list of key bytes),
@@ -659,7 +662,8 @@ impl GradeState {
 pub struct Options {
     /// Worker threads (1 to [`MAX_THREADS`]).
     pub threads: usize,
-    /// Successful checks already known (the stored cache); `None` checks
+    /// Successful checks already known (in the engine, those this process
+    /// ran; never the table's cache rows); `None` checks
     /// every signature. A key held here is taken as verified, so it is
     /// public with `raw` only (tests and fixtures); outside `raw` only the
     /// engine fills it.
@@ -1056,8 +1060,8 @@ fn verify_all(sys: &System, opts: &Options) -> (BTreeSet<Hash>, usize) {
 /// The cache keys of `jobs` that verify, and how many ran the arithmetic:
 /// a key `known` accepts is taken as verified without the arithmetic.
 /// `known` is [`Options::warm`] (filled outside `raw` only by the engine,
-/// from the store's own cache rows) or the cache of the incremental warm
-/// base; it is not a check of its own.
+/// from the checks this process ran, never from the store's cache rows) or
+/// the cache of the incremental warm base; it is not a check of its own.
 fn check_sigs(
     jobs: &[(&evidence::Sig, Vec<u8>)],
     known: &(dyn Fn(&Hash) -> bool + Sync),

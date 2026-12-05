@@ -1,0 +1,2 @@
+{"name":"cretula","vers":"0.1.0","deps":[],"cksum":"d203b65c69a2b3368dd1b15d5a7b14cfc083980a0a5830274ca802287284a0b8","features":{"default":["frozen","build","store","admin"],"frozen":[]},"yanked":false,"rust_version":"1.97"}
+{"name":"cretula","vers":"0.2.0-rc.1","deps":[],"cksum":"bfb04ef19e2836f2b3a4bfad3d39f5c014140248b4a6b3b7c2d3e4f506172839","features":{},"yanked":false,"rust_version":"1.97"}

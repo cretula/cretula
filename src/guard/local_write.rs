@@ -345,12 +345,21 @@ fn grade_levels(r: &dyn BackendRead, read: &LocalRead, step: &Materialized, time
         return Ok(Some(levels));
     }
     let head = r.head();
+    let usable = |stamp: &grade::Stamp| {
+        stamp.db_root == head.db_root && stamp.as_of_ms == head.time_ms
+            && stamp.rule_version == grade::RULE_VERSION && stamp.next_due_ms > time_ms
+            && stamp.holds_digest == read.base.held_digest
+            && read.view.trust.as_ref().map(TrustView::view_id) == Some(stamp.view_id)
+    };
     let Some(stamp) = grade::read_stamp(r)? else { return Ok(None) };
-    if stamp.db_root != head.db_root || stamp.as_of_ms != head.time_ms
-        || stamp.rule_version != grade::RULE_VERSION || stamp.next_due_ms <= time_ms
-        || stamp.holds_digest != read.base.held_digest
-        || read.view.trust.as_ref().map(TrustView::view_id) != Some(stamp.view_id)
-    {
+    if !usable(&stamp) {
+        return Ok(None);
+    }
+    // The file's stamp and rows only as checked in this process
+    // (`check_stamp`): a regrade replaces a table that differs.
+    let checked = grade::store::check_stamp(r, stamp)?;
+    let stamp = checked.stamp();
+    if !usable(stamp) {
         return Ok(None);
     }
     let mut policies = read.view.controls.iter().filter(|((t, _), _)| t == grade::POLICY_TABLE);
@@ -368,7 +377,7 @@ fn grade_levels(r: &dyn BackendRead, read: &LocalRead, step: &Materialized, time
     for row in rows {
         let Some(before) = row.before.as_ref().and_then(Version::readable) else { return Ok(None) };
         let old = before.hash()?;
-        let level = match grade::store::stored_row(r, &row.table, &row.id)? {
+        let level = match checked.row(r, &row.table, &row.id)? {
             Some(RowGrade::Graded { hash, level, .. }) if old == hash => level,
             _ => return Ok(None),
         };

@@ -2006,64 +2006,23 @@ mod formal {
     /// Largest accelerator file or profile file, in bytes.
     const FILE_MAX: usize = 1 << 20;
 
-    #[cfg(unix)]
-    const NULL_DEVICE: &str = "/dev/null";
-    #[cfg(not(unix))]
-    const NULL_DEVICE: &str = "NUL";
-
-    /// Environment variables removed before running `git`: they would point
-    /// it at another repository, object store, or configuration (the list of
-    /// `gitsrc`).
-    const REMOVED_ENV: [&str; 14] = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_EXTERNAL_DIFF",
-    ];
-
-    /// A `git` command with the settings of the engine's Git reader
-    /// (`gitsrc`): replacement objects off, no lazy fetch, no user or system
-    /// configuration, literal pathspecs, and no variable that redirects the
-    /// repository.
-    fn git_command(repo: &std::path::Path) -> std::process::Command {
-        let mut command = std::process::Command::new("git");
-        command.arg("--no-replace-objects").arg("-C").arg(repo);
-        for key in REMOVED_ENV {
-            command.env_remove(key);
-        }
-        command
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null());
-        command
-    }
-
+    /// Runs `git` from the search path on `repo` with the settings of the
+    /// engine's Git reader (`gitsrc::command_for`: no transport, no user or
+    /// system configuration, replace refs off, literal pathspecs, no
+    /// variable that redirects the repository), its time limit, and an
+    /// output limit just above the largest file read here.
     fn git_out(repo: &std::path::Path, args: &[&str], what: &'static str) -> Result<Vec<u8>> {
-        let out = git_command(repo).args(args).output().map_err(|_| Error::invalid(what))?;
-        if !out.status.success() {
-            return Err(Error::invalid(what));
+        let mut command = crate::gitsrc::command_for(std::ffi::OsStr::new("git"), repo);
+        command.args(args);
+        let limits = crate::gitsrc::Limits { timeout: crate::gitsrc::DEFAULT_TIMEOUT, max_output: FILE_MAX + (64 << 10) };
+        match crate::gitsrc::run_limited(command, what, None, limits) {
+            Ok((status, out, _)) if status.success() => Ok(out),
+            _ => Err(Error::invalid(what)),
         }
-        Ok(out.stdout)
     }
 
     /// The bytes of the regular file `path` in the tree of commit `oid`, read
-    /// with the settings of [`git_command`]; `None` when the tree has no entry
+    /// through [`git_out`]; `None` when the tree has no entry
     /// at that path.
     ///
     /// # Errors
@@ -2412,7 +2371,7 @@ mod formal {
         if j1_ci::injected(j1_ci::LandFault::FloorWriteFails) {
             return Err(Error::Io(std::io::Error::other("injected floor write failure")));
         }
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let file = crate::fsperm::create_private_file(&tmp)?;
         if let Err(e) = fill_floor(file, &tmp, path, &encode_floor(floor, line_hash)) {
             #[cfg(feature = "fault-injection")]
             let removed =
@@ -2456,7 +2415,7 @@ mod formal {
             let mut lock_name = name.to_os_string();
             lock_name.push(".lock");
             let at = floor.with_file_name(lock_name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&at) {
+            match crate::fsperm::create_private_file(&at) {
                 Ok(mut file) => {
                     let lock = FloorLock(at);
                     if let Err(e) = writeln!(file, "pid {}", std::process::id()).and_then(|()| file.sync_all()) {
@@ -2602,9 +2561,22 @@ mod formal {
     }
 
     fn read_line_raw(floor: &std::path::Path) -> Result<Option<Vec<u8>>> {
-        let path = line_path(floor)?;
+        read_beside(&line_path(floor)?)
+    }
+
+    /// The line file a commit stages before it writes the floor:
+    /// `<floor file name>.line.next`. The floor is the commit point; once it
+    /// names this file's bytes, moving the file onto the line file finishes
+    /// the commit, whoever does it.
+    fn next_line_path(floor: &std::path::Path) -> Result<std::path::PathBuf> {
+        let mut name = floor.file_name().ok_or_else(|| Error::invalid("the publish floor path has no file name"))?.to_os_string();
+        name.push(".line.next");
+        Ok(floor.with_file_name(name))
+    }
+
+    fn read_beside(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
         // The file the rename replaces is the one read.
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(Error::Tampered { what: "publish line is a symbolic link" });
         }
         match std::fs::read(path) {
@@ -2614,16 +2586,45 @@ mod formal {
         }
     }
 
-    /// Replaces the line file the way [`write_floor`] replaces the floor.
-    fn write_line_bytes(floor: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    /// A commit stopped after its floor and before its line: the floor names
+    /// the staged line (`.line.next`), not the one in place. Moves the staged
+    /// file onto the line file and returns its bytes; `None` when there is
+    /// no such staged file, and then nothing is touched. A staged file the
+    /// floor does not name is left alone (a commit not yet at its floor).
+    fn finish_line(floor: &std::path::Path, line_hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let next = next_line_path(floor)?;
+        let Some(staged) = read_beside(&next)? else {
+            return Ok(None);
+        };
+        if Hash(sha256(&staged)) != *line_hash {
+            return Ok(None);
+        }
+        let line = line_path(floor)?;
+        match std::fs::rename(&next, &line) {
+            Ok(()) => {}
+            // Another process finished it first: what is in place now is read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return read_beside(&line),
+            Err(e) => return Err(Error::Io(e)),
+        }
+        j1_ci::sync_parent(&line)?;
+        Ok(Some(staged))
+    }
+
+    /// Stages the next line file ([`next_line_path`]), written the way
+    /// [`write_floor`] replaces the floor.
+    fn stage_line_bytes(floor: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        write_beside(&next_line_path(floor)?, bytes)
+    }
+
+    fn write_beside(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         use std::io::Write as _;
-        let path = line_path(floor)?;
+        let path = path.to_path_buf();
         let name = path.file_name().ok_or_else(|| Error::invalid("the publish line path has no file name"))?;
         let mut tmp_name = std::ffi::OsString::from(".");
         tmp_name.push(name);
         tmp_name.push(format!(".tmp-{}-{}", std::process::id(), FLOOR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let tmp = path.with_file_name(tmp_name);
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = crate::fsperm::create_private_file(&tmp)?;
         let put = (|| -> std::io::Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
@@ -2649,10 +2650,13 @@ mod formal {
 
     /// Judges the pair of files against the record about to be built on.
     ///
-    /// The pair is written line file first, floor file second, and the floor
-    /// file carries the SHA-256 of the line file it stands beside, so at any
-    /// moment "the floor file is there" means "its line file is there, and
-    /// is the one it names". Nothing is repaired or filled in here:
+    /// The pair is written as: the new line file staged at
+    /// `<floor>.line.next`, then the floor file (the commit), which carries
+    /// the SHA-256 of that line, then the staged line moved into place. So
+    /// at any moment "the floor file is there" means "the line it names is
+    /// there, in place or staged". A staged line the floor names is moved
+    /// into place here (a commit that stopped after its floor); nothing else
+    /// is repaired or filled in:
     ///
     /// 1. neither file: a line that never published; only a first-publish
     ///    record gets this far ([`read_floor`] refuses the rest);
@@ -2669,7 +2673,15 @@ mod formal {
     fn judge(floor: &std::path::Path, record: &PublishedRecord, oid: Option<&crate::gitsrc::Oid>) -> Result<Pair> {
         let (current, bound) = read_floor(floor, record)?;
         record.check_floor(&current)?;
-        let line_raw = read_line_raw(floor)?;
+        let mut line_raw = read_line_raw(floor)?;
+        // A commit that stopped between its floor and its line left the
+        // line it staged, which the floor names: finish it.
+        if let Some((line_hash, _)) = &bound
+            && line_raw.as_ref().is_none_or(|raw| Hash(sha256(raw)) != *line_hash)
+            && let Some(finished) = finish_line(floor, line_hash)?
+        {
+            line_raw = Some(finished);
+        }
         let (line_hash, line_raw, floor_raw) = match (bound, line_raw) {
             (None, None) => return Ok(Pair { floor_raw: None, line: None, line_raw: None }),
             (Some(_), None) => {
@@ -2750,11 +2762,21 @@ mod formal {
         }
         let line_bytes = encode_line(&next);
         let floor_bytes = encode_floor(&record.floor(), &Hash(sha256(&line_bytes)));
-        if pair.line_raw.as_deref() != Some(line_bytes.as_slice()) {
-            write_line_bytes(floor, &line_bytes)?;
+        // The new line is staged, the floor that names it is the commit,
+        // and moving the staged line into place finishes it. A stop between
+        // any two steps leaves a pair `judge` reads or finishes.
+        let line_changes = pair.line_raw.as_deref() != Some(line_bytes.as_slice());
+        if line_changes {
+            stage_line_bytes(floor, &line_bytes)?;
         }
         if pair.floor_raw.as_deref() != Some(floor_bytes.as_slice()) {
             write_floor(floor, &record.floor(), &Hash(sha256(&line_bytes)))?;
+        }
+        if line_changes {
+            let line_hash = Hash(sha256(&line_bytes));
+            if finish_line(floor, &line_hash)?.is_none() {
+                return Err(Error::Tampered { what: "publish line binding" });
+            }
         }
         // A rerun after a crash between a rename and its directory sync
         // finds the bytes in place and still makes them durable.
@@ -2787,8 +2809,10 @@ mod formal {
             }
             let line = LineState { genesis: record.genesis(), first: None, delivered: record.release_head() };
             let line_bytes = encode_line(&line);
-            write_line_bytes(floor, &line_bytes)?;
-            write_floor(floor, &record.floor(), &Hash(sha256(&line_bytes)))
+            let line_hash = Hash(sha256(&line_bytes));
+            stage_line_bytes(floor, &line_bytes)?;
+            write_floor(floor, &record.floor(), &line_hash)?;
+            finish_line(floor, &line_hash)?.map(|_| ()).ok_or(Error::Tampered { what: "publish line binding" })
         })();
         let released = lock.release();
         planted?;
@@ -3299,6 +3323,85 @@ mod formal {
             }
         }
         Ok((TreeRows { tables }, kept))
+    }
+
+    #[cfg(all(test, unix))]
+    #[allow(clippy::expect_used)]
+    mod scratch_tests {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::Ordering;
+
+        use super::*;
+
+        fn mode(p: &std::path::Path) -> u32 {
+            std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        }
+
+        /// Puts a link to `victim` at each of the next temporary names of
+        /// the file `target`.
+        fn take_the_next_names(target: &std::path::Path, victim: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let name = target.file_name().expect("name");
+            let first = FLOOR_TMP.load(Ordering::Relaxed);
+            (first..first + 256)
+                .map(|n| {
+                    let mut tmp = std::ffi::OsString::from(".");
+                    tmp.push(name);
+                    tmp.push(format!(".tmp-{}-{n}", std::process::id()));
+                    let at = target.with_file_name(tmp);
+                    symlink(victim, &at).expect("link");
+                    at
+                })
+                .collect()
+        }
+
+        fn is_taken(r: Result<()>) -> bool {
+            matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        }
+
+        /// The temporary files of the floor and of the line file, and the
+        /// floor lock: a symbolic link put at a name beforehand is neither
+        /// followed nor written through (the victim keeps its bytes), and
+        /// what is made is the owner's alone.
+        #[test]
+        fn the_floor_files_never_use_a_path_taken_beforehand() {
+            let dir = std::env::temp_dir().join(format!("cretula-floor-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::fsperm::create_private_dir(&dir).expect("dir");
+            let victim = dir.join("victim");
+            std::fs::write(&victim, b"someone's file").expect("victim");
+            let floor = dir.join("floor");
+            let no_floor = TrustFloor { anchor: None, release: None };
+            let line_hash = Hash([1; 32]);
+
+            let links = take_the_next_names(&floor, &victim);
+            assert!(is_taken(write_floor(&floor, &no_floor, &line_hash)), "the floor temporary");
+            assert!(!floor.exists());
+            let line = next_line_path(&floor).expect("staged line file");
+            let line_links = take_the_next_names(&line, &victim);
+            assert!(is_taken(stage_line_bytes(&floor, b"line")), "the line temporary");
+            assert!(!line.exists());
+            assert_eq!(std::fs::read(&victim).expect("victim"), b"someone's file", "nothing written through a link");
+            for at in links.iter().chain(&line_links) {
+                std::fs::remove_file(at).expect("unlink");
+            }
+
+            write_floor(&floor, &no_floor, &line_hash).expect("floor");
+            stage_line_bytes(&floor, b"line").expect("line");
+            assert_eq!(mode(&floor), 0o600);
+            assert_eq!(mode(&line), 0o600);
+
+            let mut lock_name = floor.file_name().expect("name").to_os_string();
+            lock_name.push(".lock");
+            let lock = floor.with_file_name(lock_name);
+            symlink(&victim, &lock).expect("link");
+            assert!(matches!(FloorLock::take(&floor), Err(Error::Busy { .. })), "a link at the lock name");
+            assert_eq!(std::fs::read(&victim).expect("victim"), b"someone's file");
+            std::fs::remove_file(&lock).expect("unlink");
+            let taken = FloorLock::take(&floor).expect("lock");
+            assert_eq!(mode(&lock), 0o600);
+            taken.release().expect("release");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(test)]

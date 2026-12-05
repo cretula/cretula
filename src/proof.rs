@@ -118,8 +118,12 @@
 //! with `\\` for a backslash and `\u{<lower-case hex>}` for any whitespace
 //! or control character, every other character as is. Only the Base64 body
 //! is read; the text is then written again from it and must be exactly the
-//! input, so the lines above can be trusted as a summary of a proof that
-//! parses. The text version, the binary format byte and kind, and the hash
+//! input, so the lines above are a summary of a proof that parses. A name's
+//! format characters (bidirectional controls such as U+202E, zero-width
+//! characters such as U+200B) are written as is, so a summary line can
+//! display other text than the name it holds; read the name from the
+//! output of `cretula-verify`, which escapes them. Escaping them needs a
+//! new text version, planned for 0.3. The text version, the binary format byte and kind, and the hash
 //! rules are separate: a new summary line needs a new text version.
 //! Callers pulling a proof out of an issue may turn CRLF into LF and add
 //! the last LF before parsing; nothing else is normalized.
@@ -157,6 +161,8 @@ const MAX_NODE_ENTRIES: usize = 512;
 const MAX_HEIGHT: u8 = 64;
 const LEVEL_BITS: u32 = 5;
 const TEXT_WIDTH: usize = 64;
+/// Most items a decoder reserves for one count before it reads them.
+const RESERVE_ITEMS: usize = 1024;
 
 const DOMAIN_VCOMMIT: &[u8] = b"cretula/v1/vcommit\0";
 const DOMAIN_FIELD: &[u8] = b"cretula/v1/field\0";
@@ -1388,6 +1394,14 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
+    /// An empty list for `n` counted items. An item in memory is larger
+    /// than its least encoding (a slice table 120 bytes for 3), so at most
+    /// [`RESERVE_ITEMS`] are reserved up front and the rest grow as items
+    /// are read: a count alone does not reserve a multiple of the input.
+    fn list<T>(n: usize) -> Vec<T> {
+        Vec::with_capacity(n.min(RESERVE_ITEMS))
+    }
+
     fn hash(&mut self) -> Result<Hash> {
         let mut a = [0u8; 32];
         a.copy_from_slice(self.take(32)?);
@@ -1424,7 +1438,7 @@ impl<'a> Reader<'a> {
                     _ => return Err(bad("bad tree tag")),
                 };
                 let n = self.count(33)?;
-                let mut levels = Vec::with_capacity(n);
+                let mut levels = Self::list(n);
                 for _ in 0..n {
                     let l = self.byte()?;
                     levels.push((l, self.hash()?));
@@ -1459,7 +1473,7 @@ impl<'a> Reader<'a> {
         if n as u64 > MAX_FIELDS {
             return Err(bad("field count is above the limit"));
         }
-        let mut out = Vec::with_capacity(n);
+        let mut out = Self::list(n);
         for _ in 0..n {
             out.push(self.part()?);
         }
@@ -1551,12 +1565,17 @@ impl Proof {
         let table = r.text()?;
         let id = r.text()?;
         let n = r.count(34)?;
-        let mut tables = Vec::with_capacity(n);
+        let mut tables = Reader::list(n);
         for _ in 0..n {
             let name = r.text()?;
             tables.push((name, r.hash()?));
         }
         let n = r.count(2)?;
+        // A path that verifies runs from a root of height at most
+        // `MAX_HEIGHT` down to a leaf, one node per level.
+        if n > usize::from(MAX_HEIGHT) + 1 {
+            return Err(bad("proof has more nodes than a path can"));
+        }
         let mut nodes = Vec::with_capacity(n);
         for _ in 0..n {
             nodes.push(r.bytes()?);
@@ -1570,14 +1589,14 @@ impl Proof {
                     return Err(bad("field count is above the limit"));
                 }
                 let n = r.count(NONCE_LEN + 4)?;
-                let mut fields = Vec::with_capacity(n);
+                let mut fields = Reader::list(n);
                 for _ in 0..n {
                     let index = r.u64()?;
                     let name = r.text()?;
                     let nonce = r.nonce()?;
                     let ce = r.bytes()?;
                     let s = r.count(32)?;
-                    let mut siblings = Vec::with_capacity(s);
+                    let mut siblings = Reader::list(s);
                     for _ in 0..s {
                         siblings.push(r.hash()?);
                     }
@@ -1814,19 +1833,19 @@ impl Slice {
         let root = r.hash()?;
         let anchor = r.anchor()?;
         let n = r.count(3)?;
-        let mut tables = Vec::with_capacity(n);
+        let mut tables = Reader::list(n);
         for _ in 0..n {
             let name = r.text()?;
             tables.push(match r.byte()? {
                 0 => SliceTable::Cut { name, root: r.hash()? },
                 1 => {
                     let p = r.count(2)?;
-                    let mut cut_prefixes = Vec::with_capacity(p);
+                    let mut cut_prefixes = Reader::list(p);
                     for _ in 0..p {
                         cut_prefixes.push(r.text()?);
                     }
                     let f = r.count(2)?;
-                    let mut cut_fields = Vec::with_capacity(f);
+                    let mut cut_fields = Reader::list(f);
                     for _ in 0..f {
                         cut_fields.push(r.text()?);
                     }

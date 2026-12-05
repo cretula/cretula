@@ -591,6 +591,20 @@ fn the_store_and_the_body_land_together_and_never_replace_an_output() {
     cretula::storage::open_snapshot(cretula::storage::vfs::OsVfs, &out, "mainline", cretula::j1_ci::backend_config(ci_common::genesis()))
         .expect("the store opens in place");
     assert!(names(&dir.0).iter().all(|n| !n.starts_with(".ddpub-") && !n.starts_with(".j1ci-")), "no staging is left: {:?}", names(&dir.0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&out), 0o700, "the output directory is the owner's alone");
+        assert_eq!(mode(&out.join(BODY_FILE)), 0o600, "the body is the owner's alone");
+        assert_eq!(mode(&out.join("mainline.vlog")), 0o600, "the store is the owner's alone");
+        // The publish floor and line files the build writes beside the output.
+        let beside: Vec<String> = names(&dir.0).into_iter().filter(|n| dir.0.join(n).is_file()).collect();
+        assert!(!beside.is_empty(), "the floor is written beside the output");
+        for n in &beside {
+            assert_eq!(mode(&dir.0.join(n)), 0o600, "{n} is the owner's alone");
+        }
+    }
     let before = fs::read(out.join(BODY_FILE)).expect("body");
     let err = land(&repo, &out).expect_err("an existing output");
     assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists), "{err}");
@@ -1084,7 +1098,7 @@ fn open_act(dev: &Device, trust_bytes: &[u8], file: Vec<u8>) -> Activation {
 }
 
 fn cfg(builtin: &Seal, floor: Option<(u64, Hash)>) -> DeviceConfig {
-    DeviceConfig { genesis: aid(&a0()), builtin: builtin.clone(), anchor_floor: floor }
+    DeviceConfig { genesis: aid(&a0()), builtin: builtin.clone(), anchor_floor: floor, release_floor: None }
 }
 
 struct World {
@@ -1140,6 +1154,32 @@ fn bad_signature_is_refused() {
     .expect_err("bad signature");
     assert_eq!(err.code(), "pack-path-signature");
     let _ = dev;
+}
+
+/// Mythos final A, FA-4 (ATK-2 on the device path): a stored path seal by a
+/// key the anchor chain never named as a release key voids the path from it
+/// on whatever its signature says, so its signature is not checked. A bad
+/// one is judged as a voided path that keeps the built-in seal, not refused
+/// as `pack-path-signature`; a bad signature by a release key still is.
+#[test]
+fn a_stranger_seal_on_the_stored_path_is_voided_without_a_signature_check() {
+    const STRANGER: u8 = 0x99;
+    let anchor = a0();
+    let r1 = builtin_seal();
+    let floor = TrustFloor { anchor: None, release: None };
+    let trust = trust_for(std::slice::from_ref(&anchor), std::slice::from_ref(&r1), &floor);
+    let judge_path = |second: Seal| {
+        let path = [r1.clone(), second];
+        trust::judge(&trust, &aid(&anchor), &trust::Device { builtin_seal_id: &sid(&r1), path: &path, floor: &floor, backup: None })
+    };
+    let mut stranger = release_seal(STRANGER, 2, Some(sid(&r1)), Hash([0xcd; 32]));
+    stranger.sig = Sig::ed25519(public_key(&seed(STRANGER)), [0x11; 64]);
+    let got = judge_path(stranger).unwrap_or_else(|err| panic!("a stranger's seal was signature-checked: {}", err.code()));
+    assert_eq!(got.kept(), 1, "the path is voided from the stranger's seal");
+    let mut forged = release_seal(REL, 2, Some(sid(&r1)), Hash([0xcd; 32]));
+    forged.sig = Sig::ed25519(public_key(&seed(REL)), [0x11; 64]);
+    let err = judge_path(forged).err().map(|err| err.code());
+    assert_eq!(err, Some("pack-path-signature"));
 }
 
 #[test]

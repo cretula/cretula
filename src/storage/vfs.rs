@@ -29,7 +29,7 @@
 //!   replace an open file (`ERROR_SHARING_VIOLATION` or access denied).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -60,6 +60,31 @@ pub trait Vfs: Send + Sync + 'static {
     fn remove(&self, path: &Path) -> io::Result<()>;
     /// Makes creates, renames, and removes in `dir` durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Takes the group and other permissions off the existing file `path`
+    /// (a writable open of a store made with wider permissions). A missing
+    /// file is no error; one that is not a regular file (a symbolic link is
+    /// never followed) or whose mode cannot be changed is. The default does
+    /// nothing: a file system without permissions.
+    fn tighten(&self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Ok(())
+    }
+    /// Checks the directory `dir` a store is opened for writing in: no
+    /// other account may remove or rename its files there (a writable open
+    /// of an existing store, or a create). The default does nothing: a file
+    /// system without accounts.
+    fn secure_dir(&self, dir: &Path) -> io::Result<()> {
+        let _ = dir;
+        Ok(())
+    }
+    /// Whether `path` still names the open file `file`: not removed, not
+    /// renamed over. A lock is held on an open file, so a lock file that is
+    /// no longer at its name excludes no one who opens the name. The
+    /// default answers yes: a file system that cannot tell.
+    fn still_names(&self, path: &Path, file: &Self::File) -> io::Result<bool> {
+        let _ = (path, file);
+        Ok(true)
+    }
 }
 
 /// An open file.
@@ -174,22 +199,8 @@ impl Vfs for OsVfs {
     type File = OsFile;
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<OsFile> {
-        let mut o = OpenOptions::new();
-        o.read(true);
-        match mode {
-            OpenMode::ReadOnly => {}
-            OpenMode::ReadWrite => {
-                o.write(true);
-            }
-            OpenMode::Create => {
-                o.write(true).create(true).truncate(false);
-            }
-            OpenMode::CreateNew => {
-                o.write(true).create_new(true);
-            }
-        }
         Ok(OsFile {
-            file: o.open(path)?,
+            file: open_os(path, mode)?,
             #[cfg(windows)]
             pool: matches!(mode, OpenMode::ReadOnly | OpenMode::ReadWrite).then(|| ReadPool {
                 path: path.to_path_buf(),
@@ -218,6 +229,124 @@ impl Vfs for OsVfs {
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
     }
+
+    fn tighten(&self, path: &Path) -> io::Result<()> {
+        crate::fsperm::tighten_private(path)
+    }
+
+    fn secure_dir(&self, dir: &Path) -> io::Result<()> {
+        crate::fsperm::store_dir(dir)
+    }
+
+    /// Unix: same device and inode, and the file still has a link. Elsewhere
+    /// the standard library cannot name a file's identity, and the answer
+    /// is yes.
+    fn still_names(&self, path: &Path, file: &OsFile) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.file.metadata()?;
+            match fs::symlink_metadata(path) {
+                Ok(m) => Ok(held.nlink() > 0 && (m.dev(), m.ino()) == (held.dev(), held.ino())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, file);
+            Ok(true)
+        }
+    }
+}
+
+/// Opens `path` in `mode` (reads always) without waiting. A file this
+/// creates is the owner's alone; an existing file keeps its mode.
+fn open_mode(path: &Path, mode: OpenMode) -> io::Result<File> {
+    let mut o = crate::fsperm::private_options_nowait();
+    o.read(true);
+    match mode {
+        OpenMode::ReadOnly => {}
+        OpenMode::ReadWrite => {
+            o.write(true);
+        }
+        OpenMode::Create => {
+            o.write(true).create(true).truncate(false);
+        }
+        OpenMode::CreateNew => {
+            o.write(true).create_new(true);
+        }
+    }
+    o.open(path)
+}
+
+#[cfg(unix)]
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file (a symbolic link, a named pipe?): a store file must be one", path.display()))
+}
+
+/// Opens a store file. On Unix only a regular file opens: someone who can
+/// write the directory may put a symbolic link, a named pipe, or a device
+/// at a store's name. The path is looked at without following a link,
+/// then opened without waiting ([`crate::fsperm::private_options_nowait`]),
+/// and the handle must be a regular file and the very file looked at (same
+/// device and inode); a link or a pipe swapped in between is not used. A
+/// missing file that [`OpenMode::Create`] makes is created exclusively,
+/// which never follows a link.
+#[cfg(unix)]
+fn open_os(path: &Path, mode: OpenMode) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let checked = |f: File, seen: Option<&fs::Metadata>| -> io::Result<File> {
+        let m = f.metadata()?;
+        if !m.file_type().is_file() {
+            return Err(not_regular(path));
+        }
+        if seen.is_some_and(|s| (s.dev(), s.ino()) != (m.dev(), m.ino())) {
+            return Err(io::Error::other(format!("{} changed while it was opened", path.display())));
+        }
+        Ok(f)
+    };
+    if mode == OpenMode::CreateNew {
+        return checked(open_mode(path, mode)?, None);
+    }
+    for _ in 0..3 {
+        let seen = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && mode == OpenMode::Create => {
+                match open_mode(path, OpenMode::CreateNew) {
+                    Ok(f) => return checked(f, None),
+                    // Made by someone else meanwhile: look again.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if !seen.file_type().is_file() {
+            return Err(not_regular(path));
+        }
+        let existing = if mode == OpenMode::Create { OpenMode::ReadWrite } else { mode };
+        match open_mode(path, existing) {
+            Ok(f) => return checked(f, Some(&seen)),
+            // Removed after the look: look again.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && mode == OpenMode::Create => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(format!("{} kept changing while it was opened", path.display())))
+}
+
+#[cfg(not(unix))]
+fn open_os(path: &Path, mode: OpenMode) -> io::Result<File> {
+    open_mode(path, mode)
+}
+
+/// Opens the store file `path` for reading the way [`OsVfs`] does: only a
+/// regular file, no symbolic link followed, no wait on a named pipe. For
+/// the places that read a store file whole by its path (a preview's copy,
+/// a CI compare) instead of through a backend.
+pub(crate) fn open_store_file(path: &Path) -> io::Result<File> {
+    open_os(path, OpenMode::ReadOnly)
 }
 
 fn lock_result(r: Result<(), fs::TryLockError>) -> io::Result<bool> {
@@ -684,6 +813,10 @@ impl SharedCore {
         self.lock().sync_dir(dir)
     }
 
+    pub(crate) fn still_names(&self, path: &Path, file: &MemFile) -> bool {
+        self.lock().names.get(path) == Some(&file.node)
+    }
+
     pub(crate) fn contents(&self, path: &Path) -> Option<Vec<u8>> {
         let core = self.lock();
         let n = *core.names.get(path)?;
@@ -831,6 +964,10 @@ impl Vfs for MemVfs {
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.core.sync_dir(dir)
+    }
+
+    fn still_names(&self, path: &Path, file: &MemFile) -> io::Result<bool> {
+        Ok(self.core.still_names(path, file))
     }
 }
 
@@ -1079,6 +1216,25 @@ mod tests {
         let second = OsVfs.open(&path, OpenMode::Create).expect("open");
         assert!(second.try_lock().expect("lock"), "the copy kept the dropped handle's lock");
         drop((second, copy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file the store creates is the owner's alone; opening an existing
+    /// file leaves its mode as it is.
+    #[test]
+    fn created_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cretula-vfs-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let mode = |name: &str| fs::metadata(dir.join(name)).expect("metadata").permissions().mode() & 0o777;
+        drop(OsVfs.open(&dir.join("s.vlog"), OpenMode::Create).expect("create"));
+        drop(OsVfs.open(&dir.join("s.vidx.tmp"), OpenMode::CreateNew).expect("create new"));
+        assert_eq!(mode("s.vlog"), 0o600);
+        assert_eq!(mode("s.vidx.tmp"), 0o600);
+        fs::set_permissions(dir.join("s.vlog"), fs::Permissions::from_mode(0o640)).expect("chmod");
+        drop(OsVfs.open(&dir.join("s.vlog"), OpenMode::Create).expect("reopen"));
+        assert_eq!(mode("s.vlog"), 0o640);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -892,6 +892,108 @@ fn store_without_anchor_is_trust_unavailable() {
     assert_eq!(grade::read_stamp(&*txn).expect("stamp").expect("some").status, Status::TrustUnavailable);
 }
 
+/// A verification cache row written into the store file by someone who can
+/// edit it (here through the backend, which writes the frame and its CRC
+/// as an edit with a recomputed CRC would) does not make a forged signature
+/// count after a reopen, and the next full recompute drops the row.
+#[test]
+fn a_planted_cache_row_does_not_pass_a_forged_signature() {
+    let _g = locked();
+    let w = world();
+    // Bob's audit of n2 with a signature that does not verify: n2 stays at D1.
+    let mut forged = audit(&w.n2, "bob", BOB, 40);
+    let mut bad = forged.sig.as_ref().expect("sig").sig().to_vec();
+    bad[0] ^= 1;
+    forged.sig = Some(Sig::new(key(BOB), &bad).expect("sig"));
+    let msg = forged.claim.signing_message().expect("msg");
+    let planted = sig_cache_key(forged.sig.as_ref().expect("sig"), &msg);
+    let mut recs = vec![session_rec()];
+    recs.extend(w.recs.iter().cloned());
+    recs.push(claim_rec(&forged));
+    let dir = std::env::temp_dir().join(format!("e4t5-planted-{}", std::process::id()));
+    let reopen = || {
+        cretula::storage::log::LogBackend::open(
+            cretula::storage::vfs::OsVfs,
+            &dir,
+            "p",
+            replay::engine_config([5; 16], anchor().genesis),
+        )
+        .expect("reopen")
+    };
+    let n1 = vec![("notes".to_owned(), "n1".to_owned())];
+    {
+        let mut b = s1(&dir, "p");
+        let mut txn = begin_dyn(&mut b);
+        step(&mut *txn, &recs, &[], NOW);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+        assert_eq!(grade::ids(&*b.snapshot().expect("snap"), "grade=2").expect("ids"), n1);
+    }
+    {
+        let mut b = reopen();
+        let mut txn = begin_dyn(&mut b);
+        let mut k = vec![grade::KEY_CACHE];
+        k.extend_from_slice(&planted.0);
+        txn.kv_put(Kv::Upper(grade::GRADE_UPPER_ID), &k, &[0x01]).expect("plant");
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    {
+        let mut b = reopen();
+        let mut txn = begin_dyn(&mut b);
+        // A delete is not an incremental step: the whole head is recomputed.
+        step(&mut *txn, &[], &[("notes", "n3")], NOW + 1000);
+        assert!(grade::last_maintained().expect("ran").full());
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+        let s = b.snapshot().expect("snap");
+        assert_eq!(grade::ids(&*s, "grade=2").expect("ids"), n1, "the planted row made the forged audit count");
+        assert_eq!(grade::stored_entries(&*s).expect("stored"), grade::grade_head(&*s).expect("grade").entries());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// H7b: an incremental step finds the records a key claim names from the
+/// grades this process holds, not from the file's `_ref:` tags: a tag
+/// someone dropped from the file does not hide the record from the step.
+#[test]
+fn an_incremental_key_claim_does_not_read_the_files_ref_tags() {
+    let _g = locked();
+    let refs = Value::Map(vec![("src".to_owned(), Value::List(vec![sv("k1")]))]);
+    let n = record("notes", "n1", vec![("_refs", refs), ("text", sv("x"))]);
+    let mut b = mem();
+    {
+        let mut txn = begin(&mut b);
+        step(&mut *txn, &[session_rec(), policy_rec(&policy()), actor_rec("ada", ADA, "ed"), n], &[], NOW);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let tag = "_ref:src:k1";
+    let n1 = vec![("notes".to_owned(), "n1".to_owned())];
+    assert_eq!(grade::ids(&*b.snapshot().expect("snap"), tag).expect("ids"), n1);
+    let dead = signed(
+        claim_of("src_check", Subject::Key { ns: "src".to_owned(), key: "k1".to_owned() }, "ada", 2, vec![("result".to_owned(), sv("dead"))]),
+        ADA,
+    );
+    {
+        let mut txn = begin(&mut b);
+        // The table as the step reads it has lost the tag (a separate commit
+        // would also end the incremental base, so it is dropped here).
+        let mut k = tag_prefix(tag);
+        k.extend_from_slice(b"notes\0n1");
+        txn.kv_del(Kv::Upper(grade::GRADE_UPPER_ID), &k).expect("drop the tag");
+        assert!(grade::ids(&*txn, tag).expect("ids").is_empty(), "the table lost the tag");
+        step(&mut *txn, &[claim_rec(&dead)], &[], NOW + 1000);
+        let m = grade::last_maintained().expect("ran");
+        assert!(!m.full(), "an incremental step: {:?}", m.path);
+        let hd = txn.head();
+        txn.commit(hd, Durability::Full).expect("commit");
+    }
+    let s = b.snapshot().expect("snap");
+    assert!(has_tag(&grade::grade_head(&*s).expect("grade"), "_ref_status:src:dead", "notes", "n1"));
+    assert_eq!(grade::ids(&*s, "_ref_status:src:dead").expect("ids"), n1, "the step regraded n1");
+}
+
 // ---------------------------------------------------------------- publish ticket
 
 fn rec_of(table: &str, id: &str, fields: Vec<(&str, Value)>) -> Record {

@@ -10,11 +10,18 @@
 //!
 //! Only names the device itself writes are served: `pack-state`,
 //! `pack-state.tmp`, and `<pack_hash hex>-<seal_id hex>`. Anything else,
-//! including a path part, is refused. Directory sync is a call on Unix. The
+//! including a path part, is refused. A served name that is not a regular
+//! file (a symbolic link, a named pipe, a device) does not read and is not
+//! waited on: such a `pack-state` boots the built-in pack with
+//! `resume_blocked` set, and such a pack file is not served. Directory sync
+//! is a call on Unix. The
 //! standard library has no directory sync elsewhere, so there it does nothing
-//! and the rename alone is the order.
+//! and the rename alone is the order. On Unix the files and directories it
+//! creates are the owner's alone (mode 0600 and 0700), and a directory it
+//! finds already there must be the account's own and not a symbolic link
+//! (`FsDir::open`).
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -110,8 +117,11 @@ impl DeviceDir {
     /// Installs a pack from its bytes and the trust file issued with it,
     /// against what the app bound at [`DeviceDir::open`]. What the app may
     /// keep as its protected highest anchor is `device().durable_anchor()`,
-    /// read after the call: an update whose directory sync failed leaves it
-    /// at the last durable value, whatever `high_anchor()` now serves.
+    /// with `device().durable_release()` beside it (both go back in as the
+    /// `DeviceConfig` floors at the next open), read after the call: an
+    /// update whose directory sync failed leaves them at the last durable
+    /// value, whatever `high_anchor()` now serves. A commit that holds
+    /// deletes the pack files the state no longer names and any `.part`.
     ///
     /// # Errors
     ///
@@ -139,10 +149,16 @@ impl FsDir {
     /// platforms the directory sync is a no-op that reports success: a
     /// successful open does not confirm that the directory entry is durable.
     ///
+    /// On Unix `root` itself must be a directory of this account, not a
+    /// symbolic link; group and other write permissions are taken off it.
+    /// The directories above it are not checked: put `root` where only the
+    /// app's account can write (an Android app's private directory is such
+    /// a place).
+    ///
     /// # Errors
     ///
-    /// [`StateFault::Io`] when the directory cannot be made or its parent
-    /// cannot be synced.
+    /// [`StateFault::Io`] when the directory cannot be made, is a symbolic
+    /// link or another account's, or its parent cannot be synced.
     pub fn open(root: impl Into<PathBuf>) -> Result<FsDir, StateFault> {
         let root = root.into();
         let mut made = Vec::new();
@@ -157,14 +173,22 @@ impl FsDir {
         // Outermost first: each new directory's entry is synced before the
         // next one is made inside it.
         for dir in made.iter().rev() {
-            match fs::create_dir(dir) {
+            match crate::fsperm::create_private_dir(dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(StateFault::Io("io-open")),
             }
             sync_directory(parent_of(dir))?;
         }
-        if !root.is_dir() {
+        // One that was there already, or that someone made first, must be
+        // this account's own directory, not a link to one, and is closed to
+        // writes by others.
+        if crate::fsperm::own_dir(&root).is_err() {
+            return Err(StateFault::Io("io-open"));
+        }
+        // A lock file another account may open is one it can hold locked
+        // (an older version made it with the umask's mode).
+        if crate::fsperm::tighten_private(&root.join(LOCK_NAME)).is_err() {
             return Err(StateFault::Io("io-open"));
         }
         // Every directory on the path is synced on every open, so an earlier
@@ -195,10 +219,64 @@ fn device_name(name: &str) -> bool {
         && raw.iter().enumerate().all(|(at, byte)| if at == 64 { *byte == b'-' } else { matches!(byte, b'0'..=b'9' | b'a'..=b'f') })
 }
 
+/// A pack file or a partial write of one: the only names a sweep deletes.
+fn sweepable(name: &str) -> bool {
+    let pack = name.strip_suffix(PART_SUFFIX).unwrap_or(name);
+    pack != STATE_NAME && pack != STATE_TEMP && device_name(pack)
+}
+
+/// Writes `bytes` as a new file at `path`. Whatever was at the name before is
+/// removed first, and the create refuses any entry that is still there, so a
+/// symbolic link is not followed and a named pipe does not hold the write.
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StateFault> {
-    let mut file = File::create(path).map_err(|_| StateFault::Io("io-write"))?;
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(StateFault::Io("io-write")),
+    }
+    let mut file = crate::fsperm::private_options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| StateFault::Io("io-write"))?;
     file.write_all(bytes).map_err(|_| StateFault::Io("io-write"))?;
     file.sync_all().map_err(|_| StateFault::Io("io-file-sync"))
+}
+
+/// Opens the update lock file at `path` as [`write_file`] and `read_state`
+/// treat the other names: a symbolic link is not followed and a named pipe
+/// or a device is not waited on. A missing file is made with `create_new`;
+/// one already there is opened only when it is a regular file (non-blocking
+/// where the flag's value is confirmed), and the handle must be a regular
+/// file and, on Unix, the very file looked at. Anything else is `io-lock`.
+fn open_lock(path: &Path) -> Result<File, StateFault> {
+    let fault = || StateFault::Io("io-lock");
+    let seen = match fs::symlink_metadata(path) {
+        Ok(seen) => seen,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match crate::fsperm::create_private_file(path) {
+            Ok(file) => return Ok(file),
+            // Another opener made it first: open that one as below.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(path).map_err(|_| fault())?,
+            Err(_) => return Err(fault()),
+        },
+        Err(_) => return Err(fault()),
+    };
+    if !seen.file_type().is_file() {
+        return Err(fault());
+    }
+    let file = crate::fsperm::private_options_nowait().write(true).open(path).map_err(|_| fault())?;
+    let opened = file.metadata().map_err(|_| fault())?;
+    if !opened.file_type().is_file() {
+        return Err(fault());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(fault());
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -254,12 +332,7 @@ impl Durable for FsDir {
         if self.held.is_some() {
             return Err(StateFault::Locked);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join(LOCK_NAME))
-            .map_err(|_| StateFault::Io("io-lock"))?;
+        let file = open_lock(&self.root.join(LOCK_NAME))?;
         match file.try_lock() {
             Ok(()) => {
                 self.held = Some(file);
@@ -277,17 +350,50 @@ impl Durable for FsDir {
     }
 
     fn read(&self, name: &str) -> Option<Vec<u8>> {
+        self.read_state(name).ok().flatten()
+    }
+
+    fn read_state(&self, name: &str) -> Result<Option<Vec<u8>>, StateFault> {
         if !device_name(name) {
-            return None;
+            return Ok(None);
         }
-        let file = File::open(self.root.join(name)).ok()?;
-        let len = file.metadata().ok()?.len();
+        // Someone who can write the directory may put a link, a named pipe,
+        // or a device at the name: it does not read, and the open does not
+        // wait on it.
+        let file = match crate::fsperm::open_regular(&self.root.join(name)) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StateFault::Io("io-read")),
+        };
+        let len = file.metadata().map_err(|_| StateFault::Io("io-read"))?.len();
         if len > MAX_FILE_LEN {
-            return None;
+            return Err(StateFault::Io("io-read"));
         }
-        let mut out = Vec::with_capacity(usize::try_from(len).ok()?);
-        file.take(MAX_FILE_LEN).read_to_end(&mut out).ok()?;
-        Some(out)
+        let mut out = Vec::with_capacity(usize::try_from(len).map_err(|_| StateFault::Io("io-read"))?);
+        file.take(MAX_FILE_LEN).read_to_end(&mut out).map_err(|_| StateFault::Io("io-read"))?;
+        Ok(Some(out))
+    }
+
+    fn list(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| sweepable(name))
+            .collect()
+    }
+
+    fn delete(&mut self, name: &str) -> Result<(), StateFault> {
+        if !sweepable(name) {
+            return Err(StateFault::Io("io-name"));
+        }
+        match fs::remove_file(self.root.join(name)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(StateFault::Io("io-delete")),
+        }
     }
 
     fn write_sync(&mut self, name: &str, bytes: &[u8], point: Cut) -> Result<(), StateFault> {
@@ -343,3 +449,4 @@ impl Durable for FsDir {
         }
     }
 }
+

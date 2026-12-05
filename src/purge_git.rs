@@ -69,8 +69,11 @@ use crate::varint;
 #[cfg(feature = "store")]
 pub use cold::{
     BAD_PLACEHOLDER, BoundGitPlan, ColdStep, CoveredGitPreview, DeliveryError, EDITS_DOMAIN, EDITS_FORMAT,
-    EditMaterial, FixedSource, GitBinding, GitDiagnostic, GitPreview, GitPurgePreview, KeepLocation, OFFLINE_FILENAME, PreviewRequest,
-    Replacement, TargetEdit, bad_placeholder, cold_steps, hex_parent_key, overlay_steps, preview, preview_covered, preview_purge_git, project,
+    EditMaterial, FixedSource, GitBinding, GitDiagnostic, GitPreview, GitPurgePreview, KeepLocation, OFFLINE_FILENAME,
+    PREVIEW_BUSY_MESSAGE, PREVIEW_CORRUPT_MESSAGE, PREVIEW_INVALID_FALLBACK, PREVIEW_INVALID_MESSAGES,
+    PREVIEW_IO_MESSAGE, PREVIEW_LIMIT_FALLBACK, PREVIEW_LIMIT_WHATS, PREVIEW_NOT_RECOVERABLE_MESSAGE,
+    PREVIEW_PARSE_MESSAGE, PREVIEW_TAMPERED_MESSAGE, PreviewRequest, Replacement, TargetEdit, bad_placeholder,
+    cold_steps, hex_parent_key, overlay_steps, preview, preview_covered, preview_purge_git, project,
 };
 #[cfg(all(feature = "store", feature = "raw"))]
 pub use cold::{BoundLocal, preview_bound, preview_purge_git_fixture};
@@ -1176,6 +1179,7 @@ mod cold {
                 let parsed = dump::classify(text, &original).map_err(|_| invalid("a replaced block is not in a usable dump"))?;
                 let full = matching_full(&parsed.dump, &e.target)?
                     .ok_or_else(|| invalid("the file holds no live record of that version"))?;
+                let origs = originals(&full)?;
                 let masked_full = full.mask()?;
                 if masked_full.hash() != *record_hash {
                     return Err(invalid("a masked hash differs from its version"));
@@ -1201,7 +1205,7 @@ mod cold {
                     inserted: inserted.as_bytes().to_vec(),
                     removed,
                     masked_fields: Some(masked_full.fields),
-                    originals: originals(&full)?,
+                    originals: origs,
                     bad: false,
                 })
             }
@@ -1738,7 +1742,7 @@ mod cold {
         req: &PreviewRequest,
         keeps: &BTreeSet<KeepLocation>,
     ) -> Result<CoveredGitPreview> {
-        let (verified, _) = covered(git, fixed, req, keeps)?;
+        let (verified, _) = covered(git, fixed, req, keeps).map_err(sanitize_preview_error)?;
         Ok(CoveredGitPreview { verified, keeps: keeps.clone() })
     }
 
@@ -1910,11 +1914,16 @@ mod cold {
     /// value or nonce in any output; whatever [`locate`] returns. No plan
     /// and no replacement material come out of an error.
     pub fn preview(git: &mut Git, fixed: &FixedSource, req: &PreviewRequest) -> Result<GitPreview> {
-        build_preview(git, fixed, req, None).map(|(preview, _)| preview)
+        build_preview(git, fixed, req, None)
+            .map(|(preview, _)| preview)
+            .map_err(sanitize_preview_error)
     }
 
     fn build_preview(
-        git: &mut Git, fixed: &FixedSource, req: &PreviewRequest, keeps: Option<&BTreeSet<KeepLocation>>,
+        git: &mut Git,
+        fixed: &FixedSource,
+        req: &PreviewRequest,
+        keeps: Option<&BTreeSet<KeepLocation>>,
     ) -> Result<(GitPreview, Vec<PurgeTarget>)> {
         if req.targets.is_empty() {
             return Err(invalid("purge plan has no target"));
@@ -2025,6 +2034,7 @@ mod cold {
     const BIND_DOMAIN: &[u8] = b"cretula/v1/git-purge-bound-plan\0";
     const MANIFEST_DOMAIN: &[u8] = b"cretula/v1/git-purge-offline-manifest\0";
     const OWNER_DOMAIN: &[u8] = b"cretula/v1/git-purge-owner-scope\0";
+    const RELEASE_DOMAIN: &[u8] = b"cretula/v1/git-purge-release\0";
     const BIND_VERSION: i64 = 1;
     const MAX_BINDING_BYTES: usize = 8192;
     const MANIFEST_VERSION: u8 = 1;
@@ -2214,8 +2224,38 @@ mod cold {
         ///
         /// As for [`Self::verify_owner`].
         pub(crate) fn verify_owner_in(&self, view: &dyn BackendRead, owner: &SignedClaim) -> Result<()> {
+            self.verify_owner_over(view, owner, self.plan_hash()?)
+        }
+
+        /// What the owner signs to release this binding's Git promise
+        /// ([`crate::trash::purge_release_git_os`]): `SHA256(domain ‖ plan
+        /// hash)`, the subject (`Change`) of a `purge` claim with the same
+        /// session, reason, and targets as the claim P1 accepted. It is never
+        /// a plan hash, so a release is never a P1 authorization and the
+        /// claim P1 accepted is never a release.
+        ///
+        /// # Errors
+        ///
+        /// As for [Self::encode].
+        pub fn release_subject(&self) -> Result<Hash> {
+            Ok(sha(&[RELEASE_DOMAIN, &self.plan_hash()?.0]))
+        }
+
+        /// Verifies the owner's release of this binding ([`Self::release_subject`])
+        /// in the trust view of `view`, as [`Self::verify_owner`] does the
+        /// purge claim. Reads no Git.
+        ///
+        /// # Errors
+        ///
+        /// As for [`Self::verify_owner`].
+        #[cfg(feature = "admin")]
+        pub(crate) fn verify_release_in(&self, view: &dyn BackendRead, release: &SignedClaim) -> Result<()> {
+            self.verify_owner_over(view, release, self.release_subject()?)
+        }
+
+        fn verify_owner_over(&self, view: &dyn BackendRead, owner: &SignedClaim, subject: Hash) -> Result<()> {
             self.check_store(view)?;
-            let key = verify_owner_claim(self, owner)?;
+            let key = verify_owner_claim(self, owner, subject)?;
             let (_, trust_view) = crate::guard::gate::trusted_view(view).map_err(safe_error)?;
             if !trust_view.trust.is_some_and(|trust| trust.anchor().may_sign(Role::Owner, key)) {
                 return Err(invalid("the purge signer is not an effective owner"));
@@ -2258,7 +2298,7 @@ mod cold {
         sha(&[OWNER_DOMAIN, &bytes])
     }
 
-    fn verify_owner_claim<'a>(binding: &GitBinding, owner: &'a SignedClaim) -> Result<&'a crate::evidence::PublicKey> {
+    fn verify_owner_claim<'a>(binding: &GitBinding, owner: &'a SignedClaim, subject: Hash) -> Result<&'a crate::evidence::PublicKey> {
         let bad = || invalid("the owner purge authorization does not match this Git plan");
         let c = &owner.claim;
         // The purpose first, on its own: an ordinary confirmation, an
@@ -2269,7 +2309,7 @@ mod cold {
         }
         if binding.class == purge_plan::PlanClass::Refuse
             || owner.malformed().is_some() || c.actor != Role::Owner.as_str()
-            || c.subject != Subject::Change(binding.plan_hash()?)
+            || c.subject != Subject::Change(subject)
         {
             return Err(bad());
         }
@@ -2455,12 +2495,10 @@ mod cold {
         }
     }
 
+    /// Keeps the error class and reduces the text to the fixed preview
+    /// catalog (see `sanitize_preview_error`).
     fn safe_error(error: Error) -> Error {
-        match error {
-            Error::Stale | Error::NotFound | Error::Limit { .. } => error,
-            Error::Io(e) => Error::Io(e.raw_os_error().map_or_else(|| e.kind().into(), std::io::Error::from_raw_os_error)),
-            _ => invalid("the Git plan or its trusted source could not be verified"),
-        }
+        sanitize_preview_error(error)
     }
 
     /// A formal Git purge preview: the local formal preview made on
@@ -2507,7 +2545,11 @@ mod cold {
         snapshot: &OsSnapshot, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>,
         req: &PurgeRequest,
     ) -> Result<GitPurgePreview> {
-        preview_git_at(snapshot, git, fixed, request, keeps, req, crate::guard::gate::local_clock()?).map_err(|e| withhold(e, request))
+        let now_ms = crate::guard::gate::local_clock().map_err(sanitize_preview_error)?;
+        let mut gp = preview_git_at(snapshot, git, fixed, request, keeps, req, now_ms).map_err(sanitize_preview_error)?;
+        let (dir, name) = snapshot.location();
+        gp.local.engine_copies = crate::trash::engine_copies(dir, name).map_err(sanitize_preview_error)?;
+        Ok(gp)
     }
 
     raw_pub! {
@@ -2521,7 +2563,7 @@ mod cold {
         b: &dyn crate::storage::ReadStore, git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>,
         req: &PurgeRequest, now_ms: i64,
     ) -> Result<GitPurgePreview> {
-        preview_git_at(b, git, fixed, request, keeps, req, now_ms).map_err(|e| withhold(e, request))
+        preview_git_at(b, git, fixed, request, keeps, req, now_ms).map_err(sanitize_preview_error)
     }
     }
 
@@ -2539,7 +2581,13 @@ mod cold {
                     return Err(Error::Stale);
                 }
                 let store_uuid = r.store_uuid().ok_or(Error::Stale)?;
-                let plan = bound_preview(git, fixed, request, keeps, BoundLocal { store_uuid, plan_hash: local_hash, request: req })?;
+                let plan = bound_preview(
+                    git,
+                    fixed,
+                    request,
+                    keeps,
+                    BoundLocal { store_uuid, plan_hash: local_hash, request: req },
+                )?;
                 let out = (plan.binding.plan_hash()?, plan.binding.encode()?.len());
                 bound = Some(plan);
                 Ok(out)
@@ -2563,30 +2611,190 @@ mod cold {
     pub fn preview_bound(
         git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>, local: BoundLocal<'_>,
     ) -> Result<BoundGitPlan> {
-        bound_preview(git, fixed, request, keeps, local).map_err(|e| withhold(e, request))
+        bound_preview(git, fixed, request, keeps, local).map_err(sanitize_preview_error)
     }
     }
 
-    const WITHHELD: [&str; 2] = ["git-diagnostic-withheld: the diagnostic would echo a masked value or nonce", "withheld"];
+    /// Fixed fallback message for [`Error::Invalid`] returned by Git preview entries.
+    pub const PREVIEW_INVALID_FALLBACK: &str = "git-preview-invalid";
+    /// Fixed message for [`Error::Io`] returned by Git preview entries.
+    pub const PREVIEW_IO_MESSAGE: &str = "git-preview-io";
+    /// Fixed message for [`Error::Parse`] returned by Git preview entries.
+    pub const PREVIEW_PARSE_MESSAGE: &str = "git-preview-parse";
+    /// Fixed message for [`Error::Corrupt`] returned by Git preview entries.
+    pub const PREVIEW_CORRUPT_MESSAGE: &str = "git-preview-corrupt";
+    /// Fixed message for [`Error::Tampered`] returned by Git preview entries.
+    pub const PREVIEW_TAMPERED_MESSAGE: &str = "git-preview-tampered";
+    /// Fixed message for [`Error::Busy`] returned by Git preview entries.
+    pub const PREVIEW_BUSY_MESSAGE: &str = "git-preview-busy";
+    /// Fixed message for [`Error::NotRecoverable`] returned by Git preview entries.
+    pub const PREVIEW_NOT_RECOVERABLE_MESSAGE: &str = "git-preview-not-recoverable";
+    /// Fixed fallback `what` for [`Error::Limit`] returned by Git preview entries.
+    pub const PREVIEW_LIMIT_FALLBACK: &str = "git-preview-limit";
 
-    /// An error of a Git purge preview whose text holds a target's
-    /// original value or nonce (in any of its verified forms) is replaced
-    /// by a fixed code that holds neither; a code that would itself match
-    /// gives way to the next. Every public preview entry returns through it.
-    fn withhold(e: Error, request: &PreviewRequest) -> Error {
-        let leaks = |text: &str| {
-            request.targets.iter().flat_map(|t| &t.original).any(|f| {
-                purge_plan::nonce_leaks(text.as_bytes(), &f.nonce) || contains_bytes(text.as_bytes(), &f.value)
-            })
-        };
-        if !leaks(&e.to_string()) {
-            return e;
+    /// Fixed `Error::Limit::what` values allowed from Git preview entries.
+    pub const PREVIEW_LIMIT_WHATS: &[&str] = &[
+        "git purge replays",
+        "replay steps",
+        PREVIEW_LIMIT_FALLBACK,
+    ];
+
+    /// Exhaustive list of fixed [`Error::Invalid`] messages that Git preview
+    /// entries ([`preview`], [`preview_covered`], `preview_bound`,
+    /// [`preview_purge_git`], `preview_purge_git_fixture`) may emit. Every
+    /// entry is a static literal; any other [`Error::Invalid`] is collapsed
+    /// to [`PREVIEW_INVALID_FALLBACK`].
+    pub const PREVIEW_INVALID_MESSAGES: &[&str] = &[
+        PREVIEW_INVALID_FALLBACK,
+        "Git plan binding requires a stable repository directory identity",
+        "invalid Git plan ref",
+        "the local and Git plans name different targets",
+        "the Git plan or its trusted source could not be verified",
+        "invalid Git plan binding",
+        "the Git plan output echoed a masked value or nonce",
+        "the Git plan output name echoes a masked value",
+        "purge plan has no target",
+        "a replacement names no target",
+        "a target has no replacement",
+        "a target has no verified Full witness",
+        "a target's masked commitments do not match its record",
+        "a target's originals do not match its record",
+        "a target Full block has no replacement in this commit",
+        "a target Full block in a bad file has no replacement",
+        "a retained copy has no verified keep position",
+        "a bad-file replacement or keep position has no matching source hit",
+        "a bad-file replacement has no matching source hit",
+        "a bad-file replacement names a usable file",
+        "the bad-file placeholder parses",
+        "a bad file takes one replacement",
+        "a blob could not be read to verify purge coverage",
+        "the bound source or keep position echoed a masked value or nonce",
+        "the replacement material echoed a masked value or nonce",
+        "a replacement is not on the pinned first-parent chain",
+        "a replacement path is not a db/ file path",
+        "a replacement path is not UTF-8",
+        "a replacement names no file",
+        "a replacement names a file that is not a readable blob",
+        "a replaced block is not its target's version",
+        "a replaced block is not in a usable dump",
+        "the file holds no live record of that version",
+        "a masked hash differs from its version",
+        "the live block is missing",
+        "a target version is in the file twice",
+        "the masked block does not write",
+        "the masked block is missing",
+        "a replacement must match the exact canonical masked block",
+        "replaced blocks overlap or leave the file",
+        "the masked file is not usable",
+        "a live field does not encode",
+        "the repository's object format differs from the replay's",
+        "git id must be 20 or 32 bytes",
+        "a fixed source resolves no revision",
+        "the source did not report a step",
+        "an observed step has no replay state",
+        "an observed step is not the step replayed",
+        "a step's grade is not known; no full comparison",
+        "a run echoed a masked value or nonce",
+        "plan echoed a masked value",
+        "plan echoed a masked nonce",
+        "target is listed twice",
+        "interaction names no target",
+        "interaction is listed twice",
+        "interaction names a step that was not replayed",
+        "target touches a step that was not replayed",
+        "masked field name is listed twice",
+        "replay has no member",
+        "replays do not match the required set",
+        "pin is empty",
+        "replay step index is not dense from zero",
+        "pending id is open and released in one step",
+        "open set lists one pending id twice",
+        "release list lists one pending id twice",
+        "bad file path is listed twice",
+        "grade level root is zero",
+        "grade level appears twice",
+    ];
+
+    /// Maps any error from a Git preview entry to a same-class error whose
+    /// `Display` and `Debug` come strictly from the fixed preview error set
+    /// (plus numeric counts for [`Error::Limit`] / [`Error::Pending`]).
+    /// Never echoes dynamic record, request, Git, path, or OS text and never
+    /// changes the error class to avoid a value collision.
+    fn sanitize_preview_error(error: Error) -> Error {
+        match error {
+            Error::Invalid { what } => {
+                let fixed = PREVIEW_INVALID_MESSAGES
+                    .iter()
+                    .copied()
+                    .find(|&m| m == what)
+                    .unwrap_or(PREVIEW_INVALID_FALLBACK);
+                Error::invalid(fixed)
+            }
+            Error::Io(_) => Error::Io(std::io::Error::other(PREVIEW_IO_MESSAGE)),
+            Error::Parse { .. } => Error::Parse {
+                file: None,
+                line: 0,
+                msg: PREVIEW_PARSE_MESSAGE.to_owned(),
+            },
+            Error::Corrupt { .. } => Error::Corrupt {
+                page: None,
+                what: PREVIEW_CORRUPT_MESSAGE,
+            },
+            Error::Tampered { .. } => Error::Tampered {
+                what: PREVIEW_TAMPERED_MESSAGE,
+            },
+            Error::Busy { .. } => Error::Busy {
+                what: PREVIEW_BUSY_MESSAGE,
+            },
+            Error::NotRecoverable { .. } => Error::NotRecoverable {
+                reason: PREVIEW_NOT_RECOVERABLE_MESSAGE,
+            },
+            Error::Limit { what, max } => {
+                let fixed = PREVIEW_LIMIT_WHATS
+                    .iter()
+                    .copied()
+                    .find(|&w| w == what)
+                    .unwrap_or(PREVIEW_LIMIT_FALLBACK);
+                Error::Limit { what: fixed, max }
+            }
+            // Sizes and times in a Full error describe the store, not a
+            // target value, but they still vary with the data; keep only
+            // which limit stopped it.
+            Error::Full { cause, .. } => {
+                use crate::error::FullCause;
+                let cause = match cause {
+                    FullCause::Growth { .. } => FullCause::Growth { history_bytes: 0, unreferenced_bytes: 0 },
+                    FullCause::Readers { .. } => FullCause::Readers { since_ms: 0 },
+                    FullCause::Window { .. } => FullCause::Window { protected_bytes: 0, oldest_protected_ms: 0 },
+                    FullCause::ReserveInsufficient { .. } => FullCause::ReserveInsufficient { need: 0, have: 0 },
+                    FullCause::ReserveExhausted => FullCause::ReserveExhausted,
+                };
+                Error::Full { cause, file_bytes: 0, limit: 0 }
+            }
+            // Unsupported carries only format version numbers and
+            // CommitUncertain only a commit identity; neither holds a value
+            // from a record or request.
+            other @ (Error::NotFound
+            | Error::Stale
+            | Error::Locked
+            | Error::SnapshotExpired
+            | Error::Purged
+            | Error::Truncated
+            | Error::Diverged
+            | Error::Dirty
+            | Error::PurgePending
+            | Error::Pending { .. }
+            | Error::Unsupported { .. }
+            | Error::CommitUncertain { .. }) => other,
         }
-        WITHHELD.iter().find(|w| !leaks(&invalid(w).to_string())).map_or(Error::Stale, |w| invalid(w))
     }
 
     fn bound_preview(
-        git: &mut Git, fixed: &FixedSource, request: &PreviewRequest, keeps: &BTreeSet<KeepLocation>, local: BoundLocal<'_>,
+        git: &mut Git,
+        fixed: &FixedSource,
+        request: &PreviewRequest,
+        keeps: &BTreeSet<KeepLocation>,
+        local: BoundLocal<'_>,
     ) -> Result<BoundGitPlan> {
         stable_repo_identity()?;
         let ref_name = fixed.ref_name().ok_or(Error::Stale)?;

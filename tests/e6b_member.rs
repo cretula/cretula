@@ -293,6 +293,44 @@ fn caller_anchor_is_printed_when_it_differs_from_the_proof() {
     assert_ne!(fix.caller, fix.bait);
 }
 
+/// Mythos A-5: the trust column checks the caller's own flags against the
+/// rebuilt root and verifies no signature. The report must not read as a
+/// signature check.
+#[test]
+fn an_accepted_trust_column_says_no_signature_was_checked() {
+    let fix = fix();
+    let cols = member::verify_member(&fix.member, &expect(&fix), &caller_trust(&fix));
+    let shown = cols.render("member");
+    assert_eq!(cols.exit_code(), 0, "{shown}");
+    assert!(shown.contains("trust claim-consistent\n"), "{shown}");
+    assert!(shown.contains("signature unchecked\n"), "{shown}");
+    assert!(!shown.lines().any(|line| line == "trust ok"), "{shown}");
+}
+
+/// Mythos A-8: a table or id with a line break cannot add a line of its
+/// own to the report (here, a forged `trust ok`).
+#[test]
+fn table_and_id_lines_are_escaped() {
+    let cols = Columns {
+        math: Ok(member::MathReport {
+            claim: "member",
+            root: fill(1),
+            version: Some(fill(2)),
+            threshold: Some(1),
+            tree: None,
+            table: Some("t\ntrust ok".to_owned()),
+            id: Some("r\nanchor 00\u{7}".to_owned()),
+        }),
+        trust: TrustColumn::Fail(TrustError::Anchor),
+    };
+    let shown = cols.render("member");
+    let lines: Vec<&str> = shown.lines().collect();
+    assert!(!lines.contains(&"trust ok"), "{shown}");
+    assert!(!lines.contains(&"anchor 00\u{7}"), "{shown}");
+    assert!(lines.contains(&"table t\\ntrust ok"), "{shown}");
+    assert!(lines.contains(&"id r\\nanchor 00\\u{7}"), "{shown}");
+}
+
 #[test]
 fn bad_scope_state_role_and_view_are_trust_failures() {
     let fix = fix();

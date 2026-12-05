@@ -78,7 +78,7 @@ pub use status::{
     CarryObject, CarryStanding, GateStamp, HoldWhy, Judge, OBJECT_ADOPT, OBJECT_CLAIM, OBJECT_GRANT, OBJECT_REVERT, OBJECT_SEAL, OpenHold,
     PurgeAction, PurgeOutcome, PurgeStep, Reason, ReleaseEffect, RetractFact, Table, TargetEffect, TargetState,
     carry_targets, claim_status, gate_verdict, grant_sigs_verdict, grant_verdict, live_reason, object_kind, purge_step,
-    seal_gate_verdict, seal_stamp, void_object, within_ceiling,
+    retract_in_doubt, seal_gate_verdict, seal_stamp, void_object, within_ceiling,
 };
 pub use trust::{
     AUTOMATION_CONFIRM_MAX_MS, ActorKey, Ceiling, DOMAIN_TRUST_VIEW, KeyConflict, Signer, TrustView, automation_expiry_ok,

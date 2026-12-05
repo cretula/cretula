@@ -300,3 +300,166 @@ fn a_same_name_file_is_kept_only_when_it_is_the_very_bytes() {
     assert_eq!(fs::read(other.0.join(&name)).expect("pack"), fx.file, "replaced by the verified bytes");
     assert!(holds(open(&other.0, &fx).device(), &fx.rel));
 }
+
+/// Attack round 0.2 (pack), ATK-3: a named pipe put at `pack-state` does
+/// not hold the open (the app's boot), which returns at once with the
+/// built-in pack and says the state did not read.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_as_pack_state_does_not_hold_the_boot() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp("fifo");
+    let state = root.0.join(STATE_NAME);
+    assert!(std::process::Command::new("mkfifo").arg(&state).status().expect("mkfifo").success());
+    let (tx, rx) = mpsc::channel();
+    let dir = root.0.clone();
+    std::thread::spawn(move || {
+        let got = DeviceDir::open(dir, device_cfg(), inputs(&db_profile(&["w"], &[], &[])));
+        let _ = tx.send(got.map(|d| (holds_builtin(d.device()), d.device().resume_blocked())).map_err(|e| e.code()));
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5));
+    if first.is_err() {
+        // Let the reader go so the test process can end.
+        let _ = fs::OpenOptions::new().write(true).open(&state);
+    }
+    assert_eq!(first, Ok(Ok((true, true))), "the boot waited on a named pipe");
+}
+
+/// Attack round 0.2 (pack), ATK-3: `pack-state` as a symbolic link to a
+/// state that verifies is not followed: the open serves the built-in pack
+/// and says the state did not read.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_as_pack_state_is_not_followed() {
+    let fx = fixture("link");
+    let root = tmp("link-dir");
+    let mut dir = open(&root.0, &fx);
+    dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).expect("installs");
+    drop(dir);
+    let away = tmp("link-away");
+    let target = away.0.join("state");
+    fs::rename(root.0.join(STATE_NAME), &target).expect("move the state");
+    std::os::unix::fs::symlink(&target, root.0.join(STATE_NAME)).expect("link");
+    let linked = open(&root.0, &fx);
+    assert!(!holds(linked.device(), &fx.rel), "the link was followed");
+    assert!(holds_builtin(linked.device()));
+    assert!(linked.device().resume_blocked());
+}
+
+/// Attack round 0.2 (pack), the write side of ATK-3: a named pipe at
+/// `pack-state.tmp` does not hold an install, and a symbolic link there is
+/// not written through: the install replaces the entry and succeeds.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_or_link_at_the_state_temp_does_not_hold_or_redirect_an_install() {
+    use cretula::frozen_state::STATE_TEMP;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp("temp-fifo-dir");
+    let temp = root.0.join(STATE_TEMP);
+    assert!(std::process::Command::new("mkfifo").arg(&temp).status().expect("mkfifo").success());
+    let (tx, rx) = mpsc::channel();
+    let dir_path = root.0.clone();
+    std::thread::spawn(move || {
+        let fx = fixture("temp-fifo");
+        let mut dir = open(&dir_path, &fx);
+        let got = dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).map(|_| holds(dir.device(), &fx.rel)).map_err(|e| e.code().to_owned());
+        let _ = tx.send(got);
+    });
+    let first = rx.recv_timeout(Duration::from_secs(60));
+    if first.is_err() {
+        // Let the writer go so the test process can end.
+        let _ = fs::OpenOptions::new().read(true).open(&temp);
+    }
+    assert_eq!(first, Ok(Ok(true)), "the install waited on a named pipe at the state temp");
+
+    let fx = fixture("temp-link");
+    let away = tmp("temp-link-away");
+    let target = away.0.join("elsewhere");
+    fs::write(&target, b"someone's file").expect("plant");
+    let other = tmp("temp-link-dir");
+    std::os::unix::fs::symlink(&target, other.0.join(STATE_TEMP)).expect("link");
+    let mut dir = open(&other.0, &fx);
+    dir.install_bytes(fx.file.clone(), trust_of(dir.device(), &fx.rel)).expect("installs");
+    assert!(holds(dir.device(), &fx.rel));
+    assert_eq!(fs::read(&target).expect("target"), b"someone's file", "the install wrote through the link");
+}
+
+/// Runs `swap` on the directory after the app opened it, then one install,
+/// and returns what the install said, or `None` when it did not return
+/// within 20 s (`unblock` then lets it go).
+#[cfg(unix)]
+fn install_after_swap(tag: &str, swap: impl FnOnce(&Path) + Send + 'static, unblock: impl FnOnce(&Path)) -> Option<Result<bool, String>> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tmp(&format!("{tag}-dir"));
+    let (tx, rx) = mpsc::channel();
+    let dir_path = root.0.clone();
+    let tag = tag.to_owned();
+    std::thread::spawn(move || {
+        let fx = fixture(&tag);
+        let mut dir = open(&dir_path, &fx);
+        let trust = trust_of(dir.device(), &fx.rel);
+        swap(&dir_path);
+        let _ = tx.send(None);
+        let got = dir.install_bytes(fx.file.clone(), trust).map(|_| holds(dir.device(), &fx.rel)).map_err(|e| e.code().to_owned());
+        let _ = tx.send(Some(got));
+    });
+    let swapped = rx.recv_timeout(Duration::from_secs(120)).expect("the fixture builds and the directory opens");
+    assert!(swapped.is_none());
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(got) => got,
+        Err(_) => {
+            unblock(&root.0);
+            let _ = rx.recv_timeout(Duration::from_secs(20));
+            None
+        }
+    }
+}
+
+/// Mythos final F, N-3: a named pipe put at `pack-state.lock` after the app
+/// opened the directory does not hold the next install: the lock is not
+/// opened, and the install fails with `io-lock` at once.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_at_the_update_lock_does_not_hold_an_install() {
+    let got = install_after_swap(
+        "lock-fifo",
+        |root| {
+            let lock = root.join(LOCK_NAME);
+            let _ = fs::remove_file(&lock);
+            assert!(std::process::Command::new("mkfifo").arg(&lock).status().expect("mkfifo").success());
+        },
+        |root| {
+            // A reader lets the writer's open return.
+            let _ = fs::OpenOptions::new().read(true).open(root.join(LOCK_NAME));
+        },
+    );
+    assert_eq!(got, Some(Err("io-lock".to_owned())), "the install waited on a named pipe at the update lock");
+}
+
+/// Mythos final F, N-3: a symbolic link put at `pack-state.lock` after the
+/// app opened the directory is not followed: no file is made where it
+/// points, and the install fails with `io-lock` instead of locking that file.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_at_the_update_lock_is_not_followed() {
+    let away = tmp("lock-link-away");
+    let target = away.0.join("made-by-install");
+    let target_in = target.clone();
+    let got = install_after_swap(
+        "lock-link",
+        move |root| {
+            let lock = root.join(LOCK_NAME);
+            let _ = fs::remove_file(&lock);
+            std::os::unix::fs::symlink(&target_in, &lock).expect("link");
+        },
+        |_| {},
+    );
+    assert_eq!(got, Some(Err("io-lock".to_owned())));
+    assert!(!target.exists(), "the install made a file where the link points");
+}

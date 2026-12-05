@@ -54,6 +54,8 @@ const HEADER_LEN: usize = 16;
 const CRC_LEN: usize = 4;
 /// Length prefix of one item.
 const ITEM_LEN: usize = 4;
+/// Items reserved ahead of decoding; more grow as they decode.
+const PREALLOC_ITEMS: usize = 64;
 
 /// The canonical bytes of a seal: `CE` of its eleven-field map, whose
 /// `SHA256("cretula/v1/seal-id\0" || bytes)` is its `seal_id`.
@@ -124,6 +126,10 @@ pub enum BundleFault {
     ReleaseBehind,
     /// The release chain has another seal at the accepted release seq.
     ReleaseMismatch,
+    /// The newest anchor withdraws a seal at a seq where the release chain
+    /// has another seal, and no cut explains the fork: a twin signed over
+    /// the withdrawn release.
+    WithdrawnMismatch,
     /// Writing only: a `Compromised` release-key revocation without the next
     /// seal by a current release key, not withdrawn, last.
     CompromisedAlone,
@@ -150,6 +156,7 @@ impl BundleFault {
             BundleFault::ReleaseVoided => "trust-release-voided",
             BundleFault::ReleaseBehind => "trust-release-behind",
             BundleFault::ReleaseMismatch => "trust-release-mismatch",
+            BundleFault::WithdrawnMismatch => "trust-withdrawn-mismatch",
             BundleFault::CompromisedAlone => "trust-compromised-alone",
         }
     }
@@ -269,7 +276,9 @@ impl TrustBundle {
         }
         // Both counts fit in `room`, which fits in usize.
         let (anchor_count, seal_count) = (anchor_count as usize, seal_count as usize);
-        let mut anchors = Vec::with_capacity(anchor_count);
+        // A count only has to fit four bytes per item, far less than a
+        // decoded item takes: reserve a few slots and grow with what decodes.
+        let mut anchors = Vec::with_capacity(anchor_count.min(PREALLOC_ITEMS));
         for i in 0..anchor_count {
             let b = r.item(i, MAX_ANCHOR_LEN)?;
             anchors.push(AnchorStatement::decode(b).map_err(|_| BundleError {
@@ -277,7 +286,7 @@ impl TrustBundle {
                 fault: BundleFault::AnchorMalformed,
             })?);
         }
-        let mut seals = Vec::with_capacity(seal_count);
+        let mut seals = Vec::with_capacity(seal_count.min(PREALLOC_ITEMS));
         for i in 0..seal_count {
             let b = r.item(i, MAX_SEAL_LEN)?;
             seals.push(seal_from_bytes(b).map_err(|_| BundleError {
@@ -309,7 +318,9 @@ impl TrustBundle {
     ///    ([`verify_anchor_chain`]; a shorter or forked chain fails);
     /// 2. the release seals from seq 1, each a well-formed release seal
     ///    whose signature verifies, each `seq` the previous plus 1 and each
-    ///    `prev` the previous `seal_id`;
+    ///    `prev` the previous `seal_id`; from the first seal whose key the
+    ///    anchor chain never named as a release key on, signatures are not
+    ///    checked, since step 3 refuses the file from that seal anyway;
     /// 3. under the newest anchor, the release chain is
     ///    [`Position::Valid`] ([`position_status`]: every key was a release
     ///    key, every revoked key's seals at or before its cut, the chain
@@ -332,6 +343,13 @@ impl TrustBundle {
             index: e.index,
             fault: BundleFault::Anchor(e.fault),
         })?;
+        let view = chain.latest();
+        // A seal whose key the anchor chain never named as a release key
+        // voids the chain from there on (`position_status`), whatever its
+        // signature says: from the first such seal on, a signature is not
+        // checked, so a file of seals by a stranger key costs no signature
+        // check each.
+        let mut stranger = false;
         let mut ids: Vec<Hash> = Vec::with_capacity(self.seals.len());
         for (i, seal) in self.seals.iter().enumerate() {
             let at = |fault| BundleError {
@@ -347,14 +365,20 @@ impl TrustBundle {
             if seal.prev != ids.last().copied() {
                 return Err(at(ReleaseFault::Prev));
             }
-            if seal.verify_sig().is_err() {
+            stranger |= view.ever_role(seal.sig.key()) != Some(Role::Release);
+            if !stranger && seal.verify_sig().is_err() {
                 return Err(at(ReleaseFault::BadSignature));
             }
             ids.push(seal.id().map_err(|_| at(ReleaseFault::NotRelease))?);
         }
-        let view = chain.latest();
         if !self.seals.is_empty() {
             match position_status(&view, &self.seals) {
+                Ok(Position::Valid) if stranger => {
+                    return Err(BundleError {
+                        index: 0,
+                        fault: BundleFault::Release(ReleaseFault::NotReleaseKey),
+                    });
+                }
                 Ok(Position::Valid) if !first_seal_pinned(&view, &self.seals, &ids) => {
                     return Err(BundleError {
                         index: 0,
@@ -384,6 +408,12 @@ impl TrustBundle {
                     });
                 }
             }
+        }
+        if let Some(index) = withdrawn_fork(&view, &ids) {
+            return Err(BundleError {
+                index,
+                fault: BundleFault::WithdrawnMismatch,
+            });
         }
         if let Some((seq, id)) = floor.release {
             match usize::try_from(seq).ok().and_then(|s| s.checked_sub(1)).and_then(|i| ids.get(i)) {
@@ -432,6 +462,40 @@ fn first_seal_pinned(view: &AnchorView, seals: &[Seal], ids: &[Hash]) -> bool {
     later.iter().any(|s| !leaked(s)) || view.cuts().any(|(c, cid)| c >= first.seq && on_chain(c) == Some(&cid))
 }
 
+/// The index of the first seal that forks the release chain at a seq the
+/// newest anchor withdraws, if any. A withdrawal names `(seq, seal_id)`; a
+/// second seal at that seq (the same body signed again by the release key)
+/// is not on the list and would pass where the first is refused. So the list
+/// pins the chain at each listed seq, as a cut does: the chain's seal there
+/// must be one the list names. A listed seq with any cut below it is
+/// skipped: past a cut on a revoked key the chain may fork for the cut's
+/// reasons, and the cut rules judge it, not this one. Those rules only
+/// limit the revoked key's own seals and the seal at the cut's seq, so a
+/// fork above the cut signed by the current release key passes: once a
+/// rotation has left a cut, a withdrawal no longer stops that key signing
+/// the withdrawn body again at the same seq (Mythos final A, FA-1;
+/// `tests/verify_pack_binding.rs` pins it). Skipping only for a cut that
+/// came after the withdrawal was listed is planned for 0.3.
+/// `ids[i]` is the id of the seal with `seq` `i + 1`.
+fn withdrawn_fork(view: &AnchorView, ids: &[Hash]) -> Option<usize> {
+    let listed = view.withdrawn();
+    for (seq, _) in listed {
+        if view.cuts().any(|(cut, _)| cut < *seq) {
+            continue;
+        }
+        let Some(index) = usize::try_from(*seq).ok().and_then(|s| s.checked_sub(1)) else {
+            continue;
+        };
+        let Some(have) = ids.get(index) else {
+            continue;
+        };
+        if !listed.iter().any(|(s, id)| s == seq && id == have) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 /// A trust bundle whose two chains verified ([`TrustBundle::verify`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedBundle {
@@ -469,6 +533,22 @@ impl VerifiedBundle {
     #[must_use]
     pub fn release_head(&self) -> Option<(u64, Hash)> {
         self.seals.last().zip(self.ids.last()).map(|(s, id)| (s.seq, *id))
+    }
+
+    /// Whether a seal of this release chain that the newest anchor lists as
+    /// withdrawn seals the body `root`. A withdrawal names one seal; the same
+    /// body signed again under another `seq` is the same withdrawn release.
+    /// Only listed seals on this chain count: where a cut below the listed
+    /// `seq` lets another seal stand there (`withdrawn_fork`), the listed
+    /// seal is off the chain and the body signed again later is not found
+    /// (Mythos final A, FA-1; planned for 0.3).
+    /// `release_floor` is not a listing: an unchanged body may ship again
+    /// above a raised floor.
+    #[must_use]
+    pub fn withdraws_body(&self, root: &Hash) -> bool {
+        let view = self.view();
+        let listed = view.withdrawn();
+        self.seals.iter().zip(&self.ids).any(|(seal, id)| seal.root == *root && listed.binary_search(&(seal.seq, *id)).is_ok())
     }
 
     /// The floor this bundle sets: its anchor head and release head.

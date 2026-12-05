@@ -1105,6 +1105,24 @@ fn releaser<'r>(p: &OpenHold, retracts: &'r [RetractFact], reverted: &BTreeSet<H
         .min_by_key(|r| r.id)
 }
 
+/// Whether a retraction may release `p` once the sessions the marks revert
+/// are known, when a `_reverts` mark in force cannot be read: by the owner,
+/// a single signature by a key that may sign for the owner in `view`, a
+/// stamp that counts, and a session not among `known` (the sessions the
+/// readable marks revert). A caller that would mask `p` then keeps it
+/// open instead: a retraction whose session cannot be settled never lets
+/// a target be masked for good.
+#[must_use]
+pub fn retract_in_doubt(p: &OpenHold, retracts: &[RetractFact], known: &BTreeSet<Hash>, view: &TrustView) -> bool {
+    retracts.iter().any(|r| {
+        r.target == p.purge
+            && r.actor == OWNER
+            && r.stamp.is_some_and(|s| s.counts)
+            && !known.contains(&r.session)
+            && r.signer.as_ref().is_some_and(|k| view.may_sign(OWNER, k))
+    })
+}
+
 /// One step of `PurgeHeld`. `open` are the
 /// holds open before the step, `arrived` the `purge` claims first seen in
 /// full this step (stamped already), `retracts` every retraction in the

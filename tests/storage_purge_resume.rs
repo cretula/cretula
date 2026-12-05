@@ -320,6 +320,24 @@ struct Plan {
     replace_after_rename: Option<Vec<u8>>,
     /// The directory sync this many syncs from now fails (0: none).
     dir_syncs_until_fail: u32,
+    /// After a pending file is renamed, fail this 1-based `ReadWrite` open
+    /// of the store file (0: none). The rewrite's own reopen is the first;
+    /// a later open is only a second sample of a file already checked.
+    fail_vlog_open_after: u32,
+    vlog_opens_after: u32,
+    /// On this 1-based successful lock of the writer lock, write
+    /// `late_pending` into place (0: none). The open does not take that
+    /// lock when no candidate is there yet; the resume's first maintenance
+    /// is 1 and the one it keeps is 2.
+    place_on_lock: u32,
+    writer_locks: u32,
+    late_pending: Option<(PathBuf, Vec<u8>)>,
+    /// After this 1-based release of the writer lock, replace the store
+    /// file with `swap_store` (0: none). The first maintenance is 1 when
+    /// the open did not lock.
+    swap_after_unlock: u32,
+    writer_unlocks: u32,
+    swap_store: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// The OS file layer with the faults of a [`Plan`].
@@ -344,6 +362,7 @@ struct FaultFile {
     f: <OsVfs as Vfs>::File,
     store: bool,
     pending: bool,
+    writer_lock: bool,
     plan: Arc<Mutex<Plan>>,
 }
 
@@ -384,13 +403,40 @@ impl VfsFile for FaultFile {
         self.f.len()
     }
     fn try_lock(&self) -> io::Result<bool> {
-        self.f.try_lock()
+        let got = self.f.try_lock()?;
+        if got && self.writer_lock {
+            let mut p = self.plan.lock().expect("plan");
+            p.writer_locks += 1;
+            if p.place_on_lock > 0
+                && p.writer_locks == p.place_on_lock
+                && let Some((path, bytes)) = p.late_pending.take()
+            {
+                std::fs::write(path, bytes).expect("place the candidate as the lock is taken");
+            }
+        }
+        Ok(got)
     }
     fn try_lock_shared(&self) -> io::Result<bool> {
         self.f.try_lock_shared()
     }
     fn unlock(&self) -> io::Result<()> {
-        self.f.unlock()
+        self.f.unlock()?;
+        if self.writer_lock {
+            let swap = {
+                let mut p = self.plan.lock().expect("plan");
+                p.writer_unlocks += 1;
+                if p.swap_after_unlock > 0 && p.writer_unlocks == p.swap_after_unlock {
+                    p.swap_store.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((vlog, bytes)) = swap {
+                std::fs::write(&vlog, bytes).expect("another purge finished between the locks");
+                let _ = std::fs::remove_file(vlog.with_file_name(format!("{NAME}.rewrite-pending")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -400,10 +446,22 @@ impl Vfs for Faults {
         if is_pending(path) && matches!(mode, OpenMode::CreateNew) && self.0.lock().expect("plan").refuse_new_pending {
             return Err(injected("a new rewrite"));
         }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let store = name == format!("{NAME}.vlog");
+        if store && matches!(mode, OpenMode::ReadWrite) {
+            let mut p = self.0.lock().expect("plan");
+            if p.renamed {
+                p.vlog_opens_after += 1;
+                if p.fail_vlog_open_after > 0 && p.vlog_opens_after == p.fail_vlog_open_after {
+                    return Err(injected("reading the store after the rewrite"));
+                }
+            }
+        }
         Ok(FaultFile {
             f: OsVfs.open(path, mode)?,
-            store: path.file_name().is_some_and(|n| n == format!("{NAME}.vlog").as_str()),
+            store,
             pending: is_pending(path),
+            writer_lock: name == format!("{NAME}.lock"),
             plan: self.0.clone(),
         })
     }
@@ -473,7 +531,10 @@ impl Drop for Dir {
 }
 
 fn fresh_dir(tag: &str) -> Dir {
-    let d = std::env::temp_dir().join(format!("storage-purge-resume-{tag}-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("storage-purge-resume-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
     Dir(d)
@@ -643,7 +704,11 @@ fn a_rename_whose_directory_sync_failed_is_not_done_and_names_the_purge() {
     let Ok(PurgeProgress::RenamedUnconfirmed { evidence, cause, renamed_now: true }) = &out else { panic!("{out:?}") };
     let evidence = *evidence;
     assert_eq!((evidence.purge_id, evidence.generation, evidence.source), (purge_id, 1, (0, evidence.head.txn - 1)), "{evidence:?}");
-    assert_eq!(recovered_in(cause), Some((Recovered { purge_id: Some(purge_id), generation: 1 }, false)), "{cause}");
+    assert_eq!(
+        recovered_in(cause),
+        Some((Recovered { purge_id: Some(purge_id), generation: 1, head: Some(evidence.head) }, false)),
+        "{cause}"
+    );
     assert!(cause.to_string().contains(&purge_id.to_hex()), "{cause}");
     let path = path_of(&d);
     let files = std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file");
@@ -1235,6 +1300,212 @@ fn the_completion_mark_never_overwrites_custom_authoritative_data() {
     assert!(cretula::storage::log::finished_purge(s.local()).is_some(), "the mark is in its own table");
 }
 
+#[test]
+fn kl_ta_repair_keeps_a_git_candidate_with_an_unrecognized_p1() {
+    use cretula::storage::LocalChange;
+    for (tag, kind) in [
+        ("kl-ta-p1-absent", None),
+        ("kl-ta-p1-wrong-kind", Some(ObjKind::PENDING)),
+        ("kl-ta-p1-wrong-layout", Some(ObjKind::BLOB)),
+    ] {
+        let d = fresh_dir(tag);
+        let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+        let mut m = b.maintain().expect("maintain");
+        let mut t = m.begin(WriteClass::Remedy, SpaceBudget::new(1 << 20)).expect("begin");
+        let purge_id = match kind {
+            Some(kind) => t.put_object(kind, b"unrecognized P1 record").expect("record"),
+            None => h(77),
+        };
+        t.set_local(LocalChange::SetRewrite(RewriteState::Masked { purge_id, plan_hash: h(78) })).expect("masked");
+        let hd = t.head();
+        t.commit(hd, Durability::Full).expect("commit");
+        drop(m);
+        drop(b);
+        let candidate = d.0.join(format!("{NAME}.rewrite-pending-git"));
+        let main = d.0.join(format!("{NAME}.vlog"));
+        let old = std::fs::read(&main).expect("main");
+        std::fs::write(&candidate, b"candidate").expect("candidate");
+        let out = LogBackend::open(OsVfs, &d.0, NAME, cfg());
+        assert!(out.is_err(), "{tag}: the open accepted an unrecognized P1");
+        assert_eq!(std::fs::read(candidate).expect("candidate kept"), b"candidate");
+        assert_eq!(std::fs::read(main).expect("main"), old);
+    }
+}
+
+#[test]
+fn kl_ta_omitting_a_reserved_table_does_not_allow_a_purge_to_replace_its_data() {
+    use cretula::storage::{LocalChange, UpperKind, UpperTable};
+    let mark = cretula::storage::log::PURGE_DONE_UPPER_ID;
+    for (tag, key, value) in [
+        ("app-mark-key", b"purge-done".as_slice(), b"app-value".to_vec()),
+        ("app-other-key", b"another-key".as_slice(), b"another-value".to_vec()),
+        ("app-marker-shaped", b"purge-done".as_slice(), vec![0; 48]),
+    ] {
+        let d = fresh_dir(tag);
+        let mut declared = cfg();
+        declared.upper.push(UpperTable { id: mark, name: "app", kind: UpperKind::Authoritative });
+        let z = {
+            let mut b = LogBackend::create(OsVfs, &d.0, NAME, declared).expect("store");
+            let z = seeded(&mut b);
+            let mut t = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 20)).expect("begin");
+            t.set_local(LocalChange::PutUpper { table: mark, key: key.to_vec(), value: value.clone() }).expect("put");
+            let hd = t.head();
+            t.commit(hd, Durability::Full).expect("commit");
+            z
+        };
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open without declaration");
+        with_judge(|j| {
+            let req = request(&b, &z);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(&out, Ok(PurgeOutcome::MaskedPendingRewrite { reason: PendingReason::Rewrite(r) }) if r.contains("purge-mark-table-in-use")), "{tag}: {out:?}");
+        });
+        assert_eq!(b.snapshot().expect("snapshot").local().upper.get(&(mark, key.to_vec())), Some(&value));
+    }
+}
+
+#[test]
+fn kl_ta_candidate_adoption_checks_the_completion_table() {
+    use cretula::storage::{UpperKind, UpperTable};
+    let d = fresh_dir("candidate-completion-table");
+    let (_, candidate) = interrupted(&d.0, Left::Valid);
+    let main = d.0.join(format!("{NAME}.vlog"));
+    let old = std::fs::read(&main).expect("main");
+    let mut declared = cfg();
+    declared.upper.push(UpperTable { id: cretula::storage::log::PURGE_DONE_UPPER_ID, name: "app", kind: UpperKind::Authoritative });
+    let out = LogBackend::open(OsVfs, &d.0, NAME, declared);
+    let err = out.err().expect("open must refuse the marker table collision");
+    assert!(err.to_string().contains("purge-mark-table-in-use"), "{err}");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+    assert_eq!(std::fs::read(main).expect("main"), old);
+}
+
+#[test]
+fn kl_ta_local_recovery_refuses_a_candidate_with_a_tail() {
+    let d = fresh_dir("local-candidate-tail");
+    let (_, mut candidate) = interrupted(&d.0, Left::Valid);
+    candidate.extend_from_slice(b"trailing bytes");
+    std::fs::write(pending_of(&d), &candidate).expect("append tail");
+    let main = d.0.join(format!("{NAME}.vlog"));
+    let old = std::fs::read(&main).expect("main");
+    let out = LogBackend::open(OsVfs, &d.0, NAME, cfg());
+    assert!(out.is_err(), "local recovery must refuse candidate with trailing bytes");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+    assert_eq!(std::fs::read(main).expect("main"), old);
+}
+
+#[test]
+fn kl_ta_locked_store_pending_checks_trailing_bytes() {
+    use cretula::storage::log::LockedStore;
+    let d = fresh_dir("locked-store-pending-tail");
+    let (_, mut candidate) = interrupted(&d.0, Left::Valid);
+    candidate.extend_from_slice(b"tail");
+    std::fs::write(pending_of(&d), &candidate).expect("append tail");
+    let mut locked = LockedStore::lock(OsVfs, &d.0, NAME, cfg()).expect("lock");
+    let err = locked.pending().expect_err("LockedStore::pending must refuse a purge candidate with trailing bytes");
+    assert!(err.to_string().contains("bytes outside its committed log"), "{err}");
+    let err = locked.discard_pending().expect_err("discard_pending must keep a tampered purge candidate");
+    assert!(err.to_string().contains("bytes outside its committed log"), "{err}");
+    assert_eq!(std::fs::read(pending_of(&d)).expect("candidate kept"), candidate);
+}
+
+#[test]
+fn kl_ta_compact_does_not_launder_0e5e_application_data() {
+    use cretula::storage::{LocalChange, UpperKind, UpperTable};
+    let mark = cretula::storage::log::PURGE_DONE_UPPER_ID;
+    let compact = |b: &mut LogBackend<OsVfs>| {
+        let generation = b.meta().generation;
+        let mut m = b.maintain().expect("maintain");
+        let plan = {
+            let s = m.snapshot().expect("snapshot");
+            RewritePlan {
+                purpose: RewritePurpose::Compact,
+                base: StoreIdentity { store_uuid: UUID, generation, txn: s.head().txn },
+                base_head: s.head(),
+                base_local: s.local_hash().expect("local hash"),
+                keep: reachable(&*s, &replay::WALKER).expect("reachable"),
+            }
+        };
+        m.rewrite(&plan, &replay::WALKER).expect("compact");
+    };
+
+    // Attack path: Purge 1 -> app overwrites (0x0E5E, "purge-done") with a
+    // 48-byte value sharing Purge 1's source suffix -> Compact -> reopen
+    // without declaring 0x0E5E -> Purge 2 must refuse and keep app data.
+    {
+        let d = fresh_dir("compact-0e5e-launder");
+        let z2 = rec("t", "z2", vec![("name", s("second-secret-launder")), ("tag", s("delta"))]);
+        let source_1 = {
+            let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+            let z = seeded(&mut b);
+            raw(&mut b, "second", &[("t", "z2", Some(&z2))]);
+            with_judge(|j| {
+                let req = request(&b, &z);
+                let pv = trash::preview_purge(&b, &req, j).expect("preview 1");
+                let claim = purge_claim(&req, pv.plan_hash);
+                let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+                assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 1 })), "{out:?}");
+            });
+            let (_, src) = cretula::storage::log::finished_purge(b.snapshot().expect("s").local()).expect("purge 1 mark");
+            src
+        };
+        let mut forged = vec![0xAAu8; 32];
+        forged.extend_from_slice(&source_1.0.to_be_bytes());
+        forged.extend_from_slice(&source_1.1.to_be_bytes());
+        assert_eq!(forged.len(), 48);
+        {
+            let mut declared = cfg();
+            declared.upper.push(UpperTable { id: mark, name: "app", kind: UpperKind::Authoritative });
+            let mut b = LogBackend::open(OsVfs, &d.0, NAME, declared).expect("open declared");
+            let mut t = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 20)).expect("begin");
+            t.set_local(LocalChange::PutUpper { table: mark, key: b"purge-done".to_vec(), value: forged.clone() }).expect("put");
+            let hd = t.head();
+            t.commit(hd, Durability::Full).expect("commit");
+            compact(&mut b);
+            assert_eq!(b.meta().generation, 2);
+        }
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open omitting 0x0E5E");
+        with_judge(|j| {
+            let req = request(&b, &z2);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 2");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(
+                matches!(&out, Ok(PurgeOutcome::MaskedPendingRewrite { reason: PendingReason::Rewrite(r) }) if r.contains("purge-mark-table-in-use")),
+                "Compact must not launder app 0x0E5E data: {out:?}"
+            );
+        });
+        assert_eq!(b.snapshot().expect("snapshot").local().upper.get(&(mark, b"purge-done".to_vec())), Some(&forged));
+    }
+
+    // Legitimate path: Purge 1 -> normal commit -> Compact -> Purge 2 succeeds.
+    {
+        let d = fresh_dir("compact-0e5e-legit");
+        let z2 = rec("t", "z2", vec![("name", s("second-secret-legit")), ("tag", s("delta"))]);
+        let mut b = LogBackend::create(OsVfs, &d.0, NAME, cfg()).expect("store");
+        let z = seeded(&mut b);
+        raw(&mut b, "second", &[("t", "z2", Some(&z2))]);
+        with_judge(|j| {
+            let req = request(&b, &z);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 1");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 1 })), "{out:?}");
+        });
+        raw(&mut b, "after-p1", &[]);
+        compact(&mut b);
+        assert_eq!(b.meta().generation, 2);
+        with_judge(|j| {
+            let req = request(&b, &z2);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview 2");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 3 })), "legitimate Purge->Compact->Purge must succeed: {out:?}");
+        });
+    }
+}
+
 /// A resume whose directory sync under its locks fails again
 /// on a rename an earlier call made renamed nothing this time; confirmed,
 /// it gives the renamed file's head.
@@ -1263,4 +1534,215 @@ fn a_resume_that_only_rechecks_a_rename_wrote_nothing() {
     let done = trash::purge_resume_receipt_on(Faults::default(), &path_of(&d), Some(&evidence), NOW);
     assert!(matches!(done.result, Ok(PurgeProgress::Done { wrote: false, .. })), "{done:?}");
     assert_eq!((done.call.store, done.call.renamed, done.call.head), (false, false, Some(evidence.head)));
+}
+
+/// Hides the pending rewrite and arms `vfs` to put `bytes` back when the
+/// writer lock is taken for the `lock`-th time.
+fn appear_on_lock(d: &Dir, vfs: &Faults, bytes: &[u8], lock: u32) {
+    let pending = pending_of(d);
+    assert!(std::fs::read(&pending).expect("candidate") == bytes, "the bytes are this purge's rewrite");
+    std::fs::remove_file(&pending).expect("hide the candidate until the lock");
+    vfs.set(|p| {
+        p.refuse_new_pending = true;
+        p.place_on_lock = lock;
+        p.late_pending = Some((pending, bytes.to_vec()));
+    });
+}
+
+/// The resume's kept maintenance is the one that adopts a candidate which
+/// was not on disk for the open or the maintenance before it. That adoption
+/// is this call's: `Done` with `wrote`, `renamed`, and the new file's head,
+/// with evidence and without it. A confirmation of evidence alone would
+/// report that this call wrote nothing.
+#[test]
+fn a_candidate_that_appears_as_maintenance_locks_is_reported_adopted() {
+    for with_evidence in [false, true] {
+        let d = fresh_dir(&format!("late-adopt-{with_evidence}"));
+        let (purge_id, rewrite) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("late-adopt-twin-{with_evidence}"));
+        assert_eq!(evidence.purge_id, purge_id);
+        let vfs = Faults::default();
+        // Lock 1 is the maintenance the resume drops; lock 2 is the one it keeps.
+        appear_on_lock(&d, &vfs, &rewrite, 2);
+        let old = std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file");
+        let recovery = with_evidence.then_some(evidence);
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), recovery.as_ref(), NOW);
+        let locks = vfs.0.lock().expect("plan").writer_locks;
+        assert!(
+            matches!(r.result, Ok(PurgeProgress::Done { purge_id: p, generation: 1, wrote: true, after: None }) if p == purge_id),
+            "with_evidence {with_evidence}, locks {locks}: {:?}",
+            r.result
+        );
+        assert!(r.call.renamed && !r.call.rewritten && r.call.head == Some(evidence.head), "with_evidence {with_evidence}: {:?}", r.call);
+        assert!(std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file") == rewrite, "the candidate that appeared was adopted");
+        assert!(std::fs::read(d.0.join(format!("{NAME}.vlog"))).expect("store file") != old);
+        finished(&d, "late-adopt");
+    }
+}
+
+/// Evidence of this purge (same store, genesis, and purge id) that differs
+/// in only `head`, `local_hash`, or `source` does not adopt the candidate,
+/// including when the candidate appears as the kept maintenance takes its
+/// lock. The pending file and the store file stay byte for byte.
+#[test]
+fn same_purge_evidence_differing_in_one_field_is_not_adopted() {
+    for (at, late) in [("head", false), ("local_hash", false), ("source", true)] {
+        let d = fresh_dir(&format!("ev-field-{at}-{late}"));
+        let (purge_id, rewrite) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("ev-field-twin-{at}-{late}"));
+        assert_eq!(evidence.purge_id, purge_id);
+        let forged = match at {
+            "head" => RenamedRewrite { head: cretula::storage::Head { commit: h(0x44), ..evidence.head }, ..evidence },
+            "local_hash" => RenamedRewrite { local_hash: h(0x55), ..evidence },
+            "source" => RenamedRewrite { source: (evidence.source.0, evidence.source.1.saturating_add(1)), ..evidence },
+            _ => unreachable!(),
+        };
+        assert_eq!((forged.store_uuid, forged.genesis, forged.purge_id), (evidence.store_uuid, evidence.genesis, evidence.purge_id));
+        let vlog = d.0.join(format!("{NAME}.vlog"));
+        let old = std::fs::read(&vlog).expect("store file");
+        let vfs = Faults::default();
+        if late {
+            appear_on_lock(&d, &vfs, &rewrite, 2);
+        } else {
+            vfs.set(|p| p.refuse_new_pending = true);
+        }
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), Some(&forged), NOW);
+        let locks = vfs.0.lock().expect("plan").writer_locks;
+        assert!(
+            matches!(&r.result, Err(PurgeStop::Refused(PurgeRefusal::RecoveryUnproven { at: got })) if *got == "candidate"),
+            "{at} late {late}, locks {locks}: {:?}",
+            r.result
+        );
+        assert!(!r.call.renamed && !r.call.rewritten, "{at}: this call adopted nothing: {:?}", r.call);
+        assert!(std::fs::read(pending_of(&d)).expect("kept") == rewrite, "{at}: the pending file is kept byte for byte");
+        assert!(std::fs::read(&vlog).expect("store file") == old, "{at}: the store file is the old one");
+        let vfs = Faults::default();
+        vfs.set(|p| p.refuse_new_pending = true);
+        let adopted = trash::purge_resume_on(vfs, &path_of(&d), Some(&evidence), NOW);
+        assert!(matches!(adopted, Ok(PurgeProgress::Done { purge_id: p, generation: 1, .. }) if p == purge_id), "{at}: {adopted:?}");
+        assert!(std::fs::read(&vlog).expect("store file") == rewrite, "{at}: the matching evidence adopts that file");
+        finished(&d, at);
+    }
+}
+
+/// The rewrite checked the new file before it returned. A read of that
+/// file failing afterwards still reports the head the check already
+/// verified: `Done` does not arrive without it.
+#[test]
+fn a_finished_rewrite_reports_its_verified_head_when_a_later_read_fails() {
+    let d = fresh_dir("head-after");
+    interrupted(&d.0, Left::Absent);
+    let vfs = Faults::default();
+    vfs.set(|p| p.fail_vlog_open_after = 2);
+    let r = trash::purge_resume_receipt_on(vfs, &path_of(&d), None, NOW);
+    assert!(matches!(r.result, Ok(PurgeProgress::Done { generation: 1, wrote: true, after: None, .. })), "{:?}", r.result);
+    let fresh = open_os(&path_of(&d)).expect("the renamed file opens").head();
+    assert_eq!(r.call.head, Some(fresh), "verified head, not a later sample: {:?}", r.call);
+    assert!(r.call.rewritten && r.call.renamed, "{:?}", r.call);
+    finished(&d, "head-after");
+}
+
+/// Another purge finishes in the gap after the first maintenance releases
+/// its locks and before the next one. This call must not report the earlier
+/// purge, or that purge's head, as its own `Done`.
+#[test]
+fn a_purge_finished_between_maintenance_locks_is_not_reported_as_this_one() {
+    for with_evidence in [false, true] {
+        let d = fresh_dir(&format!("between-locks-{with_evidence}"));
+        let (p1, pending) = interrupted(&d.0, Left::Valid);
+        let evidence = evidence_of_pending(&d, &format!("between-locks-twin-{with_evidence}"));
+        assert_eq!(evidence.purge_id, p1);
+        let vlog = d.0.join(format!("{NAME}.vlog"));
+        let vlog_before = std::fs::read(&vlog).expect("store before the other purge");
+        let pending_bytes = std::fs::read(pending_of(&d)).expect("candidate");
+        assert_eq!(pending_bytes, pending);
+        let done = trash::purge_resume_os(&path_of(&d), None);
+        assert!(matches!(done, Ok(PurgeProgress::Done { purge_id, generation: 1, .. }) if purge_id == p1), "{done:?}");
+        let a = rec("t", "a", vec![("name", s("ann")), ("tag", s("alpha"))]);
+        let mut b = LogBackend::open(OsVfs, &d.0, NAME, cfg()).expect("open after the first purge");
+        let p2 = with_judge(|j| {
+            let req = request(&b, &a);
+            let pv = trash::preview_purge(&b, &req, j).expect("preview");
+            let claim = purge_claim(&req, pv.plan_hash);
+            let out = trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent(&pv), &approve(&pv), j, &PurgeOptions::new(NOW));
+            assert!(matches!(out, Ok(PurgeOutcome::Done { generation: 2, .. })), "{out:?}");
+            cretula::storage::log::finished_purge(b.snapshot().expect("s").local()).expect("mark").0
+        });
+        assert_ne!(p2, p1);
+        let other = std::fs::read(&vlog).expect("the other purge's file");
+        drop(b);
+        std::fs::write(&vlog, &vlog_before).expect("restore the interrupted store");
+        std::fs::write(pending_of(&d), &pending_bytes).expect("restore the candidate");
+        let _ = std::fs::remove_file(d.0.join(format!("{NAME}.vidx")));
+        let _ = std::fs::remove_file(d.0.join(format!("{NAME}.vidx.tmp")));
+        std::fs::remove_file(pending_of(&d)).expect("hide the candidate until the lock");
+        let vfs = Faults::default();
+        vfs.set(|p| {
+            p.refuse_new_pending = true;
+            p.place_on_lock = 1;
+            p.late_pending = Some((pending_of(&d), pending_bytes.clone()));
+            p.swap_after_unlock = 1;
+            p.swap_store = Some((vlog.clone(), other.clone()));
+        });
+        let recovery = with_evidence.then_some(evidence);
+        let r = trash::purge_resume_receipt_on(vfs.clone(), &path_of(&d), recovery.as_ref(), NOW);
+        let (locks, unlocks) = {
+            let plan = vfs.0.lock().expect("plan");
+            (plan.writer_locks, plan.writer_unlocks)
+        };
+        assert_eq!(std::fs::read(&vlog).expect("store file"), other, "with_evidence {with_evidence}: locks {locks} unlocks {unlocks}");
+        assert!(
+            !matches!(r.result, Ok(PurgeProgress::Done { purge_id, .. }) if purge_id == p1),
+            "with_evidence {with_evidence}: stale purge reported: {:?}",
+            r.result
+        );
+        assert_ne!(r.call.head, Some(evidence.head), "with_evidence {with_evidence}: stale head: {:?}", r.call);
+        if with_evidence {
+            assert!(matches!(r.result, Err(PurgeStop::Refused(PurgeRefusal::RecoveryUnproven { .. }))), "{:?}", r.result);
+        } else {
+            assert!(matches!(r.result, Err(PurgeStop::Refused(PurgeRefusal::NoPurge))), "{:?}", r.result);
+        }
+    }
+}
+
+/// The new file is written and synced, then its rename fails. The receipt
+/// says this call wrote that file and did not rename it.
+#[test]
+fn a_synced_candidate_whose_rename_fails_was_written() {
+    let d = fresh_dir("rename-kept");
+    interrupted(&d.0, Left::Absent);
+    let vfs = Faults::default();
+    vfs.set(|p| p.refuse_renames = 1);
+    let r = trash::purge_resume_receipt_on(vfs, &path_of(&d), None, NOW);
+    assert!(r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    assert!(pending_of(&d).exists(), "the candidate is kept");
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
+}
+
+/// Mythos C-4: `rebuild` leaves the old store file beside the store
+/// (`<name>-backup-<txn>.vlog`, or `.vlog.tmp` when the rebuild was cut
+/// short), which a purge does not rewrite. The formal preview names both
+/// (names only), and names no other store's file or extension.
+#[test]
+fn mythos_c4_the_formal_preview_names_the_engine_copies_beside_the_store() {
+    let dir = pf::Dir::new("engine-copies");
+    pf::create(OsVfs, &dir.0);
+    let at = pf::path(&dir.0);
+    let snap = open_os(&at).expect("snapshot");
+    let req = pf::request(&snap, &pf::secret(), "purger", "copies");
+    assert!(trash::preview_purge_local(&snap, &req).expect("preview").engine_copies.is_empty(), "none yet");
+    drop(snap);
+    let copy = format!("{}-backup-7.vlog", pf::NAME);
+    let left = format!("{}-backup-8.vlog.tmp", pf::NAME);
+    let vlog = std::fs::read(dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    std::fs::write(dir.0.join(&copy), &vlog).expect("the copy rebuild publishes");
+    std::fs::write(dir.0.join(&left), &vlog).expect("the copy an interrupted rebuild leaves");
+    std::fs::write(dir.0.join(format!("{}-backup-9.vidx", pf::NAME)), b"not a store copy").expect("another extension");
+    std::fs::write(dir.0.join("other-backup-7.vlog"), b"another store").expect("another store's copy");
+    let snap = open_os(&at).expect("snapshot");
+    let pv = trash::preview_purge_local(&snap, &req).expect("preview");
+    assert_eq!(pv.engine_copies, vec![copy.clone(), left.clone()]);
+    assert_eq!(trash::engine_copies(&dir.0, pf::NAME).expect("list"), pv.engine_copies);
+    let holding = dir.holding(pf::SECRET.as_bytes());
+    assert!(holding.contains(&copy) && holding.contains(&left), "both copies hold the value the purge erases: {holding:?}");
 }

@@ -1042,7 +1042,7 @@ fn nineteen_closes_only_by_a_retraction_of_the_targets_actor_or_the_owner() {
 
 // ---------------------------------------------------------------- adoption and revert step rule
 
-/// `e8-step-10` decides no adoption or revert (`rule-undecided`). When adoption
+/// `e8-step-11` decides no adoption or revert (`rule-undecided`). When adoption
 /// or revert handling is wired the decision changes, and so must the rule id.
 #[test]
 fn adoptions_are_undecided_and_the_rule_id_is_locked_to_it() {
@@ -1059,7 +1059,7 @@ fn adoptions_are_undecided_and_the_rule_id_is_locked_to_it() {
         let got = cretula::guard::gate::E8_STEP.first_verdict(view.trust(), code, &Hash([1; 32]), &rec);
         assert_eq!(got, Some(cretula::j1_step::E8_UNDECIDED), "{code:?}");
     }
-    assert_eq!(StepRule::e8().id(), b"e8-step-10", "a new adoption decision needs a new rule id");
+    assert_eq!(StepRule::e8().id(), b"e8-step-11", "a new adoption decision needs a new rule id");
 }
 
 // ---------------------------------------------------------------- injection

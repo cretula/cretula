@@ -3,8 +3,11 @@
 //! Snapshot and Release trust for a formal pack.
 //!
 //! The reader calls the evidence codec. It does not open a store, read Git,
-//! or write. A trust file's CRC is structural. [`judge`] verifies the anchor
-//! chain, every release signature, and the device path. The first path seal
+//! or write. A trust file's CRC is structural. [`judge`] opens the trust
+//! file (which verifies the anchor chain and the release seals of the
+//! anchor's own release keys), then checks the signature of each device path
+//! seal whose key the anchor chain ever named as a release key; a seal by any
+//! other key is not checked and voids the path from it on. The first path seal
 //! must be the caller's built-in `seal_id`. Decoding a seal does not grant
 //! that exemption, and an empty path is not a first install from the network.
 //!
@@ -15,7 +18,7 @@
 //!
 //! [`position_status`] and [`AnchorView::is_withdrawn`] are both called.
 //! `position_status` does not re-check path signatures, so this module checks
-//! them first. The release floor moves only after the new anchor has
+//! the release-key ones itself, after the trust file is open. The release floor moves only after the new anchor has
 //! verified and `position_status` on the device's whole stored path returns
 //! `Voided { last_good }`, and then only to that `last_good`. `Valid`,
 //! `ReleaseMismatch`, `ReleaseBehind`, and a `last_good` named by the file
@@ -172,7 +175,11 @@ impl Judgment {
 
 /// Verifies `trust` and judges `device.path` under the new anchor.
 ///
-/// Path signatures are checked before [`position_status`]. The first seal's
+/// The path's seals must be well-formed release seals before the trust file
+/// is opened. The signature of each one whose key the anchor chain ever
+/// named as a release key is checked after the file's [`position_status`]
+/// and before anything is returned; a seal by any other key voids the path
+/// from it on whatever its signature says, and is not checked. The first seal's
 /// id must equal [`Device::builtin_seal_id`]. The anchor is verified with
 /// the caller's anchor floor and an empty release floor; that result is not
 /// adopted. The release floor then stays, clears, or becomes `last_good`
@@ -187,8 +194,18 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
     if device.path.is_empty() {
         return Err(TrustFault::pack("pack-path-empty"));
     }
+    if device.path.iter().any(|seal| seal.scope != Scope::Release || seal.check().is_err()) {
+        return Err(TrustFault::pack("pack-path-signature"));
+    }
+    let (bundle, kept) = open_for(trust, genesis, device.floor, device.path)?;
+    // A seal whose key the anchor chain never named as a release key breaks
+    // the cut rules, so `position_status` voids the path from it on: neither
+    // it nor a later seal is kept or vouches for an earlier one. Its
+    // signature is not checked, as in the trust file (ATK-2), so a stored
+    // path of such seals costs no signature check each.
+    let view = bundle.view();
     for seal in device.path {
-        if seal.scope != Scope::Release || seal.check().is_err() || seal.verify_sig().is_err() {
+        if view.ever_role(seal.sig.key()) == Some(Role::Release) && seal.verify_sig().is_err() {
             return Err(TrustFault::pack("pack-path-signature"));
         }
     }
@@ -197,7 +214,6 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
     if first_id != *device.builtin_seal_id {
         return Err(TrustFault::pack("pack-not-builtin"));
     }
-    let (bundle, kept) = open_for(trust, genesis, device.floor, device.path)?;
     Ok(Judgment {
         bundle,
         kept,
@@ -213,7 +229,9 @@ pub fn judge(trust: &[u8], genesis: &Hash, device: &Device<'_>) -> Result<Judgme
 ///
 /// [`TrustFault::Pack`] `pack-tail-bytes` when the bytes are not in the file,
 /// `pack-tail-id` when they are not the chain endpoint, `release-withdrawn`
-/// or `release-endpoint-key` when the endpoint is not a pack the device may move to.
+/// or `release-endpoint-key` when the endpoint is not a pack the device may move to
+/// (`release-withdrawn` also when a listed-withdrawn seal of the chain seals
+/// the same body).
 pub fn admit_release(judgment: &Judgment, path: &[Seal], seal_ce: &[u8], after: u64) -> Result<(u64, Hash), TrustFault> {
     if judgment.kept == 0 {
         return Err(TrustFault::pack("pack-not-builtin"));
@@ -221,15 +239,15 @@ pub fn admit_release(judgment: &Judgment, path: &[Seal], seal_ce: &[u8], after: 
     let kept = path.get(..judgment.kept).ok_or(TrustFault::pack("pack-path-signature"))?;
     let head = kept.last().ok_or(TrustFault::pack("pack-not-builtin"))?;
     let view = judgment.bundle.view();
-    let (target_seq, id, key) = {
+    let (target_seq, id, key, root) = {
         let target = match_tail(judgment, seal_ce)?;
         let id = target.id().map_err(|_| TrustFault::pack("pack-tail-bytes"))?;
-        (target.seq, id, target.sig.key().clone())
+        (target.seq, id, target.sig.key().clone(), target.root)
     };
     if target_seq <= after || target_seq <= head.seq {
         return Err(TrustFault::pack("release-behind"));
     }
-    if view.is_withdrawn(target_seq, &id) {
+    if view.is_withdrawn(target_seq, &id) || judgment.bundle.withdraws_body(&root) {
         return Err(TrustFault::pack("release-withdrawn"));
     }
     if !view.may_sign(Role::Release, &key) {

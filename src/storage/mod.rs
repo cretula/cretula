@@ -105,6 +105,8 @@ raw_pub! { pub mod crash; }
 mod local;
 raw_pub! { pub mod log; }
 mod logfmt;
+#[cfg(test)]
+mod robust_read;
 mod ordered;
 raw_pub! { pub mod mem; }
 /// Work counters for storage regression tests.
@@ -1318,6 +1320,10 @@ pub struct RewriteReport {
     pub bytes_before: u64,
     /// Size after.
     pub bytes_after: u64,
+    /// Head of the file the rewrite published, transaction included.
+    /// A log rewrite checks it against the file read back before returning
+    /// this report, so a caller does not sample the head again.
+    pub head: Head,
 }
 
 /// A purge's rewrite writes its completion mark into upper table
@@ -1330,10 +1336,15 @@ pub struct RewriteReport {
 /// # Errors
 ///
 /// [`Error::Invalid`] naming `purge-mark-table-in-use`.
-pub(crate) fn check_mark_table(cfg: &BackendConfig, purpose: &RewritePurpose) -> Result<()> {
-    if matches!(purpose, RewritePurpose::Purge { .. }) && cfg.upper.iter().any(|t| t.id == log::PURGE_DONE_UPPER_ID) {
+pub(crate) fn check_mark_table(cfg: &BackendConfig, local: &LocalState, proven: Option<(Hash, (u64, u64))>) -> Result<()> {
+    let table = log::PURGE_DONE_UPPER_ID;
+    if cfg.upper.iter().any(|t| t.id == table)
+        || local.upper.keys().any(|(id, key)| {
+            *id == table && (key != log::PURGE_DONE_KEY || proven.is_none() || log::finished_purge(local) != proven)
+        })
+    {
         return Err(Error::invalid(
-            "purge-mark-table-in-use: the store declares upper table 0x0E5E, where a purge's rewrite records its completion",
+            "purge-mark-table-in-use: upper table 0x0E5E is declared or contains data of unproven ownership",
         ));
     }
     Ok(())
@@ -1348,23 +1359,33 @@ pub(crate) const PURGE_GIT_RECORD: &[u8] = b"cretula/v1/purge-git-p1-record\0";
 /// Whether the purge in progress in `r` (`Masked` or `Rewriting`) is bound to
 /// a Git plan, read from its durable masking-phase record. Only the Git
 /// resume may rename such a purge's rewrite into place. A Git-bound purge
-/// writes its record in the same commit as the state, so a state without
-/// a stored blob record is no Git purge (the storage layer's own rewrites
-/// of a bare state); the purge layer refuses to finish such a purge for
-/// want of its credential.
+/// writes its record in the same commit as the state. Bare storage states
+/// are accepted by low-level rewrites, but discarding a Git candidate
+/// requires a recognizable local credential or no purge in progress.
 ///
 /// # Errors
 ///
 /// Read errors (nothing is renamed or removed on them).
-pub(crate) fn purge_bound(r: &dyn BackendRead) -> Result<bool> {
+pub(crate) fn purge_bound(r: &dyn BackendRead, require_credential: bool) -> Result<bool> {
     let purge_id = match &r.local().rewrite {
         RewriteState::None => return Ok(false),
         RewriteState::Masked { purge_id, .. } | RewriteState::Rewriting { purge_id, .. } => *purge_id,
     };
-    Ok(match r.object(&purge_id)? {
-        Some(o) => o.kind == ObjKind::BLOB && o.bytes.starts_with(PURGE_GIT_RECORD),
-        None => false,
-    })
+    if let Some(o) = r.object(&purge_id)?.filter(|o| o.kind == ObjKind::BLOB) {
+        if o.bytes.starts_with(PURGE_GIT_RECORD) {
+            return Ok(true);
+        }
+        if require_credential
+            && let Ok(cred) = crate::guard::erase::ScanCredential::decode(&o.bytes)
+            && !matches!(r.local().rewrite, RewriteState::Masked { plan_hash, .. } if plan_hash != cred.plan_hash)
+        {
+            return Ok(false);
+        }
+    }
+    if require_credential {
+        return Err(Error::invalid("purge-p1-unproven: the purge in progress has no recognizable P1 record"));
+    }
+    Ok(false)
 }
 
 /// The allowed [`RewriteState`] changes inside a maintenance transaction:
@@ -1502,6 +1523,59 @@ pub trait BackendRead {
     fn file_identity(&self) -> Option<FileIdentity> {
         None
     }
+    /// Where this view's state came from in this process ([`ViewOrigin`]);
+    /// `None` for a view that cannot say (a proxy, a candidate).
+    #[doc(hidden)]
+    fn origin(&self) -> Option<ViewOrigin> {
+        None
+    }
+}
+
+/// Where the state a view reads came from, in this process only (never
+/// stored, never compared across processes): [`BackendRead::origin`].
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ViewOrigin {
+    /// The open store the view belongs to: one handle and every view and
+    /// transaction it gives. No other open in the process has this number.
+    pub open: u64,
+    /// The write transaction this view is, when it is one.
+    pub txn: Option<u64>,
+    /// The write transaction of this open whose commit made the committed
+    /// state the view reads, when this process committed it through this
+    /// open and the commit returned success.
+    pub committed_by: Option<u64>,
+}
+
+static ORIGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number no other open or transaction of this process has.
+pub(crate) fn next_origin() -> u64 {
+    ORIGINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The commits an open made, by the committed state they made
+/// (`(generation, txn)`); the latest few.
+#[derive(Default)]
+pub(crate) struct Committed(std::sync::Mutex<VecDeque<((u64, u64), u64)>>);
+
+impl Committed {
+    const KEEP: usize = 64;
+
+    /// The commit of transaction `by` made state `at`.
+    pub(crate) fn note(&self, at: (u64, u64), by: u64) {
+        let mut q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len() >= Self::KEEP {
+            q.pop_front();
+        }
+        q.push_back((at, by));
+    }
+
+    /// The transaction whose commit made state `at`, if this open made it.
+    pub(crate) fn by(&self, at: (u64, u64)) -> Option<u64> {
+        let q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.iter().rev().find(|(s, _)| *s == at).map(|(_, b)| *b)
+    }
 }
 
 /// Which state of which store file a view reads: the id, the
@@ -1556,6 +1630,14 @@ pub trait BackendTxn: BackendRead {
     /// The index layer reads it at publish to hide masked versions whose
     /// hash, and so whose table root, did not change.
     fn masked(&self) -> Vec<Hash>;
+    /// Hashes this transaction masks through [`BackendTxn::mask_object`]
+    /// whose full form the store file it started from already holds,
+    /// ascending: committing leaves those full bytes in the file until a
+    /// whole-file rewrite. Empty for a backend that keeps no replaced
+    /// bytes.
+    fn masked_in_file(&self) -> Vec<Hash> {
+        Vec::new()
+    }
     /// Sets a key.
     fn kv_put(&mut self, space: Kv, key: &[u8], val: &[u8]) -> Result<()>;
     /// Deletes a key. A key that is not visible is a no-op that writes and
@@ -1606,6 +1688,24 @@ pub trait BackendTxn: BackendRead {
 }
 
 raw_pub! {
+/// Crate-only witness that a Git-bound rewrite gate comes from the engine's
+/// formal Git purge entry points. Public with `raw` only; cannot be
+/// constructed outside this crate.
+#[doc(hidden)]
+pub struct BoundGate<'a>(&'a mut dyn FnMut() -> Result<()>);
+}
+
+impl<'a> BoundGate<'a> {
+    pub(crate) fn new(check: &'a mut dyn FnMut() -> Result<()>) -> Self {
+        Self(check)
+    }
+
+    pub(crate) fn check(&mut self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+raw_pub! {
 /// A maintenance session: holds the writer lock and the exclusive open
 /// lock until dropped. Public with `raw` only.
 pub trait Maintenance {
@@ -1623,10 +1723,34 @@ pub trait Maintenance {
     /// [`Maintenance::rewrite`] for a purge bound to a Git plan. The
     /// new file is written and synced and the file in force checked to be
     /// the one it copies; `gate` (the Git source check) runs immediately
-    /// before the rename. An error of `gate` renames nothing and returns as
-    /// it is, the complete new file left as the pending file.
+    /// before the rename. An error after that sync that leaves the new file
+    /// in place (the Git check, the check of the file, or the rename)
+    /// returns as it is. On a log store [`Self::rewrite_kept_candidate`]
+    /// is then true.
     #[doc(hidden)]
-    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut dyn FnMut() -> Result<()>) -> Result<RewriteReport>;
+    fn rewrite_bound(&mut self, plan: &RewritePlan, walker: &dyn ObjectWalker, gate: &mut BoundGate<'_>) -> Result<RewriteReport>;
+    /// Whether the last [`Self::rewrite`] or [`Self::rewrite_bound`] of this
+    /// session wrote and synced the new file and then left it in place: the
+    /// Git check refused the rename, or the check of that file or the rename
+    /// itself failed. False when the rewrite did not get that far, or the
+    /// failure removed the file. A memory backend runs its check before it
+    /// changes anything, so this stays false.
+    ///
+    /// A wrapper must forward this method (包裝器必須轉發). A wrapper that
+    /// does not reports that no candidate was kept.
+    #[doc(hidden)]
+    fn rewrite_kept_candidate(&self) -> bool;
+    /// The purge rewrite this maintenance session itself renamed into place
+    /// and read back, head included. `None` when this session renamed
+    /// nothing: an earlier recovery stored on the backend is not this
+    /// session's. A caller still holding the session reads it here: the
+    /// session borrows the backend, so the backend method is not reachable
+    /// until the session is dropped.
+    ///
+    /// A wrapper must forward this method (包裝器必須轉發). A wrapper that
+    /// does not reports that this session renamed nothing.
+    #[doc(hidden)]
+    fn last_recovered(&self) -> Option<log::Recovered>;
     /// Under the session's locks, renames into place the complete
     /// rewrite of the Git-bound purge in progress left as the pending file:
     /// synced, its identity judged against the file in force, and `gate`
@@ -1635,7 +1759,7 @@ pub trait Maintenance {
     /// rewrite is removed. `None` when nothing was renamed. Backends
     /// without files have nothing to do.
     #[doc(hidden)]
-    fn adopt_bound_pending(&mut self, gate: &mut dyn FnMut() -> Result<()>) -> Result<Option<log::Recovered>> {
+    fn adopt_bound_pending(&mut self, gate: &mut BoundGate<'_>) -> Result<Option<log::Recovered>> {
         let _ = gate;
         Ok(None)
     }

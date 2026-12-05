@@ -79,3 +79,21 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
+
+Wycheproof test vectors
+-----------------------
+The signature-verification vectors in testdata/wycheproof/ were converted
+from Project Wycheproof:
+
+https://github.com/C2SP/wycheproof
+
+Commit c0cfeee0654850a5f407628a00381e6e685227cd.
+Copyright 2016-2026 The Wycheproof Authors.
+Licensed under the Apache License, Version 2.0:
+
+https://www.apache.org/licenses/LICENSE-2.0
+
+The conversion keeps public keys, messages, and signatures. It does not
+copy secret key fields. testdata/wycheproof/SOURCE.txt lists each source
+file and its SHA-256. Those vectors are not part of the cretula
+implementation; the tests use them only to check verification.

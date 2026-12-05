@@ -10,6 +10,8 @@
 //! only.
 
 #![cfg(feature = "store")]
+// The helpers below serve the Unix-only cases too; elsewhere some go unused.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 mod ci_common;
 mod e4_common;
@@ -610,6 +612,412 @@ fn a_release_revealing_a_purge_and_its_deleted_retraction_releases_the_purge() {
     assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Released), "judged with the retraction in the step that reveals both");
     to(&mut b, &line, "W");
     assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+}
+
+// ---------------------------------------------------------------- reveal before mask
+
+/// ada's step that brings `claims` and the notes `recs` (file `scope`)
+/// under one header.
+#[allow(clippy::too_many_arguments)]
+fn claims_and_notes(line: &mut Line, name: &str, parent: &str, secs: i64, claims: &[&SignedClaim], scope: &str, recs: &[Record], n: i64) {
+    let mut touched: Vec<(String, String)> = claims.iter().map(|c| ("_claims".to_owned(), id(c).to_hex())).collect();
+    touched.extend(keys_of(recs));
+    let mut e = vec![edit(header_file(&hdr("ada", &format!("both-{name}"), &touched, &[], None)))];
+    e.extend(claims.iter().map(|c| put(c)));
+    e.push(edit(at("notes", scope, recs)));
+    line.push_confirmed(name, parent, secs, &e, n);
+}
+
+/// The step that releases the outer hold also brings the target of the
+/// purge whose retraction that hold hid: the retraction is judged before
+/// anything is masked, so the purge is released and the target stays.
+#[test]
+fn a_target_arriving_with_the_release_of_its_hidden_retraction_masks_nothing() {
+    let x = secret();
+    let (mut line, h2, _, o) = hidden_retraction();
+    let ro = retract_of(id(&o), "rr-ro");
+    claims_and_notes(&mut line, "RO", "H", T0 + 40, &[&ro], "n", std::slice::from_ref(&x), 430);
+    let mut b = mem();
+    to(&mut b, &line, "H");
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Open));
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Released), "the hidden retraction counts in the step that reveals it");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+    assert_eq!(held(&b), 0);
+}
+
+/// Without a retraction the same step masks at once: the target arrives
+/// with the release of an unrelated outer hold.
+#[test]
+fn a_target_arriving_with_an_unrelated_release_is_masked_in_that_step() {
+    let x = secret();
+    let h2 = owner_purge(&x, "um-h2");
+    let other = ci_common::record("notes", "other", vec![("w", Value::Int(3))]);
+    let o = purge_of(&[("notes", "other", hash_of(&other))], "owner", None, "um-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&other)));
+    claims_step(&mut line, "O", "D", T0 + 20, &[&o], 500);
+    claims_step(&mut line, "H", "O", T0 + 30, &[&h2], 510);
+    claims_and_notes(&mut line, "RO", "H", T0 + 40, &[&retract_of(id(&o), "um-ro")], "n", std::slice::from_ref(&x), 520);
+    let mut b = mem();
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Masked), "masked in the same step");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Masked));
+    assert_eq!(held(&b), 0);
+}
+
+/// Two rounds: the release of `O` reveals a deleted, stamped retraction
+/// `R2` of the purge `H2` and the retraction `RQ` of the hold `Q` that hides
+/// `H2`'s row; `H2` itself is revealed only in the next round. `R2` is kept
+/// for the round in which `H2` arrives, so `H2` is released and masks
+/// nothing.
+#[test]
+fn a_retraction_revealed_a_round_before_its_purge_still_releases_it() {
+    let x = secret();
+    let h2 = owner_purge(&x, "rb-h2");
+    let r2 = retract_of(id(&h2), "rb-r2");
+    let row_h = claim_record(&h2);
+    let q = purge_of(&[("_claims", row_h.id.as_str(), hash_of(&row_h))], "owner", None, "rb-q");
+    let rq = retract_of(id(&q), "rb-rq");
+    let (row_r, row_rq) = (claim_record(&r2), claim_record(&rq));
+    let o = purge_of(&[("_claims", row_r.id.as_str(), hash_of(&row_r)), ("_claims", row_rq.id.as_str(), hash_of(&row_rq))], "owner", None, "rb-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+    claims_step(&mut line, "Q", "D", T0 + 20, &[&q], 600);
+    claims_step(&mut line, "H", "Q", T0 + 30, &[&h2], 610);
+    claims_step(&mut line, "R", "H", T0 + 40, &[&r2], 620);
+    claims_step(&mut line, "O", "R", T0 + 50, &[&o], 630);
+    claims_step(&mut line, "RQ", "O", T0 + 60, &[&rq], 640);
+    line.push("X", "RQ", T0 + 70, &[gone(&r2)]);
+    claims_step(&mut line, "RO", "X", T0 + 80, &[&retract_of(id(&o), "rb-ro")], 650);
+    let mut b = mem();
+    to(&mut b, &line, "X");
+    assert_eq!(hold_in(&b, &id(&h2)), None, "the purge is still hidden");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full));
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&q)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Released), "judged with the retraction an earlier round revealed");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+    assert_eq!(held(&b), 0);
+}
+
+/// An outer hold names the row of the purge `H2` twice with one hash: under
+/// a row key main never wrote first, then under its own key. The release
+/// still judges `H2` (a stamp, and its target masked), as the wrong key
+/// does not use up the hash.
+#[test]
+fn a_hash_named_first_under_a_wrong_row_key_is_still_judged_under_its_own() {
+    let x = secret();
+    let h2 = owner_purge(&x, "wk-h2");
+    let row = claim_record(&h2);
+    let o = purge_of(&[("_claims", "0", hash_of(&row)), ("_claims", row.id.as_str(), hash_of(&row))], "owner", None, "wk-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+    claims_step(&mut line, "O", "D", T0 + 20, &[&o], 800);
+    claims_step(&mut line, "H", "O", T0 + 30, &[&h2], 810);
+    claims_step(&mut line, "RO", "H", T0 + 40, &[&retract_of(id(&o), "wk-ro")], 820);
+    let mut b = mem();
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Masked), "the purge is judged under its own key");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Masked));
+    assert_eq!(held(&b), 0);
+}
+
+/// Two versions of one retraction, both verifying: the first (stamped) by
+/// `OWN`, which the anchor then drops, the second by `OWN2`. Both are
+/// revealed in the step that brings the purge's target. Which version the
+/// stamp was taken on is not known here, so the purge is neither released
+/// nor masked: it stays open and the target stays.
+#[test]
+fn two_verifying_versions_of_one_retraction_with_a_dropped_key_mask_nothing() {
+    let x = secret();
+    let h2 = ci_common::signed_claim(owner_purge(&x, "kv-h2").claim, OWN2);
+    let old = retract_of(id(&h2), "kv-r");
+    let new = ci_common::signed_claim(old.claim.clone(), OWN2);
+    assert_eq!(id(&old), id(&new), "one claim id");
+    let (row_old, row_new) = (claim_record(&old), claim_record(&new));
+    let o = purge_of(&[("_claims", row_old.id.as_str(), hash_of(&row_old)), ("_claims", row_new.id.as_str(), hash_of(&row_new))], "owner", None, "kv-o");
+    let ro = ci_common::signed_claim(retract_of(id(&o), "kv-ro").claim, OWN2);
+    let mut line = Line::new(&[]);
+    claims_step(&mut line, "R", "G", T0 + 10, &[&old], 900);
+    claims_step(&mut line, "O", "R", T0 + 20, &[&o], 910);
+    line.push("K", "O", T0 + 30, &[rotation_edit()]);
+    claims_step(&mut line, "H", "K", T0 + 40, &[&h2], 920);
+    claims_step(&mut line, "R2", "H", T0 + 50, &[&new], 930);
+    claims_and_notes(&mut line, "RO", "R2", T0 + 60, &[&ro], "n", std::slice::from_ref(&x), 940);
+    let mut b = mem();
+    to(&mut b, &line, "R2");
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Open));
+    let rep = to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "nothing is masked");
+    assert_eq!(hold_in(&b, &id(&h2)), Some(HoldState::Open), "neither released nor masked");
+    assert_eq!(held(&b), 1);
+    assert!(rep.steps[0].held.iter().any(|(_, why)| why == "retract-in-doubt"), "{:?}", rep.steps[0].held);
+}
+
+/// The owner's retraction `R` of the purge `P` arrives hidden by an outer
+/// hold that is never released; `P` then arrives with its target stored.
+/// `R` may still release `P`, so `P` masks nothing and stays open, and a
+/// second purge naming the same target does not mask it either; a purge
+/// of another target is masked in the same step.
+#[test]
+fn a_purge_whose_valid_retraction_is_still_hidden_masks_nothing() {
+    let x = secret();
+    let y = ci_common::record("notes", "y", vec![("w", Value::Int(2))]);
+    let p = owner_purge(&x, "hd-p");
+    let shared = owner_purge(&x, "hd-s");
+    let q = owner_purge(&y, "hd-q");
+    let r = retract_of(id(&p), "hd-r");
+    let row = claim_record(&r);
+    let o = purge_of(&[("_claims", row.id.as_str(), hash_of(&row))], "owner", None, "hd-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", &[x.clone(), y.clone()]));
+    claims_step(&mut line, "O", "D", T0 + 20, &[&o], 1000);
+    claims_step(&mut line, "R", "O", T0 + 30, &[&r], 1010);
+    claims_step(&mut line, "P", "R", T0 + 40, &[&p, &shared, &q], 1020);
+    let mut b = mem();
+    let rep = to(&mut b, &line, "P");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open), "its retraction may still release it");
+    assert_eq!(hold_in(&b, &id(&shared)), Some(HoldState::Open), "the shared target is kept");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full));
+    assert_eq!(hold_in(&b, &id(&q)), Some(HoldState::Masked), "an independent purge completes");
+    assert_eq!(repr_in(&b, &hash_of(&y)), Some(Repr::Masked));
+    let why: Vec<&str> = rep.steps.last().expect("step").held.iter().map(|(_, w)| w.as_str()).collect();
+    assert_eq!(why.iter().filter(|w| **w == "retract-in-doubt").count(), 2, "{why:?}");
+}
+
+// ---------------------------------------------------------------- a revert marker that cannot be read
+
+/// A `_reverts` marker in force is masked by the owner's purge, so the
+/// sessions it reverts cannot be read. The owner's retraction of a later
+/// purge, in a session of its own, then arrives with the purge's target:
+/// the purge is neither released nor masked, it stays open.
+#[cfg(unix)]
+#[test]
+fn a_masked_revert_marker_leaves_a_retracted_purge_open() {
+    let x = secret();
+    let p = owner_purge(&x, "mm-p");
+    let rp = retract_of(id(&p), "mm-rp");
+    let bad = ci_common::record("notes", "x", vec![("body", Value::Str("a\u{fffd}b".to_owned()))]);
+    let good = ci_common::record("notes", "x", vec![("body", Value::Str("ab".to_owned()))]);
+    let mut work = hdr("ann", "mm-w", &[("notes".to_owned(), "x".to_owned())], &[], None);
+    work.scope = None;
+    let w = work.id().expect("id");
+    let base = || {
+        let mut line = Line::new(&[edit(at("notes", "x", std::slice::from_ref(&bad)))]);
+        line.push_confirmed("A", "G", T0 + 1, &[edit(header_file(&work)), edit(at("notes", "x", std::slice::from_ref(&good)))], 8);
+        line
+    };
+    let (edits, marker) = {
+        let plain = base();
+        let mut local = MemBackend::new(replay::engine_config(UUID, genesis())).expect("backend");
+        let mut src = plain.g.clone();
+        replay::load_git(&mut local, &mut src, &plain.fake_hex("A"), &replay::formal_options(1)).expect("replay");
+        let (p, edits) = landed_as_git(&mut local, w);
+        let m = Revert { session: w, by_session: p.report.session, reason: "mistake".to_owned() };
+        (edits, record_at(&local, &(systables::REVERTS_TABLE.to_owned(), m.id().expect("id").to_hex())))
+    };
+    let mask = purge_of(&[(systables::REVERTS_TABLE, marker.id.as_str(), hash_of(&marker))], "owner", Some(OWN), "mm-m");
+    let mut line = base();
+    line.push("R", "A", T0 + 300, &edits);
+    claims_step(&mut line, "M", "R", T0 + 310, &[&mask], 300);
+    claims_step(&mut line, "P", "M", T0 + 320, &[&p], 310);
+    claims_and_notes(&mut line, "RX", "P", T0 + 330, &[&rp], "n", std::slice::from_ref(&x), 320);
+    let mut b = mem();
+    to(&mut b, &line, "P");
+    assert_eq!(repr_in(&b, &hash_of(&marker)), Some(Repr::Masked), "the marker is masked");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open));
+    let rep = to(&mut b, &line, "RX");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open), "neither released nor masked");
+    assert!(rep.steps[0].held.iter().any(|(_, why)| why == "retract-in-doubt"), "{:?}", rep.steps[0].held);
+}
+
+// ---------------------------------------------------------------- claim-future revealed
+
+/// A claim by the owner whose `valid_ms` is a day after the step, signed.
+fn future_claim(kind: &str, tag: &str) -> SignedClaim {
+    let retract = kind == "retract";
+    let target = Hash(sha256(format!("fc-target/{tag}").as_bytes()));
+    ci_common::signed_claim(
+        Claim {
+            kind: kind.to_owned(),
+            subject: if retract { Subject::Claim(target) } else { Subject::Change(target) },
+            actor: "owner".to_owned(),
+            valid_ms: (T0 + 86_400) * 1000,
+            body: vec![("reason".to_owned(), Value::Str("wrong".into()))],
+            session: session_of(tag),
+            supersedes: retract.then_some(target),
+        },
+        OWN,
+    )
+}
+
+/// Claims more than an hour in the future that arrive hidden by an outer
+/// hold (a stamped kind and one without a stamp) open `claim-future` (20)
+/// in the step that reveals them, as they would have on arriving in the
+/// open.
+#[test]
+fn a_revealed_claim_from_the_future_opens_claim_future() {
+    let stamped = future_claim("retract", "fc-r");
+    let plain = future_claim("review", "fc-v");
+    let (row_s, row_p) = (claim_record(&stamped), claim_record(&plain));
+    let o = purge_of(&[("_claims", row_s.id.as_str(), hash_of(&row_s)), ("_claims", row_p.id.as_str(), hash_of(&row_p))], "owner", None, "fc-o");
+    let mut line = Line::new(&[]);
+    claims_step(&mut line, "O", "G", T0 + 10, &[&o], 1100);
+    claims_step(&mut line, "F", "O", T0 + 20, &[&stamped, &plain], 1105);
+    claims_step(&mut line, "RO", "F", T0 + 30, &[&retract_of(id(&o), "fc-ro")], 1110);
+    let rejected = PendingKind::GuardRejected;
+    let mut b = mem();
+    to(&mut b, &line, "F");
+    let count = |b: &MemBackend| replay::open_pending(&*b.snapshot().expect("s")).expect("open").iter().filter(|p| p.kind == rejected).count();
+    assert_eq!(count(&b), 0, "hidden on arrival: nothing judged");
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(count(&b), 2, "one claim-future each");
+}
+
+// ---------------------------------------------------------------- holds that name a hash under another key
+
+/// The stamped owner retraction `R` of the purge `P` is hidden by an
+/// outer hold that names `R`'s hash under a key main never wrote it under;
+/// `P` then arrives with its target stored. `R` still counts as a hidden
+/// retraction (holds hide by hash), so `P` masks nothing and stays open.
+#[test]
+fn a_wrong_key_hold_hiding_a_retraction_keeps_its_purge_from_masking() {
+    let x = secret();
+    let p = owner_purge(&x, "wk1-p");
+    let r = retract_of(id(&p), "wk1-r");
+    let row = claim_record(&r);
+    let o = purge_of(&[("notes", "bogus", hash_of(&row))], "owner", None, "wk1-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+    claims_step(&mut line, "R", "D", T0 + 20, &[&r], 1200);
+    claims_step(&mut line, "O", "R", T0 + 30, &[&o], 1210);
+    claims_step(&mut line, "P", "O", T0 + 40, &[&p], 1220);
+    let mut b = mem();
+    let rep = to(&mut b, &line, "P");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Open));
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the purge masks nothing");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open));
+    let last = rep.steps.last().expect("step");
+    assert!(last.held.iter().any(|(_, why)| why == "retract-in-doubt"), "{:?}", last.held);
+}
+
+/// The same hold is released in the step that brings `P`'s target: `R`
+/// is revealed under its own key and releases `P`.
+#[test]
+fn a_wrong_key_hold_released_with_the_target_reveals_the_retraction() {
+    let x = secret();
+    let p = owner_purge(&x, "wk2-p");
+    let r = retract_of(id(&p), "wk2-r");
+    let row = claim_record(&r);
+    let o = purge_of(&[("notes", "bogus", hash_of(&row))], "owner", None, "wk2-o");
+    let mut line = Line::new(&[]);
+    claims_step(&mut line, "R", "G", T0 + 10, &[&r], 1300);
+    claims_step(&mut line, "O", "R", T0 + 20, &[&o], 1310);
+    claims_step(&mut line, "P", "O", T0 + 30, &[&p], 1320);
+    claims_and_notes(&mut line, "RO", "P", T0 + 40, &[&retract_of(id(&o), "wk2-ro")], "n", std::slice::from_ref(&x), 1330);
+    let mut b = mem();
+    to(&mut b, &line, "P");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open));
+    to(&mut b, &line, "RO");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Released), "the revealed retraction counts");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Full), "the retracted purge masks nothing");
+    assert_eq!(held(&b), 0);
+}
+
+/// A claim a day in the future, hidden on arrival by a hold that names its
+/// hash under another key, opens `claim-future` (20) when the hold is
+/// released, and the publish replay is refused while it is open.
+#[test]
+fn a_wrong_key_hold_does_not_carry_a_claim_from_the_future_past_claim_future() {
+    let f = future_claim("review", "wk3-f");
+    let row = claim_record(&f);
+    let o = purge_of(&[("notes", "bogus", hash_of(&row))], "owner", None, "wk3-o");
+    let mut line = Line::new(&[]);
+    claims_step(&mut line, "O", "G", T0 + 10, &[&o], 1400);
+    claims_step(&mut line, "F", "O", T0 + 20, &[&f], 1410);
+    claims_step(&mut line, "RO", "F", T0 + 30, &[&retract_of(id(&o), "wk3-ro")], 1420);
+    let repo = line.materialize();
+    let b = from_git(&repo, "RO");
+    let s = b.snapshot().expect("s");
+    assert_eq!(hold_in(&b, &id(&o)), Some(HoldState::Released));
+    assert!(open_kinds(&*s).contains(&PendingKind::GuardRejected.code()), "{:?}", open_kinds(&*s));
+    assert_eq!(publish_at(&repo, "RO").err(), Some(RefreshError::Ticket), "no ticket while 20 is open");
+}
+
+// ---------------------------------------------------------------- doubt and reverted sessions
+
+/// The owner's retraction of `P` arrives (and counts) in the session `w`;
+/// a revert of `w` then comes into force; `P` arrives with its target. The
+/// retraction's session is reverted, so it releases nothing: `P` masks.
+#[cfg(unix)]
+#[test]
+fn a_retraction_in_a_session_reverted_later_releases_nothing() {
+    let x = secret();
+    let p = owner_purge(&x, "rs-p");
+    let bad = ci_common::record("notes", "x", vec![("body", Value::Str("a\u{fffd}b".to_owned()))]);
+    let good = ci_common::record("notes", "x", vec![("body", Value::Str("ab".to_owned()))]);
+    let mut work = hdr("ann", "rs-w", &[("notes".to_owned(), "x".to_owned())], &[], None);
+    work.scope = None;
+    let w = work.id().expect("id");
+    let rp = retract_in(id(&p), w);
+    // The retraction is on the history the revert is landed on locally.
+    let base = || {
+        let mut line = Line::new(&[edit(at("notes", "x", std::slice::from_ref(&bad)))]);
+        line.push_confirmed("A", "G", T0 + 1, &[edit(header_file(&work)), edit(at("notes", "x", std::slice::from_ref(&good)))], 8);
+        claims_step(&mut line, "C", "A", T0 + 200, &[&rp], 1500);
+        line
+    };
+    let edits = {
+        let plain = base();
+        let mut local = MemBackend::new(replay::engine_config(UUID, genesis())).expect("backend");
+        let mut src = plain.g.clone();
+        replay::load_git(&mut local, &mut src, &plain.fake_hex("C"), &replay::formal_options(1)).expect("replay");
+        landed_as_git(&mut local, w).1
+    };
+    let mut line = base();
+    line.push("R", "C", T0 + 300, &edits);
+    claims_and_notes(&mut line, "P", "R", T0 + 320, &[&p], "n", std::slice::from_ref(&x), 1510);
+    let mut b = mem();
+    let rep = to(&mut b, &line, "R");
+    let last = rep.steps.last().expect("step");
+    assert!(last.e8.as_ref().is_some_and(|e| e.releases), "the revert comes into force: {:?}", last.e8);
+    to(&mut b, &line, "P");
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Masked), "a reverted session's retraction releases nothing");
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Masked));
+}
+
+/// A purge in doubt whose only target another purge masked already stays
+/// open: a retraction may still release it, so it is not closed as masked.
+#[test]
+fn a_purge_in_doubt_is_not_closed_as_masked() {
+    let x = secret();
+    let q = owner_purge(&x, "dm-q");
+    let p = owner_purge(&x, "dm-p");
+    let r = retract_of(id(&p), "dm-r");
+    let row = claim_record(&r);
+    let o = purge_of(&[("_claims", row.id.as_str(), hash_of(&row))], "owner", None, "dm-o");
+    let mut line = Line::new(&[]);
+    line.push("D", "G", T0 + 10, &notes_in("d", std::slice::from_ref(&x)));
+    claims_step(&mut line, "Q", "D", T0 + 20, &[&q], 1600);
+    claims_step(&mut line, "O", "Q", T0 + 30, &[&o], 1610);
+    claims_step(&mut line, "R", "O", T0 + 40, &[&r], 1620);
+    claims_step(&mut line, "P", "R", T0 + 50, &[&p], 1630);
+    let mut b = mem();
+    let rep = to(&mut b, &line, "P");
+    assert_eq!(hold_in(&b, &id(&q)), Some(HoldState::Masked));
+    assert_eq!(repr_in(&b, &hash_of(&x)), Some(Repr::Masked));
+    assert_eq!(hold_in(&b, &id(&p)), Some(HoldState::Open), "kept open while its retraction is hidden");
+    let last = rep.steps.last().expect("step");
+    assert!(last.held.iter().any(|(_, why)| why == "retract-in-doubt"), "{:?}", last.held);
 }
 
 // ---------------------------------------------------------------- erase scan of raw text bytes

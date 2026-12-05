@@ -122,12 +122,15 @@
 //! written; a hit is `purge-output-hit`. Table names
 //! and record ids equal to a target value are keys outside the purge.
 //! The preview lists them, the credential records them, and a
-//! string of a system record equal to one is a key position, not a hit,
-//! in the preview, under the lock, and in step 5. So a purge P1 accepted
-//! never finds its own writes in step 5.
+//! string equal to one is a key position, not a hit, only at a place a
+//! system record's layout fixes for a table name or record id (the list
+//! is in `guard::erase`), in the preview, under the lock, and in step 5;
+//! the same string anywhere else in a system record still hits. So a purge
+//! P1 accepted never finds its own writes in step 5.
 //!
 //! While the state is `Masked` or `Rewriting`, `load_git`, compaction,
-//! `rebuild_from_git`, and another purge are [`Error::PurgePending`]; local
+//! `rebuild_from_git`, `import_git_rev`, and another purge are
+//! [`Error::PurgePending`]; local
 //! writes pass [`erase_gate`]; [`purge_resume`] finishes (the same request
 //! again does too). The reason codes that refuse are the closed ones of
 //! `guard::erase`; refusals are [`Error::Invalid`] naming the code, and
@@ -136,8 +139,10 @@
 //! # Formal entries
 //!
 //! [`preview_purge_local`] reads an engine-opened snapshot: the whole
-//! [`LocalBase`] (every reference of the store listed) and the version 2
-//! plan hash over it ([`DOMAIN_PURGE_PLAN_V2`]). [`purge_apply_os`] takes
+//! [`LocalBase`] (every reference of the store listed), the version 2
+//! plan hash over it ([`DOMAIN_PURGE_PLAN_V2`]), and the whole-store
+//! copies the engine left beside the store ([`engine_copies`]), which the
+//! purge does not rewrite. [`purge_apply_os`] takes
 //! that base, the plan, and the report CE ([`PurgeIntent`]): it checks the
 //! CE on its own first, opens the store without recovery or an open hook,
 //! and under the maintenance lock compares the whole base field by field
@@ -174,6 +179,7 @@ use crate::guard::{
 use crate::hash::sha256::Sha256;
 use crate::hashing::{StoreNodes, write_made_nodes};
 use crate::history;
+use crate::j1_state;
 use crate::prolly;
 use crate::rebuild;
 use crate::record::{self, Record};
@@ -665,6 +671,34 @@ pub enum Unerasable {
         /// Bound key rather than reason key.
         bound: bool,
     },
+    /// A pending entry, open or closed, in any replay state the store keeps,
+    /// that holds a target field's nonce (the detail of a `NonceMismatch`)
+    /// or a target value (the event record of a `GuardUnconfirmed` or
+    /// `GuardRejected`: reason dimensions, impact groups, actors; or any
+    /// other part). Entries stay as replay wrote them: P1 does not change
+    /// them and the rewrite copies them, so the new file still holds what
+    /// they hold. A nonce kept with the masked leaf hash lets whoever reads
+    /// the file test guesses of the erased value offline.
+    Pending {
+        /// The entry's kind.
+        kind: replay::PendingKind,
+        /// Its `pending_id`.
+        entry: Hash,
+    },
+    /// An A14 window event, in any `gate` tree the store keeps (a replay
+    /// state's or a local line's), whose key holds a target value as the
+    /// step's actor (`0x05 ‖ event_ms ‖ actor ‖ 0x00 ‖ change_digest`, the
+    /// actor as written in the step's session header). P1 does not change
+    /// gate trees and the rewrite copies them, so the new file still holds
+    /// the actor in clear. The current tree drops the leaf at the first step
+    /// whose event time is 24 hours or more after `event_ms`; a tree a
+    /// checkpoint keeps never changes.
+    GateWindow {
+        /// Engine time of the event.
+        event_ms: u64,
+        /// `change_digest` of that step.
+        change: Hash,
+    },
 }
 
 /// What [`preview_purge`] found.
@@ -680,6 +714,10 @@ pub struct PurgePreview {
     /// Positions holding a target value or nonce that are neither targets
     /// nor on the keep list: add them to the targets or keep them.
     pub hits: Vec<Position>,
+    /// The hits the scan could not prove clean within its work budget:
+    /// each may hold a target value. Like any hit, add them to the targets
+    /// (the purge then masks the whole version) or keep them.
+    pub unproven: Vec<Position>,
     /// Hits on the keep list.
     pub kept: Vec<Position>,
     /// What cannot be erased.
@@ -740,6 +778,12 @@ pub struct PurgeLocalPreview {
     /// (absent ones as such), replay state, gate in force, held versions,
     /// and the rewrite state.
     pub base: LocalBase,
+    /// Whole-store copies the engine itself left beside the store
+    /// ([`engine_copies`]): the purge rewrites the store file only, so they
+    /// keep the original bytes until they are removed. Listed by the
+    /// formal entries on an engine-opened snapshot ([`preview_purge_local`],
+    /// `purge_git::preview_purge_git`); empty on a caller's store.
+    pub engine_copies: Vec<String>,
 }
 
 impl PurgeLocalPreview {
@@ -816,7 +860,7 @@ impl PendingCause {
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            PendingCause::NewHits(hits) => format!("{} new positions hold a target value", hits.len()),
+            PendingCause::NewHits(hits) => format!("{} new positions hold a target value or cannot be proven free of one within the scan's work budget", hits.len()),
             PendingCause::Capacity(e) | PendingCause::DiskFull(e) | PendingCause::Io(e) | PendingCause::Other(e) => e.to_string(),
         }
     }
@@ -887,9 +931,10 @@ pub struct PurgeCall {
     /// This call committed a transaction of the purge: P1 or the change to
     /// `Rewriting`.
     pub store: bool,
-    /// This call wrote the purge's new file (`.rewrite-pending`) and
-    /// renamed it over the store file; with `renamed` false the file it
-    /// wrote, if any, was not renamed.
+    /// This call wrote the purge's new file and synced it. `renamed`
+    /// says whether that file was also renamed over the store file.
+    /// A Git check that refuses the rename after the sync leaves this
+    /// true and `renamed` false: the pending file stays.
     pub rewritten: bool,
     /// This call, or the locked recovery of its open or maintenance
     /// session, renamed a rewrite over the store file.
@@ -899,6 +944,12 @@ pub struct PurgeCall {
     /// P1 or a `Rewriting` commit, that commit's. `None` when the call
     /// learned none.
     pub head: Option<Head>,
+    /// The owner released the purge's Git promise for this call
+    /// ([`purge_release_git_os`]): what it wrote and renamed passed no Git
+    /// source check, and the Git repository was neither read nor changed.
+    /// Its history still holds the original values until the owner
+    /// rewrites it.
+    pub git_released: bool,
 }
 
 /// A formal purge call's outcome with what the call itself wrote
@@ -922,9 +973,13 @@ pub enum GitPurgeStop {
     /// P1: Stale (the CLI's exit 2). The targets stay masked in `phase`;
     /// nothing was renamed, and a new file already written and synced (in
     /// `Rewriting`, on a store with files) stays as the pending file, byte
-    /// for byte. Restore the source and run the Git resume. (A drift found
-    /// before P1 is `Purge(PurgeStop::Refused(PurgeRefusal::Stale))` at
-    /// `git.source`: nothing was written.)
+    /// for byte. Restore the source and run the Git resume; a source that
+    /// cannot be restored (the repository moved, cloned again, or on
+    /// another device, or an engine with another replay rule) is finished
+    /// only by the owner's release of the Git promise
+    /// ([`purge_release_git_os`]). (A drift found before P1 is
+    /// `Purge(PurgeStop::Refused(PurgeRefusal::Stale))` at `git.source`:
+    /// nothing was written.)
     SourceStale {
         /// The purge.
         purge_id: Hash,
@@ -1049,7 +1104,7 @@ impl PurgeRefusal {
         match self {
             PurgeRefusal::Stale { .. } => Error::Stale,
             PurgeRefusal::NewHits(hits) => Error::invalid(&format!(
-                "purge: {} positions hold a target value and are neither targets nor kept; preview again",
+                "purge: {} positions hold a target value, or cannot be proven free of one within the scan's work budget, and are neither targets nor kept; preview again",
                 hits.len()
             )),
             PurgeRefusal::PurgePending => Error::PurgePending,
@@ -1547,6 +1602,9 @@ fn plan_purge(r: &dyn BackendRead, req: &PurgeRequest, formal: Option<&LocalBase
 #[derive(Default)]
 struct Found {
     hits: Vec<Position>,
+    /// Hits the scan could not finish within its work budget (also in
+    /// `hits`).
+    unproven: Vec<Position>,
     kept: Vec<Position>,
     unerasable: BTreeSet<Unerasable>,
 }
@@ -1560,19 +1618,82 @@ fn hits_dims(cred: &ScanCredential, dims: Option<&[Value]>) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether a stored pending entry holds a target's nonce or value: a part
+/// that is a target field's nonce, the event record of a 17 or a 20
+/// decoded, any other part as bytes. A part the scan cannot prove clean
+/// counts as holding one.
+fn entry_hits(cred: &ScanCredential, p: &replay::Pending) -> bool {
+    let hits = |v: &Value| cred.hits_value(v).unwrap_or(true);
+    p.object.iter().chain(&p.detail).any(|part| {
+        if <record::Nonce>::try_from(part.as_slice()).is_ok_and(|n| cred.hits_nonce(&n)) {
+            return true;
+        }
+        match replay::event_record_value(part) {
+            Some(v) => hits(&v),
+            None => hits(&Value::Bytes(part.clone())),
+        }
+    })
+}
+
+/// `(event_ms, actor, change_digest)` of every A14 window key (`0x05`) of
+/// the `gate` tree at `root`.
+fn window_keys(r: &dyn BackendRead, root: &Hash) -> Result<Vec<(u64, String, Hash)>> {
+    let start = [j1_state::KEY_WINDOW];
+    let mut keys = Vec::new();
+    prolly::scan(&StoreNodes(r), root, Some(&start), &mut |k, _| {
+        if k.first() != Some(&j1_state::KEY_WINDOW) {
+            return std::ops::ControlFlow::Break(());
+        }
+        keys.push(k.to_vec());
+        std::ops::ControlFlow::Continue(())
+    })?;
+    keys.iter()
+        .map(|k| match j1_state::GateKey::decode(k)? {
+            j1_state::GateKey::Window { event_ms, actor, change } => Ok((event_ms, actor, change)),
+            _ => Err(corrupt("a window key is out of its space")),
+        })
+        .collect()
+}
+
 /// Scans every full record version of the closure with `cred`. Versions
 /// in `skip` (the targets) give no position; a `_reports` version among
-/// them is still read for what cannot be erased.
+/// them is still read for what cannot be erased. Every pending entry the
+/// closure keeps is read for what cannot be erased too
+/// ([`Unerasable::Pending`]), and so is the actor of every A14 window key
+/// of every `gate` tree it keeps ([`Unerasable::GateWindow`]).
 ///
 /// A first pass records in `cred` every table name and record id equal to
 /// a target value (listed as [`Unerasable::Key`]); the second pass counts
-/// hits, where a string of a system record equal to such a key is a key
-/// position, not a hit.
+/// hits, where such a key at a place a system record's layout fixes for a
+/// table name or record id is a key position, not a hit (the same text in
+/// a data value of a system record still hits). A field the scan cannot finish within its work
+/// budget cannot be proven clean: it is a hit too, also listed in
+/// `unproven`.
 fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -> Result<Found> {
     let mut out = Found::default();
     let mut full: Vec<Hash> = Vec::new();
+    let mut blobs: Vec<Hash> = Vec::new();
+    let mut gates: BTreeSet<Hash> = BTreeSet::new();
     for h in crate::storage::reachable(r, &replay::WALKER)? {
         let Some(o) = r.object(&h)? else { continue };
+        if o.kind == ObjKind::BLOB && o.repr == Repr::Full {
+            blobs.push(h);
+            continue;
+        }
+        if o.kind == ObjKind::PENDING && o.repr == Repr::Full {
+            match o.bytes.first() {
+                Some(&j1_state::STATE_FORMAT) => {
+                    gates.insert(j1_state::J1State::decode(&o.bytes)?.gate);
+                }
+                Some(&replay::POINTER_FORMAT) => {
+                    if let (_, _, Some(local)) = replay::decode_pending_pointer(&o.bytes)? {
+                        gates.insert(local.gate);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if o.kind != ObjKind::RECORD || o.repr != Repr::Full {
             continue;
         }
@@ -1606,7 +1727,7 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
         {
             confirms.push((Hash(a), c.claim.id()?));
         }
-        let fields = cred.hit_fields(&rec)?;
+        let (fields, unproven) = cred.residue_fields(&rec)?;
         if fields.is_empty() {
             continue;
         }
@@ -1629,6 +1750,9 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
             if cred.keep.contains(&p) {
                 out.kept.push(p);
             } else {
+                if unproven.contains(&p.field) {
+                    out.unproven.push(p.clone());
+                }
                 out.hits.push(p);
             }
         }
@@ -1668,6 +1792,21 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
                     claim: *claim,
                     report: *rh,
                 });
+            }
+        }
+    }
+    for h in blobs {
+        let Some(o) = r.object(&h)? else { continue };
+        if let Some(p) = replay::stored_entry(&o.bytes)
+            && entry_hits(cred, &p)
+        {
+            out.unerasable.insert(Unerasable::Pending { kind: p.kind, entry: p.id() });
+        }
+    }
+    for g in &gates {
+        for (event_ms, actor, change) in window_keys(r, g)? {
+            if cred.hits_text(&actor)? {
+                out.unerasable.insert(Unerasable::GateWindow { event_ms, change });
             }
         }
     }
@@ -2042,7 +2181,35 @@ pub fn preview_purge(b: &dyn ReadStore, req: &PurgeRequest, judge: &dyn PurgeJud
 /// As [`preview_purge`]; [`Error::Invalid`] when the store has no verified
 /// formal line.
 pub fn preview_purge_local(snapshot: &crate::storage::OsSnapshot, req: &PurgeRequest) -> Result<PurgeLocalPreview> {
-    preview_local_at(snapshot, req, guard::gate::local_clock()?)
+    let mut pv = preview_local_at(snapshot, req, guard::gate::local_clock()?)?;
+    let (dir, name) = snapshot.location();
+    pv.engine_copies = engine_copies(dir, name)?;
+    Ok(pv)
+}
+
+/// The whole-store copies the engine itself leaves beside the store
+/// `name` in `dir`: the backup `rebuild` publishes before it puts the new
+/// store in place (`<name>-backup-<txn>[-<k>].vlog`) and one an interrupted
+/// rebuild left (`.vlog.tmp`). Each is an older store file byte for byte,
+/// target values included; a purge rewrites `<name>.vlog` only, so these
+/// keep what it erases until the owner removes them. Names only,
+/// ascending; no file is opened.
+///
+/// # Errors
+///
+/// The directory cannot be listed.
+pub fn engine_copies(dir: &std::path::Path, name: &str) -> Result<Vec<String>> {
+    let prefix = format!("{name}-backup-");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let file = entry?.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if file.starts_with(&prefix) && (file.ends_with(".vlog") || file.ends_with(".vlog.tmp")) {
+            out.push(file.to_owned());
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 raw_pub! {
@@ -2072,7 +2239,7 @@ pub(crate) type BindLocal<'a> = &'a mut dyn FnMut(&dyn BackendRead, Hash) -> Res
 pub(crate) fn preview_local_bound(b: &dyn ReadStore, req: &PurgeRequest, now_ms: i64, bind: Option<BindLocal<'_>>) -> Result<PurgeLocalPreview> {
     let (preview, base) = preview_purge_with(b, req, &guard::gate::TrustedPurge, now_ms, true, bind)?;
     let base = base.ok_or(corrupt("a formal purge preview read no base"))?;
-    Ok(PurgeLocalPreview { preview, base })
+    Ok(PurgeLocalPreview { preview, base, engine_copies: Vec::new() })
 }
 
 /// The first field of the formal material's whole local base `base` that
@@ -2131,7 +2298,7 @@ fn preview_purge_with(
         let rep = judged.report;
         let rh = guard::report_hash(&body);
         let report_sim = systables::Report { hash: rh, body: body.clone() }.to_record(&mut nonces)?;
-        match erase::output_gate(&cred, &rep).and_then(|()| products_gate(&cred, &[&req.header, &claim_sim, &report_sim])) {
+        match erase::output_gate(&cred, &rep).and_then(|()| products_gate(&cred, &[&req.header, &claim_sim, &report_sim], req)) {
             Err(e) => refusal = Some(e.to_string()),
             Ok(()) => {
                 // Admission of P1 without confirmations, as the lock counts it,
@@ -2160,6 +2327,7 @@ fn preview_purge_with(
             base: planned.base,
             deletes: planned.deletes,
             hits: found.hits,
+            unproven: found.unproven,
             kept: found.kept,
             unerasable: found.unerasable.into_iter().collect(),
             refusal,
@@ -2448,7 +2616,7 @@ fn p1(
     let report_rec = systables::Report { hash: report_hash, body: body.clone() }.to_record(&mut os_nonce)?;
     let mut products: Vec<&Record> = vec![&req.header, claim_rec, &report_rec];
     products.extend(confirm_recs.iter());
-    products_gate(&cred, &products).map_err(PurgeRefusal::Policy)?;
+    products_gate(&cred, &products, req).map_err(PurgeRefusal::Policy)?;
     // 4. The report, recomputed here: its bytes, then its hash.
     if body.as_slice() != auth.report_body {
         return Err(stale(guard::gate::first_difference(auth.report_body, &body)));
@@ -2564,14 +2732,49 @@ fn target_keys(cred: &mut ScanCredential, full: &[Record]) -> Result<()> {
 }
 
 /// A record P1 writes whose value or
-/// nonce hits, outside a key position, is `purge-output-hit`.
-fn products_gate(cred: &ScanCredential, products: &[&Record]) -> Result<()> {
+/// nonce hits, outside a key position, is `purge-output-hit`; the text
+/// names the record's table and field and what to change.
+fn products_gate(cred: &ScanCredential, products: &[&Record], req: &PurgeRequest) -> Result<()> {
     for rec in products {
-        if !cred.hit_fields(rec)?.is_empty() {
-            return Err(erase::output_hit());
+        if let Some(field) = cred.hit_fields(rec)?.first() {
+            return Err(erase::output_hit_in(&rec.table, field, &output_hit_cause(cred, req, rec, field)?));
         }
     }
     Ok(())
+}
+
+/// What a P1 product hit in `field` of `rec` comes from, as advice: a
+/// confirmation's signed value, a value of the purge's own header or
+/// request equal to a target value, or else a value P1 makes.
+fn output_hit_cause(cred: &ScanCredential, req: &PurgeRequest, rec: &Record, field: &str) -> Result<String> {
+    let confirmation = rec.table == CLAIMS_TABLE
+        && rec.fields.iter().any(|f| f.name == "kind" && f.value == Value::Str("confirm".to_owned()));
+    if confirmation {
+        return Ok(if field == "actor" {
+            "the target equals the actor of a confirmation P1 writes; have another actor confirm".to_owned()
+        } else {
+            format!("a confirmation P1 writes holds a target value in its {field}; sign the confirmation again with other values")
+        });
+    }
+    let hd = Session::from_record(&req.header)?;
+    if cred.hits_text(&hd.actor)? {
+        return Ok("the target equals the actor id of the purge's session header; run the purge as another actor".to_owned());
+    }
+    let mut reason_hit = cred.hits_text(&req.reason)?;
+    for d in &hd.deletes {
+        reason_hit = reason_hit || cred.hits_text(&d.reason)?;
+    }
+    if reason_hit {
+        return Ok("the target equals the purge reason; choose another reason code".to_owned());
+    }
+    for (name, v) in [("instruction_ref", Some(&hd.instruction_ref)), ("tool", Some(&hd.tool)), ("scope", hd.scope.as_ref())] {
+        if let Some(v) = v
+            && cred.hits_text(v)?
+        {
+            return Ok(format!("the target equals the {name} of the purge's session header; use another {name}"));
+        }
+    }
+    Ok("a value P1 writes itself in this field (a time, a count, or a hash) equals a target value; no keep list or reason avoids it".to_owned())
 }
 
 /// The `purge` claim record a preview expects P1 to write: the request's
@@ -2773,14 +2976,18 @@ fn finish(
     // after its new file is written and synced and the file in force
     // checked, immediately before the rename.
     let out = match git {
-        Some(g) => m.rewrite_bound(&plan, &replay::WALKER, &mut || g.source()),
+        Some(g) => {
+            let mut check = || g.source();
+            let mut gate = crate::storage::BoundGate::new(&mut check);
+            m.rewrite_bound(&plan, &replay::WALKER, &mut gate)
+        }
         None => m.rewrite(&plan, &replay::WALKER),
     };
     match out {
         Ok(rep) => {
             call.rewritten = true;
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(rep.head);
             Ok(PurgeProgress::Done {
                 purge_id,
                 generation: rep.generation,
@@ -2788,11 +2995,20 @@ fn finish(
                 after: None,
             })
         }
-        Err(e) if git.is_some_and(|g| g.drifted.get()) => halted(phase, e, wrote),
-        Err(e) => match after_rename(e, call, true) {
-            Ok(r) => r.map_err(GitPurgeStop::Purge),
-            Err(e) => pending(phase, PendingCause::of(e), wrote),
-        },
+        Err(e) => {
+            // The candidate was synced before the Git gate refused the
+            // rename. The error itself is unchanged.
+            if m.rewrite_kept_candidate() {
+                call.rewritten = true;
+            }
+            if git.is_some_and(|g| g.drifted.get()) {
+                return halted(phase, e, wrote);
+            }
+            match after_rename(e, call, true) {
+                Ok(r) => r.map_err(GitPurgeStop::Purge),
+                Err(e) => pending(phase, PendingCause::of(e), wrote),
+            }
+        }
     }
 }
 
@@ -3038,7 +3254,7 @@ pub fn purge_apply_git_os(
         guard::gate::writes_here()?;
         let local = &intent.local;
         guard::gate::check_report_material(local.report_body, local.report_hash).map_err(PurgeRefusal::Malformed)?;
-        let mut b = crate::storage::open_controlled_writer(at).map_err(|e| open_refusal(e, at, local.base))?;
+        let mut b = crate::storage::log::open_git_apply_writer_on(crate::storage::vfs::OsVfs, at).map_err(|e| open_refusal(e, at, local.base))?;
         apply_git(&mut b, req, intent, claim, confirmations, None, &PurgeOptions::new(0), git, &mut call)
     })();
     PurgeReceipt { result, call }
@@ -3067,7 +3283,7 @@ pub fn purge_apply_git_on<V: crate::storage::vfs::Vfs>(
     let result = (|| -> std::result::Result<PurgeProgress, GitPurgeStop> {
         let local = &intent.local;
         guard::gate::check_report_material(local.report_body, local.report_hash).map_err(PurgeRefusal::Malformed)?;
-        let mut b = crate::storage::log::open_controlled_writer_on(vfs, at).map_err(|e| open_refusal(e, at, local.base))?;
+        let mut b = crate::storage::log::open_git_apply_writer_on(vfs, at).map_err(|e| open_refusal(e, at, local.base))?;
         apply_git(&mut b, req, intent, claim, confirmations, Some(opts.now_ms), opts, git, &mut call)
     })();
     PurgeReceipt { result, call }
@@ -3249,6 +3465,121 @@ pub fn purge_resume_git_on<V: crate::storage::vfs::Vfs>(
 }
 }
 
+/// The owner's release of the Git promise of the purge in progress on the
+/// store at `at`: the way out when the bound source can never check out
+/// again (the repository moved, cloned again, or restored, a device
+/// number that changed, an engine with another replay rule), so the Git
+/// resume would stay [`GitPurgeStop::SourceStale`]. Unix only; reads no
+/// Git.
+///
+/// `release` is the owner's single-signed `purge` claim over
+/// [`crate::purge_git::GitBinding::release_subject`] of the binding P1
+/// stored, with the session, reason, and targets of the claim P1 accepted;
+/// it is checked under the maintenance lock against the binding the store
+/// holds and the store's effective trust view (an
+/// [`PurgeRefusal::Authorization`] refusal writes, renames, and removes
+/// nothing). Then the purge is finished as [`purge_resume_git_os`] does
+/// with every Git source check passing: a complete new file kept as the
+/// pending file is judged against the file in force and renamed, or the
+/// purge is finished from its credential. The receipt's
+/// [`PurgeCall::git_released`] says the Git side was not handled: the
+/// repository's history still holds the original values. A purge without
+/// a Git promise is [`PurgeRefusal::PurgePending`] (the plain resume
+/// finishes it); no purge is [`PurgeRefusal::NoPurge`], or with `recovery`
+/// that rename confirmed as [`purge_resume_os`] does. Nothing of the purge
+/// is dropped: the targets stay masked throughout.
+///
+/// # Errors
+///
+/// [`GitPurgeStop`].
+#[cfg(feature = "admin")]
+pub fn purge_release_git_os(
+    at: &crate::storage::StorePath<'_>,
+    recovery: Option<&RenamedRewrite>,
+    release: &SignedClaim,
+) -> PurgeReceipt<GitPurgeStop> {
+    let mut call = PurgeCall::default();
+    let result = (|| -> std::result::Result<PurgeProgress, GitPurgeStop> {
+        guard::gate::writes_here()?;
+        let opts = PurgeOptions::new(guard::gate::local_clock()?);
+        let opened = crate::storage::open_git_resume_writer(at, recovery.copied());
+        release_git_opened(opened, recovery, release, &opts, &mut call)
+    })();
+    PurgeReceipt { result, call }
+}
+
+#[cfg(feature = "admin")]
+raw_pub! {
+/// [`purge_release_git_os`] through `vfs`, without the platform check, at
+/// `opts.now_ms` and with its test hook. Public with `raw` only.
+///
+/// # Errors
+///
+/// As [`purge_release_git_os`].
+pub fn purge_release_git_on<V: crate::storage::vfs::Vfs>(
+    vfs: V,
+    at: &crate::storage::StorePath<'_>,
+    recovery: Option<&RenamedRewrite>,
+    release: &SignedClaim,
+    opts: &PurgeOptions<'_>,
+) -> PurgeReceipt<GitPurgeStop> {
+    let mut call = PurgeCall::default();
+    let opened = crate::storage::log::open_git_resume_writer_on(vfs, at, recovery.copied());
+    let result = release_git_opened(opened, recovery, release, opts, &mut call);
+    PurgeReceipt { result, call }
+}
+}
+
+#[cfg(feature = "admin")]
+fn release_git_opened<V: crate::storage::vfs::Vfs>(
+    opened: Result<crate::storage::log::LogBackend<V>>,
+    recovery: Option<&RenamedRewrite>,
+    release: &SignedClaim,
+    opts: &PurgeOptions<'_>,
+    call: &mut PurgeCall,
+) -> std::result::Result<PurgeProgress, GitPurgeStop> {
+    let mut b = match opened {
+        Ok(b) => b,
+        Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())).map_err(GitPurgeStop::Purge),
+    };
+    let meta = b.meta();
+    let state_budget = b.estimate(&state_size())?;
+    let mut m = match b.maintain() {
+        Ok(m) => m,
+        Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())).map_err(GitPurgeStop::Purge),
+    };
+    let (phase, binding) = {
+        let s = m.snapshot()?;
+        let (purge_id, phase) = match &s.local().rewrite {
+            RewriteState::None => {
+                drop(s);
+                return match recovery {
+                    Some(ev) => confirm_in_lock(&*m, ev, call).map_err(GitPurgeStop::Purge),
+                    None => Err(PurgeRefusal::NoPurge.into()),
+                };
+            }
+            RewriteState::Masked { purge_id, .. } => (*purge_id, PendingPhase::Masked),
+            RewriteState::Rewriting { purge_id, .. } => (*purge_id, PendingPhase::Rewriting),
+        };
+        if let Some(ev) = recovery {
+            evidence_of(&*s, &purge_id, ev)?;
+        }
+        // The binding P1 stored, and the owner's release of exactly it.
+        let binding = purge_git_binding(&*s).map_err(PurgeRefusal::Error)?.ok_or(PurgeRefusal::PurgePending)?;
+        binding.verify_release_in(&*s, release).map_err(PurgeRefusal::Authorization)?;
+        (phase, binding)
+    };
+    let encoded = binding.encode()?;
+    let plan_hash = binding.plan_hash()?;
+    let released = || -> Result<()> { Ok(()) };
+    let gate = GitGate { binding: &binding, encoded, plan_hash, check: &released, drifted: std::cell::Cell::new(false) };
+    call.git_released = true;
+    if let Some(stop) = git_recover(&mut *m, &gate, phase, meta.generation, call) {
+        return stop;
+    }
+    finish(&mut *m, &meta, opts, state_budget, None, true, Some(&gate), call)
+}
+
 /// With no purge in progress, rename evidence confirmed under the locks of
 /// `m` after a directory sync under the same locks; a sync that
 /// fails again on a confirmed rename is `RenamedUnconfirmed` with
@@ -3373,10 +3704,15 @@ fn git_recover(
     if let Err(r) = ready {
         return Some(Err(r.into()));
     }
-    match m.adopt_bound_pending(&mut || gate.source()) {
-        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation })) => {
+    let mut check = || gate.source();
+    let mut bound_gate = crate::storage::BoundGate::new(&mut check);
+    match m.adopt_bound_pending(&mut bound_gate) {
+        Ok(Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head })) => {
+            let Some(head) = head else {
+                return Some(Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into()));
+            };
             call.renamed = true;
-            call.head = m.snapshot().ok().map(|s| s.head());
+            call.head = Some(head);
             Some(Ok(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
         }
         Ok(_) => match m.candidate_kept() {
@@ -3396,24 +3732,86 @@ fn git_recover(
     }
 }
 
+/// The purge a recovered rename names, once its head is present. A rename
+/// recorded without a head is the receipt error, and `call` is left as it was.
+#[cfg(feature = "admin")]
+fn named_recovery(recovered: Option<crate::storage::log::Recovered>) -> std::result::Result<Option<(Hash, u64, Head)>, PurgeStop> {
+    let Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation, head }) = recovered else {
+        return Ok(None);
+    };
+    let Some(head) = head else {
+        return Err(Error::invalid("purge-receipt-head: a renamed purge rewrite has no verified head").into());
+    };
+    Ok(Some((purge_id, generation, head)))
+}
+
+/// `Done` only when the file `s` reads now is that recovered rename, and,
+/// when the caller named a purge, that purge. `call` is filled in one step
+/// after the snapshot confirms it. A different file, or a snapshot that
+/// fails, leaves `call` unchanged.
+#[cfg(feature = "admin")]
+fn judge_adopted(
+    purge_id: Hash,
+    generation: u64,
+    head: Head,
+    sought: Option<Hash>,
+    s: &dyn BackendRead,
+    call: &mut PurgeCall,
+) -> Option<PurgeProgress> {
+    if sought.is_some_and(|id| id != purge_id) {
+        return None;
+    }
+    let same_file = s.local().rewrite == RewriteState::None
+        && s.file_identity().is_some_and(|f| f.identity.generation == generation)
+        && s.head() == head
+        && crate::storage::log::finished_purge(s.local()).is_some_and(|(id, _)| id == purge_id);
+    if same_file {
+        call.renamed = true;
+        call.head = Some(head);
+        return Some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None });
+    }
+    // The same purge is still in progress. Both fields are set together,
+    // from the file this snapshot reads.
+    if matches!(
+        &s.local().rewrite,
+        RewriteState::Masked { purge_id: id, .. } | RewriteState::Rewriting { purge_id: id, .. } if *id == purge_id
+    ) {
+        call.renamed = true;
+        call.head = Some(s.head());
+    }
+    None
+}
+
 /// `Done` when a locked recovery of `b` renamed a purge's rewrite into
-/// place and no purge is in progress now.
+/// place and the file in force is still that rewrite. `sought` is the purge
+/// the caller is resuming, when it named one.
 #[cfg(feature = "admin")]
 fn adopted_done<V: crate::storage::vfs::Vfs>(
     b: &crate::storage::log::LogBackend<V>,
+    sought: Option<Hash>,
     call: &mut PurgeCall,
 ) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
-    match b.recovered() {
-        Some(crate::storage::log::Recovered { purge_id: Some(purge_id), generation }) => {
-            // The locked recovery of this call renamed it.
-            call.renamed = true;
-            let s = b.snapshot()?;
-            call.head = Some(s.head());
-            let none = s.local().rewrite == RewriteState::None;
-            Ok(none.then_some(PurgeProgress::Done { purge_id, generation, wrote: true, after: None }))
-        }
-        _ => Ok(None),
-    }
+    let Some((purge_id, generation, head)) = named_recovery(b.recovered())? else {
+        return Ok(None);
+    };
+    let s = b.snapshot()?;
+    Ok(judge_adopted(purge_id, generation, head, sought, &*s, call))
+}
+
+/// [`adopted_done`] while a maintenance session still borrows the backend.
+/// Only a rename this session adopted is a receipt, and only when the file
+/// in force is still that rename.
+#[cfg(feature = "admin")]
+fn adopted_done_session(
+    m: &dyn Maintenance,
+    sought: Option<Hash>,
+    call: &mut PurgeCall,
+) -> std::result::Result<Option<PurgeProgress>, PurgeStop> {
+    let Some((purge_id, generation, head)) = named_recovery(m.last_recovered())? else {
+        return Ok(None);
+    };
+    let s = m.snapshot()?;
+    Ok(judge_adopted(purge_id, generation, head, sought, &*s, call))
 }
 
 /// With no purge in progress, whether the main file `s` reads under the
@@ -3471,14 +3869,15 @@ fn resume_opened<V: crate::storage::vfs::Vfs>(
         Ok((b, _)) => b,
         Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())),
     };
-    if let Some(done) = adopted_done(&b, call)? {
+    let sought = recovery.map(|ev| ev.purge_id);
+    if let Some(done) = adopted_done(&b, sought, call)? {
         return Ok(done);
     }
     // The maintenance session recovers again under its locks.
     if let Err(e) = b.maintain() {
         return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into()));
     }
-    if let Some(done) = adopted_done(&b, call)? {
+    if let Some(done) = adopted_done(&b, sought, call)? {
         return Ok(done);
     }
     let meta = b.meta();
@@ -3487,6 +3886,13 @@ fn resume_opened<V: crate::storage::vfs::Vfs>(
         Ok(m) => m,
         Err(e) => return after_rename(e, call, false).unwrap_or_else(|e| Err(e.into())),
     };
+    // This session may have renamed a candidate that appeared after the
+    // previous maintenance released its locks. Report that before reading
+    // `RewriteState`: the rename clears it, and confirming evidence alone
+    // would say this call wrote nothing.
+    if let Some(done) = adopted_done_session(&*m, sought, call)? {
+        return Ok(done);
+    }
     {
         let s = m.snapshot()?;
         match (&s.local().rewrite, recovery) {
@@ -3610,6 +4016,9 @@ fn apply_with(
     let known = if same {
         None
     } else {
+        if m.candidate_kept()? {
+            return Err(PurgeRefusal::NeedsRecovery(crate::storage::log::candidate_kept()).into());
+        }
         // A purge that finished between the estimate and the lock leaves
         // this one without one.
         let prep = prep.ok_or(PurgeRefusal::Stale { at: None })?;

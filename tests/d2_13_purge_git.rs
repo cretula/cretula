@@ -32,8 +32,10 @@ use cretula::gitsrc::{Git, Oid};
 use cretula::hash::sha256::sha256;
 use cretula::j1_anchor;
 use cretula::purge_git::{
-    BoundGitPlan, BoundLocal, DeliveryError, FixedSource, GitBinding, GitPurgePreview, KeepLocation, OFFLINE_FILENAME, PreviewRequest,
-    Replacement, TargetEdit, cold_steps, preview_bound, preview_purge_git_fixture,
+    BoundGitPlan, BoundLocal, DeliveryError, FixedSource, GitBinding, GitPurgePreview, KeepLocation, OFFLINE_FILENAME,
+    PREVIEW_BUSY_MESSAGE, PREVIEW_CORRUPT_MESSAGE, PREVIEW_INVALID_MESSAGES, PREVIEW_IO_MESSAGE,
+    PREVIEW_NOT_RECOVERABLE_MESSAGE, PREVIEW_PARSE_MESSAGE, PREVIEW_TAMPERED_MESSAGE, PreviewRequest, Replacement,
+    TargetEdit, cold_steps, preview_bound, preview_purge_git_fixture,
 };
 use cretula::purge_plan::{DiffField, MaskedField, OriginalField, PlanClass, PurgeTarget, TargetKey, TargetScope};
 use cretula::record::{Field, Record};
@@ -702,6 +704,8 @@ struct DriftPlan {
     /// On the next sync of a `.rewrite-pending` file (the new file written,
     /// before its rename): point [`REF`] of this repository at this commit.
     on_pending_sync: Option<(PathBuf, String)>,
+    on_vidx_remove: Option<(PathBuf, String)>,
+    before_vidx_remove: Option<Box<dyn FnOnce() + Send>>,
     /// After the next rename of a pending file, the directory sync fails
     /// once.
     fail_dir_sync_after_rename: bool,
@@ -709,6 +713,8 @@ struct DriftPlan {
     /// Read-only opens of a pending file left before its bytes change
     /// (the second is the check before the rename).
     change_on_readonly_open: u32,
+    /// `.vidx` removal fails. A Git purge keeps the synced candidate.
+    fail_vidx_remove: bool,
 }
 
 /// The OS file layer with a [`DriftPlan`].
@@ -788,7 +794,26 @@ impl Vfs for Drift {
         Ok(())
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
-        OsVfs.remove(path)
+        if path.extension().is_some_and(|ext| ext == "vidx") && self.0.lock().expect("plan").fail_vidx_remove {
+            let pending = path.with_file_name(format!("{}.rewrite-pending-git", pf::NAME));
+            if pending.exists() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected: index removal"));
+            }
+        }
+        OsVfs.remove(path)?;
+        if path.extension().is_some_and(|ext| ext == "vidx") {
+            let (observe, moved) = {
+                let mut p = self.0.lock().expect("plan");
+                (p.before_vidx_remove.take(), p.on_vidx_remove.take())
+            };
+            if let Some(observe) = observe {
+                observe();
+            }
+            if let Some((dir, hex)) = moved {
+                run_git(&dir, &["update-ref", REF, &hex]);
+            }
+        }
+        Ok(())
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         {
@@ -1169,8 +1194,8 @@ fn five_drift_times_and_every_entry_after_a_crash() {
     // The locked swap compact and rebuild publish through.
     {
         let mut ls = LockedStore::lock(OsVfs, &c.dir.0, pf::NAME, pf::config()).expect("lock");
-        let found = ls.discard_pending().expect("judged");
-        assert!(matches!(found, cretula::storage::log::PendingFile::None), "the Git candidate is not the compact rule's: {found:?}");
+        let refusal = ls.discard_pending().expect_err("the Git candidate belongs to Git resume");
+        assert!(refusal.to_string().contains("candidate-kept"), "{refusal}");
         let s = ls.snapshot().expect("snapshot");
         let RewriteState::Rewriting { purge_id, .. } = s.local().rewrite.clone() else { panic!("rewriting") };
         let plan = RewritePlan {
@@ -1272,6 +1297,29 @@ fn a_drift_after_p1_before_the_new_file_leaves_the_purge_masked() {
     let done = resume_git(&c, &mut git, &binding, None);
     assert!(matches!(done.result, Ok(PurgeProgress::Done { generation: 1, .. })), "{:?}", done.result);
     finished_once(&c, &mut git, &binding, p1_head, "drift-4");
+}
+
+/// The candidate is written and synced, then the Git source check refuses
+/// the rename. The receipt says this call wrote that file (`rewritten`)
+/// and did not rename it. The pending file stays; the store file does not.
+#[test]
+fn a_git_block_after_the_candidate_is_synced_reports_the_file_written() {
+    require_git();
+    let c = Case::new("rewritten-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    let pending = c.pending().expect("the synced candidate is kept");
+    // P1 commits into the store file before the candidate is written, so that
+    // file is not the bytes from before the call. A rename would have put the
+    // candidate there and removed it. A pending file also stops every ordinary
+    // open; `source_stale` already requires generation 0.
+    let vlog = fs::read(c.dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    assert!(vlog != pending, "the store file was not replaced by the candidate");
 }
 
 /// The rename succeeded and the directory sync after it failed: renamed,
@@ -1376,50 +1424,959 @@ fn a_target_value_only_in_the_binding_stops_the_plan() {
     assert!(e.to_string().contains("echoed a masked value"), "{e}");
 }
 
-/// The new file is checked byte for byte against the
-/// image written before it is renamed; one changed after it was written
-/// and synced is never renamed, and it stays on disk.
 #[test]
-fn a_candidate_changed_after_it_was_written_is_never_renamed() {
+fn kl_ta_new_candidate_is_checked_against_its_write_handle() {
     require_git();
-    let c = Case::new("swapped");
+    let c = Case::new("first-reopen");
     let mut git = c.repo.open();
     let gp = c.preview_of(&mut git, &c.req);
     let vfs = Drift::default();
-    vfs.set(|p| p.change_on_readonly_open = 2);
+    vfs.set(|p| p.change_on_readonly_open = 1);
     let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
     assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
-    assert!(r.call.p1 && !r.call.renamed && !r.call.rewritten, "{:?}", r.call);
-    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")), "the changed file is kept, not renamed");
+    assert!(r.call.p1 && !r.call.renamed, "{:?}", r.call);
+    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")));
 }
 
-/// A preview diagnostic that would hold a target's
-/// original value is replaced by a fixed code that holds none.
+#[test]
+fn kl_ta_recovery_refuses_a_candidate_with_a_tail() {
+    require_git();
+    let c = Case::new("candidate-tail");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    c.repo.point_at(&c.pin);
+    let mut candidate = c.pending().expect("candidate");
+    candidate.extend_from_slice(b"test tail");
+    fs::write(c.git_pending(), &candidate).expect("add tail");
+    let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+    let before = fs::read(&main).expect("main");
+    let r = resume_git(&c, &mut git, gp.plan().binding(), None);
+    assert!(r.result.is_err() && !r.call.renamed, "{r:?}");
+    assert_eq!(fs::read(main).expect("main"), before);
+    assert_eq!(c.pending(), Some(candidate));
+}
+
+#[test]
+fn kl_ta_both_renames_check_the_ref_after_index_removal() {
+    require_git();
+    for adopt in [false, true] {
+        let c = Case::new(if adopt { "vidx-adopt" } else { "vidx-new" });
+        let mut git = c.repo.open();
+        let gp = c.preview_of(&mut git, &c.req);
+        let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+        let vidx = c.dir.0.join(format!("{}.vidx", pf::NAME));
+        let vidx_tmp = c.dir.0.join(format!("{}.vidx.tmp", pf::NAME));
+        let vfs = Drift::default();
+        if adopt {
+            vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+            let r = apply_git(&c, vfs.clone(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+            assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+            c.repo.point_at(&c.pin);
+        }
+        let before = Arc::new(Mutex::new(None));
+        let before_cleanup = before.clone();
+        let main_at_cleanup = main.clone();
+        let candidate_path = c.git_pending();
+        let baseline = || (fs::read(&main).expect("main"), c.pending().expect("candidate"));
+        if adopt {
+            *before.lock().expect("baseline") = Some(baseline());
+        }
+        fs::write(&vidx, b"old index").expect("index");
+        fs::write(&vidx_tmp, b"old temporary index").expect("temporary index");
+        vfs.set(|p| {
+            p.on_vidx_remove = Some((c.repo.dir.clone(), c.other.to_hex()));
+            if !adopt {
+                p.before_vidx_remove = Some(Box::new(move || {
+                    *before_cleanup.lock().expect("baseline") =
+                        Some((fs::read(main_at_cleanup).expect("main"), fs::read(candidate_path).expect("candidate")));
+                }));
+            }
+        });
+        let opts = PurgeOptions::new(pf::NOW);
+        let r = if adopt {
+            trash::purge_resume_git_on(vfs, &c.path(), None, gp.plan().binding(), &mut git, &opts)
+        } else {
+            apply_git(&c, vfs, &mut git, &gp, &opts)
+        };
+        assert!(source_stale(&r.result, PendingPhase::Rewriting), "adopt={adopt}: {:?}", r.result);
+        assert!(!r.call.renamed);
+        assert_eq!(Some(baseline()), before.lock().expect("baseline").take());
+        assert!(!vidx.exists() && !vidx_tmp.exists());
+    }
+}
+
+#[test]
+fn kl_ta_pending_swap_during_index_removal_stops_before_rename() {
+    require_git();
+    for adopt in [false, true] {
+        let c = Case::new(if adopt { "swap-vidx-adopt" } else { "swap-vidx-new" });
+        let mut git = c.repo.open();
+        let gp = c.preview_of(&mut git, &c.req);
+        let main = c.dir.0.join(format!("{}.vlog", pf::NAME));
+        let vidx = c.dir.0.join(format!("{}.vidx", pf::NAME));
+        let vfs = Drift::default();
+        if adopt {
+            vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+            let r = apply_git(&c, vfs.clone(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+            assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+            c.repo.point_at(&c.pin);
+        }
+        let main_before = Arc::new(Mutex::new(None));
+        let swapped_bytes = Arc::new(Mutex::new(None));
+        let main_before_cb = main_before.clone();
+        let swapped_cb = swapped_bytes.clone();
+        let main_cb = main.clone();
+        let cand_cb = c.git_pending();
+        fs::write(&vidx, b"old index").expect("index");
+        vfs.set(|p| {
+            p.before_vidx_remove = Some(Box::new(move || {
+                *main_before_cb.lock().expect("main") = Some(fs::read(&main_cb).expect("read main"));
+                let mut bytes = fs::read(&cand_cb).expect("read candidate");
+                // Same-length byte flip to ensure the pre-rename check verifies
+                // the full hash, not only file length.
+                let last = bytes.last_mut().expect("non-empty candidate");
+                *last ^= 0xFF;
+                fs::write(&cand_cb, &bytes).expect("swap candidate");
+                *swapped_cb.lock().expect("swapped") = Some(bytes);
+            }));
+        });
+        let opts = PurgeOptions::new(pf::NOW);
+        let r = if adopt {
+            trash::purge_resume_git_on(vfs, &c.path(), None, gp.plan().binding(), &mut git, &opts)
+        } else {
+            apply_git(&c, vfs, &mut git, &gp, &opts)
+        };
+        assert!(!r.call.renamed, "adopt={adopt}: tampered candidate must be caught before rename: {r:?}");
+        if adopt {
+            assert!(r.result.is_err(), "adopt=true: {r:?}");
+        } else {
+            assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "adopt=false: {r:?}");
+        }
+        let before = main_before.lock().expect("main").take().expect("hook ran");
+        let swapped = swapped_bytes.lock().expect("swapped").take().expect("swapped");
+        assert_eq!(fs::read(&main).expect("main unchanged"), before, "adopt={adopt}: .vlog must never be overwritten");
+        assert_eq!(c.pending().as_deref(), Some(swapped.as_slice()), "adopt={adopt}: swapped candidate stays on disk");
+    }
+}
+
+#[test]
+fn kl_ta_preplaced_git_candidate_stops_p1_before_any_write() {
+    require_git();
+    let c = Case::new("preplaced");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let local = trash::preview_purge_local_fixture(&open_os(&c.path()).expect("snapshot"), &c.req, pf::NOW).expect("local preview");
+    let before = c.dir.files();
+    let candidate = c.git_pending();
+    // Insert it after the controlled open, just before acquiring maintenance.
+    let place = |point| {
+        if point == PurgePoint::BeforeLock {
+            fs::write(&candidate, b"foreign file").expect("place candidate");
+        }
+        Ok(())
+    };
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions { fail_at: Some(&place), ..PurgeOptions::new(pf::NOW) });
+    assert!(r.result.is_err(), "{r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    // Already on disk before opening: snapshot open, Git apply, local apply,
+    // and locked store operations all refuse and leave the store untouched.
+    assert!(open_os(&c.path()).is_err());
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "{r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    let r = trash::purge_apply_on(
+        OsVfs, &c.path(), &c.req, &local.intent().expect("intent"),
+        &pf::owner_claim(&c.req, local.preview.plan_hash, pf::NOW - 5_000),
+        &pf::approve(&local), &PurgeOptions::new(pf::NOW),
+    );
+    assert!(r.is_err(), "{r:?}");
+    {
+        let mut locked = LockedStore::lock(OsVfs, &c.dir.0, pf::NAME, pf::config()).expect("lock");
+        assert!(locked.pending().is_err());
+        assert!(locked.discard_pending().is_err());
+    }
+    assert_eq!(c.pending().as_deref(), Some(b"foreign file".as_slice()));
+    fs::remove_file(candidate).expect("remove test fixture");
+    assert_eq!(c.dir.files(), before);
+}
+
+#[test]
+fn kl_ta_git_p1_refuses_wrong_source_wrong_commitment_and_local_confirmations() {
+    require_git();
+    let c = Case::new("p1-dims");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let before = c.dir.files();
+
+    // Wrong Git source: another repository with the same commit ids.
+    let clone = TempRepo::new("p1-dims-clone");
+    run_git(&clone.dir, &["fetch", "-q", "--update-head-ok", c.repo.dir.to_str().expect("utf8"), &format!("+{REF}:{REF}")]);
+    let mut foreign_git = clone.open();
+    let r = apply_git(&c, Drift::default(), &mut foreign_git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "foreign repo must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+
+    // Wrong Git source: same tree under a different commit id.
+    let mut files = BTreeMap::new();
+    files.insert("trust/anchor.vtx".to_owned(), anchor_bytes());
+    files.insert("db/notes/s.vtx".to_owned(), dump_bytes("notes", "s", &[git_other(), git_secret()]));
+    let twin = c.repo.commit_tree(&[], &files, T0 + 17, "twin tree");
+    assert_ne!(twin, c.pin);
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(r.result.is_err(), "twin commit must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+    c.repo.point_at(&c.pin);
+
+    // Wrong commitment: tampered plan hash / report material.
+    let mut bad_intent = gp.intent().expect("intent");
+    let wrong_plan = cretula::Hash([0x5a; 32]);
+    bad_intent.local.plan_hash = wrong_plan;
+    let bad_claim = pf::owner_claim(&c.req, wrong_plan, pf::NOW - 5_000);
+    let r = trash::purge_apply_git_on(
+        OsVfs, &c.path(), &c.req, &bad_intent, &bad_claim, &pf::approve(&gp.local), &mut git, &PurgeOptions::new(pf::NOW),
+    );
+    assert!(r.result.is_err(), "wrong plan commitment must not land P1: {r:?}");
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+
+    // Ordinary confirmations signed for the local preview report must not land formal Git P1.
+    let local_pv = {
+        let snap = open_os(&c.path()).expect("snapshot");
+        trash::preview_purge_local_fixture(&snap, &c.req, pf::NOW).expect("local preview")
+    };
+    let r = trash::purge_apply_git_on(
+        OsVfs, &c.path(), &c.req, &gp.intent().expect("intent"), &claim_of(&c, &gp), &pf::approve(&local_pv), &mut git, &PurgeOptions::new(pf::NOW),
+    );
+    assert!(
+        matches!(&r.result, Err(GitPurgeStop::Purge(PurgeStop::Refused(PurgeRefusal::Confirmations { states, .. })))
+            if states.iter().all(|(_, s)| *s == cretula::guard::gate::REPORT_MISMATCH)),
+        "local report confirmations must not land Git P1: {r:?}"
+    );
+    assert_eq!(r.call, trash::PurgeCall::default());
+    assert_eq!(c.dir.files(), before);
+}
+
+/// Returns every fixed `(Display, Debug)` pair allowed from a Git preview
+/// entry (derived strictly from the fixed preview error constants).
+fn fixed_preview_error_pairs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for msg in PREVIEW_INVALID_MESSAGES {
+        let e = Error::invalid(msg);
+        out.push((e.to_string(), format!("{e:?}")));
+    }
+    for e in [
+        Error::Io(io::Error::other(PREVIEW_IO_MESSAGE)),
+        Error::Parse { file: None, line: 0, msg: PREVIEW_PARSE_MESSAGE.to_owned() },
+        Error::Corrupt { page: None, what: PREVIEW_CORRUPT_MESSAGE },
+        Error::Tampered { what: PREVIEW_TAMPERED_MESSAGE },
+        Error::Busy { what: PREVIEW_BUSY_MESSAGE },
+        Error::NotRecoverable { reason: PREVIEW_NOT_RECOVERABLE_MESSAGE },
+        Error::NotFound,
+        Error::Stale,
+        Error::Locked,
+        Error::SnapshotExpired,
+        Error::Purged,
+        Error::Truncated,
+        Error::Diverged,
+        Error::Dirty,
+        Error::PurgePending,
+    ] {
+        out.push((e.to_string(), format!("{e:?}")));
+    }
+    out
+}
+
+fn assert_in_fixed_preview_catalog(err: &Error) {
+    let pair = (err.to_string(), format!("{err:?}"));
+    let catalog = fixed_preview_error_pairs();
+    assert!(
+        catalog.contains(&pair),
+        "error not in fixed preview catalog: display={:?}, debug={:?}",
+        pair.0,
+        pair.1
+    );
+}
+
+/// Preview diagnostics are strictly fixed static strings independent of
+/// target values: even when a target value happens to overlap a public fixed
+/// diagnostic literal, the returned error keeps its true class, matches the
+/// fixed catalog verbatim in both Display and Debug, and is identical to an
+/// unrelated random control target value.
 #[test]
 fn a_diagnostic_holding_a_target_value_is_withheld() {
     require_git();
-    let text = "different targets";
-    let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(text.to_owned()))]);
-    let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
-    let path = "db/note/a.vtx";
-    let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
-    let repo = TempRepo::new("withheld");
-    let mut files = BTreeMap::new();
-    files.insert("trust/anchor.vtx".into(), anchor_bytes());
-    files.insert(path.into(), file.clone());
-    let pin = repo.commit_tree(&[], &files, T0, "c0");
-    let mut git = repo.open();
-    let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
-    let preview = PreviewRequest {
-        targets: vec![target_of(&rx, vec![OriginalField { name: "text".into(), value: text.as_bytes().to_vec(), nonce: NONCE_X }])],
-        interactions: vec![],
-        edits: vec![block_edit(&pin, path, &file, &rx)],
-        max_replays: 8,
+    let run = |text: &str| -> Error {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(text.to_owned()))]);
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("withheld");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, vec![OriginalField { name: "text".into(), value: text.as_bytes().to_vec(), nonce: NONCE_X }])],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&ry);
+        let Err(e) = preview_bound(&mut git, &fixed, &preview, &BTreeSet::new(), BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local }) else {
+            panic!("the plan was issued");
+        };
+        e
     };
-    // The local plan names another target: "... plans name different targets".
-    let local = local_request(&ry);
-    let r = preview_bound(&mut git, &fixed, &preview, &BTreeSet::new(), BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local });
-    let Err(e) = r else { panic!("the plan was issued") };
-    assert!(!e.to_string().contains(text), "{e}");
-    assert!(e.to_string().contains("withheld"), "{e}");
+    let e_overlap = run("different targets");
+    let e_control = run("SYNTHETIC-CONTROL-VALUE-55aa11ee");
+    assert!(matches!(e_overlap, Error::Invalid { .. }), "{e_overlap:?}");
+    assert_in_fixed_preview_catalog(&e_overlap);
+    assert_eq!(e_overlap.to_string(), e_control.to_string());
+    assert_eq!(format!("{e_overlap:?}"), format!("{e_control:?}"));
+}
+
+/// When the caller omits `PreviewRequest.targets[].original`, the preview
+/// still returns fixed static diagnostics from the catalog with true error
+/// classification, identical across unrelated target values.
+#[test]
+fn a_diagnostic_with_empty_request_originals_withholds_record_expanded_values() {
+    require_git();
+    let control = "SYNTHETIC-CONTROL-VALUE-33dd77bb";
+
+    // Case 1: failure inside `covered` (uncovered copy).
+    let run_covered_fail = |secret: &str| -> Error {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
+        let path = "db/note/a.vtx";
+        let copy_path = "db/note/b.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-covered");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        files.insert(copy_path.into(), format!("unparsed copy containing {secret}\n").into_bytes());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("uncovered copy must fail");
+        };
+        err
+    };
+    let e1 = run_covered_fail("trusted source");
+    let e1_ctrl = run_covered_fail(control);
+    assert!(matches!(e1, Error::Invalid { .. }), "{e1:?}");
+    assert_in_fixed_preview_catalog(&e1);
+    assert_eq!(e1.to_string(), e1_ctrl.to_string());
+    assert_eq!(format!("{e1:?}"), format!("{e1_ctrl:?}"));
+
+    // Case 2: failure in `bound_preview` after `covered` (`OFFLINE_FILENAME` collision).
+    let run_output_name_fail = |secret: &str| -> Error {
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("file", NONCE_X, Value::Str(OFFLINE_FILENAME.to_owned())),
+                ("note", NONCE_Y, Value::Str(secret.to_owned())),
+            ],
+        );
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-output-name");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("output name collision must fail");
+        };
+        err
+    };
+    let e2 = run_output_name_fail("output name");
+    let e2_ctrl = run_output_name_fail(control);
+    assert!(matches!(e2, Error::Invalid { .. }), "{e2:?}");
+    assert_in_fixed_preview_catalog(&e2);
+    assert_eq!(e2.to_string(), e2_ctrl.to_string());
+    assert_eq!(format!("{e2:?}"), format!("{e2_ctrl:?}"));
+
+    // Case 3: failure before `covered` (with or without edits).
+    let run_pre_expand = |secret: &str, with_edit: bool| -> Error {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str(secret.to_owned()))]);
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("empty-orig-pre-expand");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let local = local_request(&ry);
+        let edits = if with_edit { vec![block_edit(&pin, path, &file, &rx)] } else { Vec::new() };
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits,
+            max_replays: 8,
+        };
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("expected error");
+        };
+        err
+    };
+    for with_edit in [true, false] {
+        let e3 = run_pre_expand("different targets", with_edit);
+        let e3_ctrl = run_pre_expand(control, with_edit);
+        assert!(matches!(e3, Error::Invalid { .. }), "{e3:?}");
+        assert_in_fixed_preview_catalog(&e3);
+        assert_eq!(e3.to_string(), e3_ctrl.to_string());
+        assert_eq!(format!("{e3:?}"), format!("{e3_ctrl:?}"));
+    }
+
+    // Case 4: formal fixture entry (`preview_purge_git_fixture`) with empty `original`.
+    {
+        let c = Case::new("empty-orig-formal");
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        let mut preview = c.preview.clone();
+        preview.targets[0].original.clear();
+        let other_req = pf::request(&snap, &git_other(), "purger", "other");
+        let Err(err) = preview_purge_git_fixture(&snap, &mut git, &c.fixed, &preview, &BTreeSet::new(), &other_req, pf::NOW) else {
+            panic!("target mismatch must fail");
+        };
+        assert!(matches!(err, Error::Invalid { .. }), "classification changed: {err:?}");
+        assert_in_fixed_preview_catalog(&err);
+    }
+}
+
+/// Target values that collide with English prose words ("the", "withheld",
+/// "base", "invalid") never alter the error variant (never fall back to
+/// `Error::Stale` or `Error::NotFound`) and produce the exact same fixed
+/// catalog Display and Debug as an unrelated control value.
+#[test]
+fn colliding_withheld_placeholders_never_leak_or_fall_back_to_stale() {
+    require_git();
+    let nonce_a: [u8; 16] = *b"nonce-a-collide1";
+    let nonce_b: [u8; 16] = *b"nonce-b-collide2";
+    let nonce_c: [u8; 16] = *b"nonce-c-collide3";
+
+    let run = |vals: [&str; 5], explicit_orig: bool| -> Error {
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("f1", NONCE_X, Value::Str(vals[0].to_owned())),
+                ("f2", NONCE_Y, Value::Str(vals[1].to_owned())),
+                ("f3", nonce_a, Value::Str(vals[2].to_owned())),
+                ("f4", nonce_b, Value::Str(vals[3].to_owned())),
+                ("f5", nonce_c, Value::Str(vals[4].to_owned())),
+            ],
+        );
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("placeholder-collide");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let local = local_request(&ry);
+        let orig = if explicit_orig {
+            vec![
+                OriginalField { name: "f1".into(), value: vals[0].as_bytes().to_vec(), nonce: NONCE_X },
+                OriginalField { name: "f2".into(), value: vals[1].as_bytes().to_vec(), nonce: NONCE_Y },
+                OriginalField { name: "f3".into(), value: vals[2].as_bytes().to_vec(), nonce: nonce_a },
+                OriginalField { name: "f4".into(), value: vals[3].as_bytes().to_vec(), nonce: nonce_b },
+                OriginalField { name: "f5".into(), value: vals[4].as_bytes().to_vec(), nonce: nonce_c },
+            ]
+        } else {
+            Vec::new()
+        };
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, orig)],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("expected target mismatch error");
+        };
+        err
+    };
+
+    let ctrl = run(["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5"], false);
+    assert!(matches!(ctrl, Error::Invalid { .. }), "{ctrl:?}");
+    assert_in_fixed_preview_catalog(&ctrl);
+
+    for explicit in [true, false] {
+        let err = run(["the", "withheld", "base", "different targets", "invalid"], explicit);
+        assert!(matches!(err, Error::Invalid { .. }), "explicit={explicit}: class changed to {err:?}");
+        assert_in_fixed_preview_catalog(&err);
+        assert_eq!(err.to_string(), ctrl.to_string());
+        assert_eq!(format!("{err:?}"), format!("{ctrl:?}"));
+    }
+}
+
+/// Uppercase and mixed-case hex encodings of a target field nonce must be
+/// treated as nonce leaks in Git previews and never echoed in diagnostics.
+#[test]
+fn an_uppercase_or_mixed_hex_nonce_in_git_preview_is_refused_and_withheld() {
+    require_git();
+    let lower: String = NONCE_X.iter().map(|b| format!("{b:02x}")).collect();
+    let upper: String = NONCE_X.iter().map(|b| format!("{b:02X}")).collect();
+    let mut flip = false;
+    let mixed: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                flip = !flip;
+                if flip { c.to_ascii_uppercase() } else { c }
+            } else {
+                c
+            }
+        })
+        .collect();
+    assert_ne!(upper, lower);
+    assert_ne!(mixed, lower);
+    assert_ne!(mixed, upper);
+
+    for (label, variant) in [("upper", upper.as_str()), ("mixed", mixed.as_str())] {
+        let rx = rec_with_nonce("note", "x", vec![("text", NONCE_X, Value::Str("clean value".to_owned()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new(&format!("nonce-hex-{label}"));
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let ref_name = format!("refs/heads/tag-{variant}");
+        repo.git(&["update-ref", &ref_name, &pin.to_hex()]);
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, &ref_name, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("{label} hex nonce in ref must be refused");
+        };
+        assert_in_fixed_preview_catalog(&err);
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains(variant), "{label}: leaked in display: {display}");
+        assert!(!debug.contains(variant), "{label}: leaked in debug: {debug}");
+        assert!(!display.contains(&lower), "{label}: leaked lower in display: {display}");
+    }
+}
+
+/// Probe values (" ", "invalid", "Invalid { what:", "NotFound", partial
+/// originals, empty targets, deleted repo path) must produce the exact same
+/// fixed error Display and Debug as an unrelated random control value,
+/// preserving the true error class on every public Git preview entry.
+#[test]
+fn preview_errors_are_fixed_and_independent_of_target_values_and_paths() {
+    require_git();
+    let control = "SYNTHETIC-CONTROL-VALUE-91a8c3e2";
+    let probes = [
+        ("space", " "),
+        ("invalid", "invalid"),
+        ("debug-invalid-prefix", "Invalid { what:"),
+        ("not-found-variant", "NotFound"),
+        ("different-targets", "different targets"),
+        ("withheld-word", "withheld"),
+        ("base-word", "base"),
+        ("path-like", "synthetic-secret-path-marker"),
+    ];
+
+    let run_mismatch = |value: &str, provide_partial_orig: bool| -> Error {
+        let rx = rec_with_nonce(
+            "note",
+            "x",
+            vec![
+                ("f1", NONCE_X, Value::Str("benign-first".to_owned())),
+                ("f2", NONCE_Y, Value::Str(value.to_owned())),
+            ],
+        );
+        let ry = rec("note", "y", vec![("text", Value::Str("unrelated note".into()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new("noninterf");
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, REF, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let orig = if provide_partial_orig {
+            vec![OriginalField { name: "f1".into(), value: b"benign-first".to_vec(), nonce: NONCE_X }]
+        } else {
+            Vec::new()
+        };
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, orig)],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&ry);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("expected target mismatch error");
+        };
+        err
+    };
+
+    let ctrl_err = run_mismatch(control, false);
+    assert!(matches!(ctrl_err, Error::Invalid { .. }), "{ctrl_err:?}");
+    assert_in_fixed_preview_catalog(&ctrl_err);
+    let ctrl_disp = ctrl_err.to_string();
+    let ctrl_dbg = format!("{ctrl_err:?}");
+
+    for (label, value) in probes {
+        for partial in [false, true] {
+            let err = run_mismatch(value, partial);
+            assert!(matches!(err, Error::Invalid { .. }), "{label} partial={partial}: class changed to {err:?}");
+            assert_in_fixed_preview_catalog(&err);
+            assert_eq!(err.to_string(), ctrl_disp, "{label} partial={partial}: display depends on target value");
+            assert_eq!(format!("{err:?}"), ctrl_dbg, "{label} partial={partial}: debug depends on target value");
+        }
+    }
+
+    // Empty `PreviewRequest.targets` must also return a fixed Invalid error
+    // rather than leaking or misclassifying.
+    {
+        let c = Case::new("empty-targets-fixed");
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        let empty_preview = PreviewRequest {
+            targets: Vec::new(),
+            interactions: Vec::new(),
+            edits: Vec::new(),
+            max_replays: 8,
+        };
+        let Err(err_bound) = preview_bound(
+            &mut git,
+            &c.fixed,
+            &empty_preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &c.req },
+        ) else {
+            panic!("empty targets must fail");
+        };
+        assert!(matches!(err_bound, Error::Invalid { .. }), "{err_bound:?}");
+        assert_in_fixed_preview_catalog(&err_bound);
+        assert_eq!(err_bound.to_string(), ctrl_disp);
+        assert_eq!(format!("{err_bound:?}"), ctrl_dbg);
+
+        let Err(err_formal) = cretula::purge_git::preview_purge_git(
+            &snap,
+            &mut git,
+            &c.fixed,
+            &empty_preview,
+            &BTreeSet::new(),
+            &c.req,
+        ) else {
+            panic!("formal empty targets must fail");
+        };
+        assert!(matches!(err_formal, Error::Invalid { .. }), "{err_formal:?}");
+        assert_in_fixed_preview_catalog(&err_formal);
+        assert_eq!(err_formal.to_string(), ctrl_disp);
+        assert_eq!(format!("{err_formal:?}"), ctrl_dbg);
+    }
+
+    // Deleted Git repository triggers GitError -> Error::Io on `preview`,
+    // `preview_covered`, `preview_bound`, and `preview_purge_git_fixture`:
+    // every entry must preserve Error::Io with fixed Display/Debug carrying
+    // no path or Git subprocess text, identical across different repo labels.
+    let run_deleted_io = |repo_label: &str| -> [(String, String); 4] {
+        let c = Case::new(repo_label);
+        let mut git = c.repo.open();
+        let snap = open_os(&c.path()).expect("snapshot");
+        fs::remove_dir_all(&c.repo.dir).expect("remove repo");
+
+        let e_prev = cretula::purge_git::preview(&mut git, &c.fixed, &c.preview).expect_err("preview io");
+        assert!(matches!(e_prev, Error::Io(_)), "preview: {e_prev:?}");
+        assert_in_fixed_preview_catalog(&e_prev);
+        let e_cov = cretula::purge_git::preview_covered(&mut git, &c.fixed, &c.preview, &BTreeSet::new()).expect_err("covered io");
+        assert!(matches!(e_cov, Error::Io(_)), "covered: {e_cov:?}");
+        assert_in_fixed_preview_catalog(&e_cov);
+        let Err(e_bound) = preview_bound(
+            &mut git,
+            &c.fixed,
+            &c.preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &c.req },
+        ) else {
+            panic!("bound io");
+        };
+        assert!(matches!(e_bound, Error::Io(_)), "bound: {e_bound:?}");
+        assert_in_fixed_preview_catalog(&e_bound);
+        let Err(e_formal) = preview_purge_git_fixture(&snap, &mut git, &c.fixed, &c.preview, &BTreeSet::new(), &c.req, pf::NOW) else {
+            panic!("formal io");
+        };
+        assert!(matches!(e_formal, Error::Io(_)), "formal: {e_formal:?}");
+        assert_in_fixed_preview_catalog(&e_formal);
+
+        [e_prev, e_cov, e_bound, e_formal].map(|e| (e.to_string(), format!("{e:?}")))
+    };
+
+    let io_a = run_deleted_io("synthetic-secret-path-marker-a");
+    let io_b = run_deleted_io("unrelated-control-repo-b");
+    assert_eq!(io_a, io_b, "Io error must be independent of repository path");
+    for (disp, dbg) in &io_a {
+        assert_eq!(disp, "i/o error: git-preview-io");
+        assert_eq!(dbg, "Io(Custom { kind: Other, error: \"git-preview-io\" })");
+    }
+}
+
+/// Base64, URL-safe Base64, b64: prefix, UUID, and separated / 0x-prefixed hex
+/// encodings of a target nonce must all be refused by Git preview without
+/// echoing dynamic text.
+#[test]
+fn encoded_nonce_variants_in_git_preview_ref_are_refused_with_fixed_error() {
+    require_git();
+    let nonce: [u8; 16] = [0x00, 0x0f, 0x80, 0x00, 0x0f, 0xc0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa];
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let std_b64 = cretula::base64::encode(&nonce);
+    assert!(std_b64.contains('+') && std_b64.contains('/') && !std_b64.contains("//"), "{std_b64}");
+    let url_b64 = std_b64.replace('+', "-").replace('/', "_").trim_end_matches('=').to_owned();
+    let uuid = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
+    let dash_0x = nonce.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join("-");
+
+    let cases = [
+        ("std-b64", format!("refs/heads/tag-{std_b64}")),
+        ("url-b64", format!("refs/heads/tag-{url_b64}")),
+        ("uuid", format!("refs/heads/tag-{uuid}")),
+        ("0x-dash", format!("refs/heads/tag-{dash_0x}")),
+    ];
+
+    for (label, ref_name) in cases {
+        let rx = rec_with_nonce("note", "x", vec![("text", nonce, Value::Str("clean value".to_owned()))]);
+        let path = "db/note/a.vtx";
+        let file = dump_bytes("note", "a", std::slice::from_ref(&rx));
+        let repo = TempRepo::new(&format!("nonce-enc-{label}"));
+        let mut files = BTreeMap::new();
+        files.insert("trust/anchor.vtx".into(), anchor_bytes());
+        files.insert(path.into(), file.clone());
+        let pin = repo.commit_tree(&[], &files, T0, "c0");
+        repo.git(&["update-ref", &ref_name, &pin.to_hex()]);
+        let mut git = repo.open();
+        let fixed = FixedSource::pin_ref(&mut git, &ref_name, ci_common::genesis(), (T0 + 100) * 1000).expect("pin");
+        let preview = PreviewRequest {
+            targets: vec![target_of(&rx, Vec::new())],
+            interactions: vec![],
+            edits: vec![block_edit(&pin, path, &file, &rx)],
+            max_replays: 8,
+        };
+        let local = local_request(&rx);
+        let Err(err) = preview_bound(
+            &mut git,
+            &fixed,
+            &preview,
+            &BTreeSet::new(),
+            BoundLocal { store_uuid: pf::UUID, plan_hash: LOCAL_PLAN, request: &local },
+        ) else {
+            panic!("{label}: encoded nonce in ref must be refused");
+        };
+        // The covered check's own fixed reason now reaches the caller with
+        // its class kept (it is no longer folded into the generic text).
+        assert_in_fixed_preview_catalog(&err);
+        assert_eq!(err.to_string(), "invalid: the bound source or keep position echoed a masked value or nonce", "{label}");
+        assert_eq!(
+            format!("{err:?}"),
+            "Invalid { what: \"the bound source or keep position echoed a masked value or nonce\" }",
+            "{label}"
+        );
+    }
+}
+
+/// The candidate is synced, then the check of its bytes fails and the file
+/// stays. The receipt says this call wrote it and did not rename it.
+#[test]
+fn a_git_candidate_kept_after_a_failed_image_check_was_written() {
+    require_git();
+    let c = Case::new("image-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.change_on_readonly_open = 1);
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    assert!(c.pending().is_some_and(|b| b.ends_with(b"swapped")), "the candidate is kept");
+}
+
+/// The candidate is synced, then removing the old index fails. A Git purge
+/// keeps the candidate. The receipt says this call wrote it and did not
+/// rename it.
+#[test]
+fn a_git_candidate_kept_when_index_removal_fails_was_written() {
+    require_git();
+    let c = Case::new("vidx-kept");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let vfs = Drift::default();
+    vfs.set(|p| p.fail_vidx_remove = true);
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(matches!(r.result, Ok(PurgeProgress::Masked { phase: PendingPhase::Rewriting, .. })), "{:?}", r.result);
+    assert!(r.call.p1 && r.call.rewritten && !r.call.renamed, "the synced candidate was not renamed: {:?}", r.call);
+    let pending = c.pending().expect("the candidate is kept");
+    let vlog = fs::read(c.dir.0.join(format!("{}.vlog", pf::NAME))).expect("store file");
+    assert!(vlog != pending, "the store file was not replaced by the candidate");
+}
+
+// ---------------------------------------------------------------- Mythos 0.2 C-2
+
+/// The owner's release of `c`'s Git promise, signed with `key` as `actor`.
+fn release_by(c: &Case, binding: &GitBinding, actor: &str, kind: &str, key: u8) -> SignedClaim {
+    pf::claim_by(&c.req, binding.release_subject().expect("release subject"), pf::NOW - 5_000, actor, kind, key)
+}
+
+fn release(c: &Case, claim: &SignedClaim) -> PurgeReceipt<GitPurgeStop> {
+    trash::purge_release_git_on(OsVfs, &c.path(), None, claim, &PurgeOptions::new(pf::NOW))
+}
+
+/// Mythos C-2: the repository moves after P1 with the new file kept. The
+/// Git resume stays Stale even with the pin restored there, and no other
+/// entry may finish the purge. A release by a maintainer, one that names
+/// the owner but is signed with a key the trust view does not let sign for
+/// the owner, the claim P1 accepted, or a claim of another purpose is
+/// refused with nothing
+/// written; the owner's release finishes the purge once without reading
+/// Git, and the receipt says the Git side was not handled.
+#[test]
+fn mythos_c2_a_moved_repository_is_released_by_the_owner_only() {
+    require_git();
+    let c = Case::new("release");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let binding = gp.plan().binding().clone();
+    let vfs = Drift::default();
+    vfs.set(|p| p.on_pending_sync = Some((c.repo.dir.clone(), c.other.to_hex())));
+    let r = apply_git(&c, vfs, &mut git, &gp, &PurgeOptions::new(pf::NOW));
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "{:?}", r.result);
+    let p1_head = r.call.head.expect("the Rewriting commit's head").commit;
+    let left = c.pending().expect("the synced new file is kept");
+    drop(git);
+    let moved = c.repo.dir.with_extension("moved");
+    fs::rename(&c.repo.dir, &moved).expect("move");
+    run_git(&moved, &["update-ref", REF, &c.pin.to_hex()]);
+    let mut git = Git::open(&moved).expect("open the moved repository");
+    let r = resume_git(&c, &mut git, &binding, None);
+    assert!(source_stale(&r.result, PendingPhase::Rewriting), "a moved repository never checks out: {:?}", r.result);
+    assert!(c.pending().as_deref() == Some(left.as_slice()), "kept");
+    drop(git);
+    for (claim, what) in [
+        (release_by(&c, &binding, "maintainer", "purge", ci_common::MNT), "a maintainer"),
+        // Every field says owner; only the trust view refuses the key.
+        (release_by(&c, &binding, "owner", "purge", ci_common::MNT), "the owner's name on a maintainer key"),
+        (claim_of(&c, &gp), "the claim P1 accepted"),
+        (release_by(&c, &binding, "owner", "confirm", ci_common::OWN), "another purpose"),
+    ] {
+        let r = release(&c, &claim);
+        assert!(
+            matches!(r.result, Err(GitPurgeStop::Purge(PurgeStop::Refused(PurgeRefusal::Authorization(_))))),
+            "{what}: {:?}",
+            r.result
+        );
+        assert_eq!(r.call, trash::PurgeCall::default(), "{what}");
+        assert!(c.pending().as_deref() == Some(left.as_slice()), "{what}: the pending file is kept");
+    }
+    let done = release(&c, &release_by(&c, &binding, "owner", "purge", ci_common::OWN));
+    assert!(matches!(done.result, Ok(PurgeProgress::Done { generation: 1, wrote: true, .. })), "{:?}", done.result);
+    assert!(done.call.git_released && done.call.renamed, "{:?}", done.call);
+    fs::rename(&moved, &c.repo.dir).expect("move back");
+    let mut git = c.repo.open();
+    finished_once(&c, &mut git, &binding, p1_head, "release");
+}
+
+/// Mythos C-2: a purge left `Masked` by a drift before its new file is
+/// finished by the owner's release from its credential; the repository is
+/// neither read nor changed (its ref stays where the drift left it).
+#[test]
+fn mythos_c2_a_release_finishes_a_masked_purge_from_its_credential() {
+    require_git();
+    let c = Case::new("release-masked");
+    let mut git = c.repo.open();
+    let gp = c.preview_of(&mut git, &c.req);
+    let binding = gp.plan().binding().clone();
+    let (dir, other_hex) = (c.repo.dir.clone(), c.other.to_hex());
+    let after_p1 = move |p: PurgePoint| {
+        if p == PurgePoint::AfterP1 {
+            run_git(&dir, &["update-ref", REF, &other_hex]);
+        }
+        Ok(())
+    };
+    let r = apply_git(&c, Drift::default(), &mut git, &gp, &PurgeOptions { fail_at: Some(&after_p1), ..PurgeOptions::new(pf::NOW) });
+    assert!(source_stale(&r.result, PendingPhase::Masked), "{:?}", r.result);
+    let p1_head = c.head();
+    let done = release(&c, &release_by(&c, &binding, "owner", "purge", ci_common::OWN));
+    assert!(matches!(done.result, Ok(PurgeProgress::Done { generation: 1, .. })), "{:?}", done.result);
+    assert!(done.call.git_released && done.call.rewritten && done.call.renamed, "{:?}", done.call);
+    assert_eq!(c.repo.git_text(&["rev-parse", REF], None, None), c.other.to_hex(), "the ref is where the drift left it");
+    finished_once(&c, &mut git, &binding, p1_head, "release-masked");
 }

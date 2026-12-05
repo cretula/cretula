@@ -187,6 +187,42 @@ pub(crate) const V_REF: u8 = 8;
 
 pub(crate) const MAX_DEPTH: usize = 64;
 pub(crate) const MAX_ROWS: usize = 1_000_000;
+/// Largest stored `raw_len` of a compressed string block the reader decodes.
+/// The same cap as [`BODY_MAX`]: no section holds more text than that.
+pub(crate) const BLOCK_RAW_MAX: u64 = 1 << 30;
+/// Largest total `raw_len` of the compressed hot blocks one open decodes.
+/// An uncompressed hot pack holds at most [`BODY_MAX`] of text, so a
+/// compressed one may not hold more once open.
+pub(crate) const HOT_RAW_MAX: u64 = 1 << 30;
+/// The compressed hot blocks may also decode to at most this many times the
+/// file length. Built packs measure under 1; a run of one repeated byte
+/// reaches about 150.
+pub(crate) const HOT_RAW_RATIO: u64 = 64;
+/// Cold blocks decoded by one call context, or by one proof pass, may hold
+/// at most this many times the file length. No fixed cap: cold text is
+/// meant to be loaded a part at a time.
+pub(crate) const COLD_RAW_RATIO: u64 = 64;
+/// One proof pass (full open, self-test, release binding, one record hash)
+/// may copy at most this many times the file length out of it: names, ids,
+/// bodies, proofs, and every string a value names, each time it is named.
+/// Many 13-byte references to one string would otherwise each copy it.
+pub(crate) const PROOF_COPY_RATIO: u64 = 256;
+/// Longest record id a reader takes. Writers keep ids to 512 bytes.
+pub(crate) const READ_ID_MAX: usize = 1024;
+/// Longest table name a reader takes, as writers do.
+pub(crate) const READ_TABLE_NAME_MAX: usize = 255;
+/// One pass over a pack (a full open, a self-test, a release binding) may
+/// take at most this many steps per byte of the file: a hash probe is one
+/// step plus the id bytes it compares. A self-test query that walks a
+/// long probe run, repeated, cannot then outgrow the file.
+pub(crate) const WORK_RATIO: u64 = 64;
+/// Largest `REQM` payload decoded, in bytes. It is checked before the
+/// profile is decoded; a real profile is a few KiB.
+pub(crate) const REQM_MAX: u64 = 1 << 20;
+/// Longest entry of the `NAME` section a reader takes (a field name, a map
+/// key, a partition or index name). Writers keep each to 255 bytes, field
+/// names by the record rules.
+pub(crate) const READ_NAME_MAX: usize = 1024;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
     Error::Corrupt { page: None, what }
@@ -302,6 +338,15 @@ impl<'a> Reader<'a> {
         self.data.len().saturating_sub(self.at)
     }
 
+    /// Fails like a short read when `count` items of at least `each` bytes
+    /// cannot fit in the rest, so a caller reserves only what the bytes back.
+    pub(crate) fn fits(&self, count: usize, each: usize) -> Result<()> {
+        match count.checked_mul(each) {
+            Some(need) if need <= self.rest() => Ok(()),
+            _ => Err(corrupt("truncated section")),
+        }
+    }
+
     pub(crate) fn u8(&mut self) -> Result<u8> {
         let byte = *self.data.get(self.at).ok_or(corrupt("truncated section"))?;
         self.at += 1;
@@ -359,4 +404,23 @@ pub(crate) fn read_u64_at(data: &[u8], at: usize) -> Result<u64> {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(bytes);
     Ok(u64::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+
+    #[test]
+    fn fits_counts_every_byte_of_each_item() {
+        let data = [0u8; 24];
+        let mut reader = Reader::new(&data);
+        assert!(reader.fits(3, 8).is_ok());
+        assert!(reader.fits(4, 8).is_err(), "one item past the end");
+        assert!(reader.fits(1, 25).is_err(), "one byte past the end");
+        assert!(reader.fits(usize::MAX, 2).is_err(), "overflow");
+        assert!(reader.fits(0, usize::MAX).is_ok());
+        reader.take(8).expect("take");
+        assert!(reader.fits(2, 8).is_ok());
+        assert!(reader.fits(3, 8).is_err(), "counts only the rest");
+    }
 }

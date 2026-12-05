@@ -724,9 +724,22 @@ pub struct StepEvidence {
     holds: BTreeMap<Hash, OpenHold>,
     retracts: Vec<RetractFact>,
     reverted: BTreeSet<Hash>,
+    /// When a `_reverts` mark in force cannot be read: the sessions the
+    /// readable marks revert (and the caller's).
+    reverts_unknown: Option<BTreeSet<Hash>>,
 }
 
 impl StepEvidence {
+    /// `Some` when a `_reverts` mark in force after the step cannot be read
+    /// (every retraction's session is then among the reverted ones):
+    /// the sessions the readable marks revert. A retraction that would
+    /// count but for that doubt ([`crate::evidence::retract_in_doubt`])
+    /// keeps its `purge` open rather than masked.
+    #[must_use]
+    pub fn reverts_unknown(&self) -> Option<&BTreeSet<Hash>> {
+        self.reverts_unknown.as_ref()
+    }
+
     /// Engine time of the step.
     #[must_use]
     pub fn event_ms(&self) -> i64 {
@@ -797,6 +810,10 @@ impl PurgeFacts for EvidenceFacts<'_> {
 
     fn reverted(&self, _: &dyn BackendRead) -> BTreeSet<Hash> {
         self.evidence.reverted.clone()
+    }
+
+    fn reverts_unknown(&self, _: &dyn BackendRead) -> Option<BTreeSet<Hash>> {
+        self.evidence.reverts_unknown.clone()
     }
 
     fn view(&self) -> &TrustView {
@@ -1428,6 +1445,7 @@ pub fn run_step(r: &dyn BackendRead, input: &StepInput<'_>) -> Result<StepOutcom
     // doubt, so none releases a hold), and whatever the caller adds.
     let (mut reverted, unknown) = reverted_by(&marks_after);
     reverted.extend(input.reverted.iter().copied());
+    let reverts_unknown = unknown.then(|| reverted.clone());
     if unknown {
         reverted.extend(retracts.iter().map(|r| r.session));
     }
@@ -1438,6 +1456,7 @@ pub fn run_step(r: &dyn BackendRead, input: &StepInput<'_>) -> Result<StepOutcom
         holds,
         retracts,
         reverted,
+        reverts_unknown,
     };
     Ok(StepOutcome {
         edits,

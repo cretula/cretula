@@ -598,7 +598,15 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
     let source = Source::decode(file.get(start..end).ok_or_else(|| corrupt("source section"))?)?;
     let state_hash = source.state().hash()?;
     let state_root = source.selected_root()?;
-    let bound = bind_release(file, &candidate, &trusted.profile);
+    let bound = match bind_release(file, &candidate, &trusted.profile) {
+        // A size cap is not a slice mismatch: stop before the self-test
+        // decodes the same pack again.
+        Err(err @ Error::Limit { .. }) => return Err(err),
+        other => other,
+    };
+    if let Ok(bound) = &bound {
+        bind_tree(source.tree(), &trusted.profile, &bound.slice, &state_hash)?;
+    }
     let (slice_ok, delivered) = (bound.is_ok(), bound.is_ok());
     let mut tables = Vec::new();
     if let Ok(bound) = &bound {
@@ -624,7 +632,12 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
             });
         }
     }
-    let (selftest_claimed, selftest_recomputed) = selftest_digests(file, &candidate)?;
+    // A slice that did not rebuild fails the slice gate, which `verify`
+    // checks before the self-test: running the self-test then is work for
+    // nothing, so its digests stand in as equal.
+    drop(bound);
+    let (selftest_claimed, selftest_recomputed) =
+        if slice_ok { selftest_digests(file, &candidate)? } else { (Hash::ZERO, Hash::ZERO) };
     verify(Admission {
         source: EvidenceSource::Formal,
         trusted_profile: trusted.profile.profile_hash()?,
@@ -645,6 +658,49 @@ pub(crate) fn verify_formal(file: &[u8], trusted: &TrustedInputs, adopted: &supe
         selftest_claimed,
         selftest_recomputed,
     })
+}
+
+/// The tree a sealed pack delivers is the tree the trusted profile names,
+/// on every path that admits a pack. Called once `bind_release` held, so the
+/// slice already matches the profile's claim. `SRCS.tree` must be the
+/// profile's tree (as the signer checks it), the slice must climb to a
+/// state, and that state must be the `SRCS` state, which `admit_seals` ties
+/// to the Snapshot seal. A slice anchored at its own root, or at a state it
+/// made up, is refused: only a release key signed that, not the Snapshot.
+#[cfg(feature = "build")]
+fn bind_tree(
+    source: super::source::Tree,
+    profile: &crate::frozen_profile::ReleaseProfile,
+    slice: &crate::proof::Slice,
+    state_hash: &Hash,
+) -> Result<()> {
+    use super::source::Tree as SourceTree;
+    use crate::frozen_profile::ProfileTree;
+    use crate::proof::{Anchor, Tree};
+
+    let same_source = match (source, profile.tree) {
+        (SourceTree::Db, ProfileTree::Db) => true,
+        (SourceTree::Level(a), ProfileTree::Level(b)) => a == b,
+        _ => false,
+    };
+    if !same_source {
+        return Err(tampered("source tree"));
+    }
+    let Anchor::State { tree, .. } = &slice.anchor else {
+        return Err(tampered("slice anchor"));
+    };
+    let same_slice = match (*tree, profile.tree) {
+        (Tree::Db, ProfileTree::Db) => true,
+        (Tree::Level(a), ProfileTree::Level(b)) => a == b,
+        _ => false,
+    };
+    if !same_slice {
+        return Err(tampered("slice anchor"));
+    }
+    if slice.root != *state_hash {
+        return Err(tampered("slice root"));
+    }
+    Ok(())
 }
 
 fn admit_source(source: EvidenceSource) -> Result<()> {
@@ -909,4 +965,73 @@ fn prefix_ascending(items: &[PrefixNeed]) -> bool {
 fn name_ascending<'a>(items: impl Iterator<Item = &'a str>) -> bool {
     let names: Vec<&str> = items.collect();
     names.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// Each condition of [`bind_tree`] on its own: a pack can break one and
+/// keep the others, so each needs its own refusal.
+#[cfg(all(test, feature = "build"))]
+mod bind_tree_tests {
+    use super::bind_tree;
+    use crate::digest::Hash;
+    use crate::error::Error;
+    use crate::frozen::source::Tree as SourceTree;
+    use crate::frozen_profile::{ProfileTree, ReleaseProfile};
+    use crate::proof::{Anchor, Slice, Tree};
+
+    const STATE: Hash = Hash([7; 32]);
+
+    fn profile(tree: ProfileTree) -> ReleaseProfile {
+        ReleaseProfile { tree, tables: Vec::new() }
+    }
+
+    fn slice(root: Hash, anchor: Anchor) -> Slice {
+        Slice { root, anchor, tables: Vec::new() }
+    }
+
+    fn state_of(tree: Tree) -> Anchor {
+        let db_root = match tree {
+            Tree::Db => None,
+            Tree::Level(_) => Some(Hash([9; 32])),
+        };
+        Anchor::State { tree, db_root, levels: Vec::new() }
+    }
+
+    fn refused(got: crate::error::Result<()>) -> &'static str {
+        match got {
+            Err(Error::Tampered { what }) => what,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_three_held_is_accepted() {
+        let level = profile(ProfileTree::Level(1));
+        assert!(bind_tree(SourceTree::Level(1), &level, &slice(STATE, state_of(Tree::Level(1))), &STATE).is_ok());
+        let db = profile(ProfileTree::Db);
+        assert!(bind_tree(SourceTree::Db, &db, &slice(STATE, state_of(Tree::Db)), &STATE).is_ok());
+    }
+
+    #[test]
+    fn only_the_source_tree_differs() {
+        let level = profile(ProfileTree::Level(1));
+        let good = slice(STATE, state_of(Tree::Level(1)));
+        assert_eq!(refused(bind_tree(SourceTree::Db, &level, &good, &STATE)), "source tree");
+        assert_eq!(refused(bind_tree(SourceTree::Level(2), &level, &good, &STATE)), "source tree");
+    }
+
+    #[test]
+    fn only_the_slice_anchor_differs() {
+        let db = profile(ProfileTree::Db);
+        assert_eq!(refused(bind_tree(SourceTree::Db, &db, &slice(STATE, Anchor::Db), &STATE)), "slice anchor");
+        let level = profile(ProfileTree::Level(1));
+        assert_eq!(refused(bind_tree(SourceTree::Level(1), &level, &slice(STATE, state_of(Tree::Level(2))), &STATE)), "slice anchor");
+        assert_eq!(refused(bind_tree(SourceTree::Level(1), &level, &slice(STATE, state_of(Tree::Db)), &STATE)), "slice anchor");
+    }
+
+    #[test]
+    fn only_the_slice_root_differs() {
+        let level = profile(ProfileTree::Level(1));
+        let other = slice(Hash([8; 32]), state_of(Tree::Level(1)));
+        assert_eq!(refused(bind_tree(SourceTree::Level(1), &level, &other, &STATE)), "slice root");
+    }
 }

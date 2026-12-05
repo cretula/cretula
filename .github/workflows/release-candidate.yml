@@ -1,0 +1,153 @@
+name: release-candidate
+
+# Builds a release candidate from a commit on main after `ci` passed on it
+# for a push: the .crate, the SBOM (sbom.cdx.json after the schema check
+# has passed, sbom.md before), and the list to sign,
+# release-v<version>.txt (version, commit, ci run, and the SHA-256 of every
+# artifact and of every file in the .crate). They are kept only as an
+# Actions artifact; nothing is published or written to the repository.
+# The run's summary shows the commit, the ci run and the SHA-256 of the
+# list. The job list-status then records that SHA-256 on the candidate
+# commit as the commit status cretula/release-list; the signing script
+# (ops/signer/sign_release.ps1) reads it back from the GitHub API and signs
+# only a list whose hash was recorded there. candidate runs the candidate
+# commit's own scripts and cargo, which nothing here pins: the status says
+# what that job recorded. The recomputation with reviewed scripts
+# (RELEASING.md, step 3) is what checks the list's content.
+# Runs of `ci` for pull requests, for forks or for other branches never
+# start it. RELEASING.md describes the whole release.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+env:
+  # SHA-256 of the signer scripts. No step here uses them: the signing
+  # account's ops/signer/run.ps1 reads these lines from main and installs a
+  # signer script from main only if its hash is listed here. Changing a
+  # signer script means changing these lines too, which takes the Workflows
+  # permission; scripts/test_release_scripts.sh checks that they match.
+  #
+  # One-time setup of the signing account (RELEASING.md, "The signing
+  # scripts"): in the signing account, open this file on main at github.com,
+  # copy the line below without its leading "#", paste it into Windows
+  # PowerShell and press Enter. It runs install_signer.ps1 from main only if
+  # its SHA-256 is the one pinned here.
+  #   [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $c = (Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/cretula/cretula/branches/main).commit.sha; $u = "https://raw.githubusercontent.com/cretula/cretula/$c"; $f = "$env:TEMP\install_signer.ps1"; Invoke-WebRequest -UseBasicParsing "$u/ops/signer/install_signer.ps1" -OutFile $f; $w = (Invoke-WebRequest -UseBasicParsing "$u/.github/workflows/release-candidate.yml").Content; if ($c -match '^[0-9a-f]{40}$' -and $w -match ('(?m)^ +' + (Get-FileHash $f).Hash.ToLower() + '  ops/signer/install_signer\.ps1\r?$')) { powershell -NoProfile -ExecutionPolicy Bypass -File $f -Commit $c } else { Write-Host 'STOP: install_signer.ps1 is not the one pinned on main' -ForegroundColor Red }
+  SIGNER_SCRIPTS_SHA256: |
+    29413fbd341ac713175609dd52fc6c39815bfbd77a549f8f8689d43d2ba940f8  ops/signer/install_signer.ps1
+    0002fb8c58be4a1ce58065f2183f860c9a9db5eaef0a3e6b99b4fbce0c554b60  ops/signer/messages.zh-TW.txt
+    c778b8b5699bacae97d92fcabb620d4fc258a31204275595c96339e8926e396d  ops/signer/run.ps1
+    b89e4c4e6aa019fdca4f8dd9ab63325d5450f9ed83aaf316285c469ef3cf5dfd  ops/signer/sign_release.ps1
+
+# Actions are pinned to full commit SHAs:
+#   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1
+#   dtolnay/rust-toolchain 1.97.0              fa51344246423bb1896f389ae2a83b9784ddb363
+#   actions/upload-artifact v7.0.2             cf430e030ddbb5b0abf93d22962f4752f3646cd9
+
+jobs:
+  candidate:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      list_sha256: ${{ steps.candidate.outputs.list_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - name: Build the candidate and the list to sign
+        id: candidate
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          cargo package
+          out="$RUNNER_TEMP/candidate"
+          mkdir -p "$out"
+          cp "target/package/cretula-$version.crate" "$out/"
+          # sbom.cdx.json once docs/security/SBOM_VALIDATION.md records the
+          # schema check as passed, docs/security/sbom.md until then.
+          sbom="$(sh scripts/release_manifest.sh sbom "$out/cretula-$version.crate" "$out")"
+          sh scripts/release_manifest.sh build "$out/cretula-$version.crate" "$HEAD_SHA" "$CI_RUN" \
+            "$sbom" > "$out/release-v$version.txt"
+          sh scripts/release_manifest.sh check "$out/release-v$version.txt" "$version" "$HEAD_SHA"
+          cat "$out/release-v$version.txt"
+          list="$(sha256sum "$out/release-v$version.txt" | cut -d ' ' -f 1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "list_sha256=$list" >> "$GITHUB_OUTPUT"
+          # The same values the signing script checks through the commit
+          # status (list-status below); the 8 + 8 characters are for the
+          # manual check it falls back to (RELEASING.md, step 4).
+          {
+            echo "### List to sign: release-v$version.txt"
+            echo
+            echo "- Version: $version"
+            echo "- Candidate commit: \`$HEAD_SHA\`"
+            echo "- ci run: $CI_RUN"
+            echo "- SHA-256 of the list: \`$list\`"
+            echo "- First 8 and last 8: \`${list:0:8} ${list:56:8}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-v${{ steps.candidate.outputs.version }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+
+  # The only job with a write permission here, and it may write commit
+  # statuses only. It runs no program from the candidate: no checkout, no
+  # action, one request to the statuses API with values it checks first.
+  list-status:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Record the list's SHA-256 on the candidate commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+          LIST_SHA256: ${{ needs.candidate.outputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "refusing: repository name"; exit 1; }
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing: the candidate commit is not a full SHA"; exit 1; }
+          [[ "$CI_RUN" =~ ^[1-9][0-9]*$ ]] || { echo "refusing: the ci run is not a run id"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "refusing: candidate gave no version"; exit 1; }
+          [[ "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "refusing: candidate gave no list hash"; exit 1; }
+          [[ "$RUN_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]] || { echo "refusing: run URL"; exit 1; }
+          # sign_release.ps1 builds the same text from the list and compares.
+          desc="release-v$VERSION.txt sha256=$LIST_SHA256 ci-run=$CI_RUN"
+          [ "${#desc}" -le 140 ] || { echo "refusing: the description is longer than GitHub keeps"; exit 1; }
+          body="{\"state\":\"success\",\"context\":\"cretula/release-list\",\"description\":\"$desc\",\"target_url\":\"$RUN_URL\"}"
+          curl -fsS --retry 3 -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/statuses/$HEAD_SHA" \
+            -d "$body" > /dev/null
+          echo "status cretula/release-list on $HEAD_SHA: $desc"
+          echo "- Commit status \`cretula/release-list\`: \`$desc\`" >> "$GITHUB_STEP_SUMMARY"
