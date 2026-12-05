@@ -6,11 +6,11 @@ This document has two parts. Section 1 says which keys this project uses today a
 
 ## 1. In Use Today: the Release Signing Keys
 
-The only keys this project uses today sign releases (`VERIFYING.md`, `RELEASING.md`):
+The only keys this project uses today sign releases (`VERIFYING.md`, [`RELEASING.md`](https://github.com/cretula/cretula/blob/main/RELEASING.md)):
 
 - Two RSA-4096 keys, `cretula-release-1` and `cretula-release-2`, are listed in `release-signatures/allowed_signers`; README.md lists their fingerprints. Either key alone signs a release list (namespace `cretula-release`). Two keys give a second way to sign when one token is unavailable. They are not two signatures that a release needs.
 - Each key was generated on its own PKCS#11 hardware token and marked sensitive there, so the token does not hand out the private key in plaintext.
-- The maintainer signs in a separate operating-system account in which no AI assistant or coding agent runs, after signing out of the working account (`RELEASING.md`, step 4). That account is on the same machine as the working account: it separates sessions, not machines. The signing script asks the token for one signature per login, and a failed login stops it without a retry; one PIN entry signs one list because of that script, not because of a token setting. The key is not loaded into `ssh-agent`.
+- The maintainer signs in a separate operating-system account in which no AI assistant or coding agent runs, after signing out of the working account ([`RELEASING.md`](https://github.com/cretula/cretula/blob/main/RELEASING.md), step 4). That account is on the same machine as the working account: it separates sessions, not machines. The signing script asks the token for one signature per login, and a failed login stops it without a retry; one PIN entry signs one list because of that script, not because of a token setting. The key is not loaded into `ssh-agent`.
 - A release that changes the keys carries `release-signatures/allowed_signers.sig`, a signature over the new file by a key from the previous file. There is no revocation of release signing keys and no sequence number on that file: any key in an `allowed_signers` a verifier still holds can sign a new file, also a key that was taken out since. A verifier who skipped releases checks every file in between, in order (`VERIFYING.md`).
 - Whoever holds either key can sign a release list that verifies. See `THREAT_MODEL.md`.
 

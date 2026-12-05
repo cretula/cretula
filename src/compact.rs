@@ -828,7 +828,8 @@ fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
 /// is looked at without following a link and must be a regular file; the
 /// opened handle must be a regular file too and the same file the name
 /// was (device and inode). A link, a directory, a device, or a pipe is
-/// refused before it is opened, so a pipe cannot hold the locks.
+/// refused before it is opened, and the open does not wait, so a pipe put
+/// at the name after the look cannot hold the locks either.
 #[cfg(feature = "admin")]
 fn read_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -837,7 +838,7 @@ fn read_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if !named.file_type().is_file() {
         return Err(refused());
     }
-    let file = std::fs::File::open(path)?;
+    let file = crate::fsperm::private_options_nowait().read(true).open(path)?;
     let opened = file.metadata()?;
     if !opened.file_type().is_file() || file_id(&opened) != file_id(&named) {
         return Err(refused());
