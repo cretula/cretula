@@ -84,6 +84,69 @@ fn the_os_source_must_be_a_character_device() {
     let _ = std::fs::remove_dir_all(p.parent().expect("dir"));
 }
 
+/// Item 3 of the final review (area D): D-5 made a pool read again when
+/// its parent process id changes, not only its own id. The test runs
+/// itself again as a middle process that starts a child and exits once the
+/// child holds a pool; the child takes a nonce, waits for its parent to be
+/// gone, and takes another. A test source read again starts over, so the
+/// second nonce is the source's first block, not its second.
+#[cfg(unix)]
+#[test]
+fn a_parent_that_exits_makes_the_pool_read_again() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    const ROLE: &str = "N79D_PARENT_ROLE";
+    const DIR: &str = "N79D_PARENT_DIR";
+    const NAME: &str = "a_parent_that_exits_makes_the_pool_read_again";
+    let wait_for = |what: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            assert!(Instant::now() < until, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let again = |role: &str, dir: &std::path::Path| {
+        let mut c = Command::new(std::env::current_exe().expect("test binary"));
+        c.args(["--exact", NAME, "--test-threads=1"])
+            .env(ROLE, role)
+            .env(DIR, dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    };
+    match std::env::var(ROLE).as_deref() {
+        Ok("middle") => {
+            let dir = std::path::PathBuf::from(std::env::var_os(DIR).expect("dir"));
+            drop(again("child", &dir).spawn().expect("child"));
+            wait_for(&|| dir.join("ready").exists());
+        }
+        Ok("child") => {
+            let dir = std::path::PathBuf::from(std::env::var_os(DIR).expect("dir"));
+            let parent = std::os::unix::process::parent_id();
+            let mut pool = NoncePool::new(&dir.join("source"), 4);
+            let first = pool.fresh().expect("first");
+            std::fs::write(dir.join("ready"), b"").expect("ready");
+            wait_for(&|| std::os::unix::process::parent_id() != parent);
+            let second = pool.fresh().expect("second");
+            std::fs::write(dir.join("out.tmp"), [first, second].concat()).expect("out");
+            std::fs::rename(dir.join("out.tmp"), dir.join("out")).expect("out");
+        }
+        _ => {
+            let src: Vec<u8> = (0..8).flat_map(block).collect();
+            let p = temp("parent", &src);
+            let dir = p.parent().expect("dir").to_path_buf();
+            let middle = again("middle", &dir).status().expect("middle");
+            assert!(middle.success(), "the middle process");
+            wait_for(&|| dir.join("out").exists());
+            let out = std::fs::read(dir.join("out")).expect("out");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(out.get(..NONCE_LEN), Some(block(0).as_slice()), "the child's first nonce");
+            assert_eq!(out.get(NONCE_LEN..), Some(block(0).as_slice()), "with its parent gone, the pool read its source again");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn os_nonces_never_repeat_across_reads() {

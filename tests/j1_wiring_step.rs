@@ -891,6 +891,198 @@ fn mythos_c1_a_20_holding_a_target_actor_is_listed_as_unerasable() {
     );
 }
 
+/// FC-1 of the final review: the value to erase is the actor of a step
+/// (unregistered: the step is still `allow`). Every A14 window leaf keys the
+/// step's actor in the clear (`0x05 ‖ event_ms ‖ actor ‖ 0x00 ‖ change`).
+/// With the data row and the step's session header as targets, the preview
+/// had no hit and nothing unerasable, and the purge was `Done` with the
+/// actor still in the gate tree. The preview now lists the leaf.
+const FC1_ACTOR: &str = "zq-actor-77";
+/// Event time of the step `Q` of [`fc1_line`].
+const FC1_EVENT_MS: u64 = (T0 as u64 + 10) * 1000;
+
+/// A step of [`FC1_ACTOR`] that writes `notes/who` with the actor as data.
+fn fc1_line() -> (E8Line, Record) {
+    let mut line = E8Line::root(T0);
+    let mut r1 = notes("r", 3, 1);
+    let who = record("notes", "who", vec![("w", Value::Int(1)), ("by", Value::Str(FC1_ACTOR.to_owned()))]);
+    r1.push(who.clone());
+    line.push("Q", T0 + 10, &[edit(header_file(&hdr(FC1_ACTOR, "q", &keys_of(&r1), &[], None))), edit(at("notes", "r", &r1))]);
+    (line, who)
+}
+
+/// The purge of every place the preview names: `notes/who` and the step's
+/// session header.
+fn fc1_request(s: &dyn BackendRead, who: &Record) -> cretula::trash::PurgeRequest {
+    let mut session = None;
+    for h in cretula::storage::reachable(s, &replay::WALKER).expect("reachable") {
+        let o = s.object(&h).expect("read").expect("stored");
+        if let Ok(rec) = Record::decode(&o.bytes)
+            && rec.table == "_sessions"
+            && rec.fields.iter().any(|f| f.name == "actor" && f.value == Value::Str(FC1_ACTOR.to_owned()))
+        {
+            session = Some((rec.id.clone(), h));
+        }
+    }
+    let (sid, sver) = session.expect("the step's session header");
+    let targets = vec![
+        cretula::trash::PurgeTarget { table: "_sessions".into(), id: sid, version: sver },
+        cretula::trash::PurgeTarget { table: "notes".into(), id: "who".into(), version: who.hash().expect("hash") },
+    ];
+    let deletes = cretula::trash::purge_deletes(s, &targets).expect("deletes");
+    let mut header = hdr("purger", "p", &[], &deletes, None);
+    header.kind = SessionKind::Maintenance;
+    let mut i = 0u32;
+    let header = header
+        .to_record(&mut || {
+            i += 1;
+            let mut n = [0u8; 16];
+            n.copy_from_slice(&sha256(format!("p1/{i}").as_bytes())[..16]);
+            Ok(n)
+        })
+        .expect("header");
+    cretula::trash::PurgeRequest {
+        targets,
+        fields: vec!["actor".to_owned(), "by".to_owned()],
+        reason: "cleanup".to_owned(),
+        option: cretula::trash::PurgeOption::Delete,
+        keep: Default::default(),
+        header,
+    }
+}
+
+/// `(event_ms, actor)` of every window leaf of the replay state's gate tree.
+fn fc1_windows(s: &dyn BackendRead) -> Vec<(u64, String)> {
+    let gate = replay::state(s).expect("state").expect("replayed").gate;
+    let mut windows = Vec::new();
+    prolly::scan(&StoreNodes(s), &gate, None, &mut |k, _| {
+        if let Ok(GateKey::Window { event_ms, actor, .. }) = GateKey::decode(k) {
+            windows.push((event_ms, actor));
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .expect("scan");
+    windows
+}
+
+/// The window leaves the preview lists as unerasable, by event time.
+fn fc1_listed(pv: &cretula::trash::PurgePreview) -> Vec<u64> {
+    pv.unerasable
+        .iter()
+        .filter_map(|u| match u {
+            cretula::trash::Unerasable::GateWindow { event_ms, .. } => Some(*event_ms),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn final_c_fc1_a_window_key_holding_a_target_actor_is_listed_as_unerasable() {
+    let (mut line, who) = fc1_line();
+    let mut b = mem();
+    line.load(&mut b, "Q");
+    let s = b.snapshot().expect("snap");
+    assert!(fc1_windows(&*s).contains(&(FC1_EVENT_MS, FC1_ACTOR.to_owned())), "{:?}", fc1_windows(&*s));
+    let req = fc1_request(&*s, &who);
+    drop(s);
+    let pv = cretula::trash::preview_purge(&b, &req, &QuietJudge).expect("preview");
+    assert!(pv.hits.is_empty() && pv.unproven.is_empty(), "every other place is a target: {:?}", pv.hits);
+    assert_eq!(fc1_listed(&pv), [FC1_EVENT_MS], "{:?}", pv.unerasable);
+    assert_eq!(pv.unerasable.len(), 1, "only the window leaf: {:?}", pv.unerasable);
+}
+
+/// A P1 judge that finds nothing and takes the owner key's claim.
+#[cfg(all(feature = "raw", feature = "admin", unix))]
+struct OwnerJudge;
+
+#[cfg(all(feature = "raw", feature = "admin", unix))]
+impl cretula::trash::PurgeJudge for OwnerJudge {
+    fn dims(&self, r: &dyn BackendRead) -> cretula::Result<cretula::guard::Dims> {
+        QuietJudge.dims(r)
+    }
+
+    fn active_controls(&self, r: &dyn BackendRead) -> cretula::Result<std::collections::BTreeSet<Hash>> {
+        QuietJudge.active_controls(r)
+    }
+
+    fn guarded_tables(&self, r: &dyn BackendRead) -> cretula::Result<std::collections::BTreeSet<String>> {
+        QuietJudge.guarded_tables(r)
+    }
+
+    fn judge(&self, r: &dyn BackendRead, st: &cretula::trash::P1Step<'_>, c: &[(SignedClaim, Hash)]) -> cretula::Result<cretula::trash::P1Judged> {
+        QuietJudge.judge(r, st, c)
+    }
+
+    fn owner_may_sign(&self, _: &dyn BackendRead, k: &PublicKey) -> bool {
+        *k == epk(OWN)
+    }
+}
+
+/// FC-1 on the file backend, through the whole purge: the preview lists the
+/// window leaf, the purge is `Done`, and the rewritten file still holds the
+/// actor in that leaf (the documented residual), in no record.
+#[cfg(all(feature = "raw", feature = "admin", unix))]
+#[test]
+fn final_c_fc1_on_the_file_backend_the_leaf_is_listed_and_kept_by_the_rewrite() {
+    use cretula::storage::log::LogBackend;
+    use cretula::storage::vfs::OsVfs;
+    let dir = std::env::temp_dir().join(format!("cretula-fc1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut b = LogBackend::create(OsVfs, &dir, "s", cfg()).expect("create");
+    let (mut line, who) = fc1_line();
+    line.load(&mut b, "Q");
+    let s = b.snapshot().expect("snap");
+    let req = fc1_request(&*s, &who);
+    drop(s);
+    let pv = cretula::trash::preview_purge(&b, &req, &OwnerJudge).expect("preview");
+    assert!(pv.hits.is_empty(), "{:?}", pv.hits);
+    assert_eq!(fc1_listed(&pv), [FC1_EVENT_MS], "{:?}", pv.unerasable);
+    let tv = Value::List(
+        req.targets
+            .iter()
+            .map(|x| Value::List(vec![Value::Str(x.table.clone()), Value::Str(x.id.clone()), Value::Bytes(x.version.0.to_vec())]))
+            .collect(),
+    );
+    let claim = signed(
+        Claim {
+            kind: "purge".to_owned(),
+            subject: Subject::Change(pv.plan_hash),
+            actor: "owner".to_owned(),
+            valid_ms: 1_000,
+            body: vec![("reason".to_owned(), Value::Str("cleanup".to_owned())), ("targets".to_owned(), tv)],
+            session: systables::parse_hex(&req.header.id).expect("header id"),
+            supersedes: None,
+        },
+        OWN,
+    );
+    let intent = cretula::guard::gate::Intent {
+        expected_base: pv.base.commit,
+        report_hash: pv.report_hash.expect("report hash"),
+        report_body: pv.body.as_deref().expect("report body"),
+    };
+    let out = cretula::trash::purge_apply(&mut b, &req, &pv.plan_hash, &claim, &intent, &[], &OwnerJudge, &cretula::trash::PurgeOptions::new(T0 * 1000 + 5_000_000));
+    assert!(matches!(out, Ok(cretula::trash::PurgeOutcome::Done { .. })), "{out:?}");
+    drop(b);
+    let b = LogBackend::open(OsVfs, &dir, "s", cfg()).expect("reopen");
+    let s = b.snapshot().expect("snap");
+    let mut holders = std::collections::BTreeMap::<(u8, bool), usize>::new();
+    for h in cretula::storage::reachable(&*s, &replay::WALKER).expect("reachable") {
+        let o = s.object(&h).expect("read").expect("stored");
+        if o.bytes.windows(FC1_ACTOR.len()).any(|w| w == FC1_ACTOR.as_bytes()) {
+            *holders.entry((o.kind.0, o.repr == cretula::storage::Repr::Full)).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(holders.keys().copied().collect::<Vec<_>>(), [(cretula::storage::ObjKind::NODE.0, true)], "only a tree node holds it: {holders:?}");
+    assert!(fc1_windows(&*s).contains(&(FC1_EVENT_MS, FC1_ACTOR.to_owned())), "the leaf the preview listed");
+    drop(s);
+    drop(b);
+    let file = std::fs::read(dir.join("s.vlog")).expect("vlog");
+    let in_file = file.windows(FC1_ACTOR.len()).filter(|w| *w == FC1_ACTOR.as_bytes()).count();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(in_file > 0, "the rewritten file holds the actor in the clear");
+}
+
 fn signed_grant(insert: u32, tag: &str) -> SignedGrant {
     let mut g = SignedGrant {
         grant: Grant {

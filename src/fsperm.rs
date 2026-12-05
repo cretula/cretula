@@ -101,8 +101,9 @@ fn nowait(_o: &mut OpenOptions) {}
 /// its owner may; a file system or a policy that refuses) is an error that
 /// names the file. The mode is changed through the file opened here, and
 /// only when it is the very file looked at (same device and inode), so a
-/// link swapped in meanwhile is not followed either. Elsewhere it does
-/// nothing.
+/// link swapped in meanwhile is not followed either; the open does not wait
+/// on a named pipe swapped in after the look, where [`open_regular`]'s does
+/// not. Elsewhere it does nothing.
 #[cfg_attr(not(feature = "store"), allow(dead_code))]
 pub(crate) fn tighten_private(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -135,7 +136,7 @@ pub(crate) fn tighten_private(path: &Path) -> io::Result<()> {
                 ),
             )
         };
-        let file = File::open(path).map_err(refuse)?;
+        let file = open_nonblocking(path).map_err(refuse)?;
         let opened = file.metadata().map_err(refuse)?;
         if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
             return Err(refuse(io::Error::other("the file changed while it was opened")));
@@ -358,6 +359,82 @@ mod tests {
         assert_eq!(tighten_private(&base.join("to-file")).expect_err("link").kind(), io::ErrorKind::InvalidInput);
         assert_eq!(mode(&target), 0o644);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Item 1 of the final review (area D): a regular file that needs
+    /// tightening, swapped for a named pipe between the look and the open,
+    /// used to hold that open until someone opened the pipe's other end. The
+    /// pipe replaces the file at the path for a moment, again and again,
+    /// while the path is tightened again and again; every call returns
+    /// (tightened, or refused), none waits.
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64")
+        ),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    #[test]
+    fn a_pipe_swapped_in_while_tightening_does_not_hold_the_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let base = std::env::temp_dir().join(format!("cretula-private-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        create_private_dir(&base).expect("dir");
+        let (target, regular, pipe) = (base.join("s.vidx.tmp"), base.join("regular"), base.join("pipe"));
+        let file = create_private_file(&regular).expect("regular");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo");
+        assert!(made.success(), "mkfifo");
+        fs::hard_link(&regular, &target).expect("the file at the path");
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, target, regular, pipe) = (Arc::clone(&stop), target.clone(), regular.clone(), pipe.clone());
+            let (to_pipe, to_file) = (base.join("to-pipe"), base.join("to-file"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = fs::hard_link(&pipe, &to_pipe);
+                    let _ = fs::rename(&to_pipe, &target);
+                    let _ = fs::hard_link(&regular, &to_file);
+                    let _ = fs::rename(&to_file, &target);
+                    for _ in 0..200 {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        let tightener = {
+            let (stop, target) = (Arc::clone(&stop), target.clone());
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(2);
+                let mut calls = 0u64;
+                while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+                    file.set_permissions(fs::Permissions::from_mode(0o644)).expect("loosen");
+                    let _ = tighten_private(&target);
+                    calls += 1;
+                }
+                let _ = done.send(calls);
+            })
+        };
+        let outcome = finished.recv_timeout(Duration::from_secs(20));
+        stop.store(true, Ordering::SeqCst);
+        swapper.join().expect("swapper");
+        let Ok(calls) = outcome else {
+            // Release the held open through the pipe's own name; the writer's
+            // open does not wait either. The thread is not joined.
+            drop(OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(&pipe));
+            let _ = fs::remove_dir_all(&base);
+            panic!("a tighten call waited on the named pipe swapped in");
+        };
+        tightener.join().expect("tightener");
+        let _ = fs::remove_dir_all(&base);
+        assert!(calls > 0, "no call ran");
     }
 
     /// A file whose mode this process may not change (another account's)
