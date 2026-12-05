@@ -95,7 +95,7 @@ pub(crate) const FRAME_TARGET: usize = 1 << 20;
 /// Every transaction ends on a multiple of this.
 pub(crate) const SECTOR: u64 = 512;
 /// Largest meta frame a reader accepts before reading it.
-const MAX_META_FRAME: u32 = 256 << 20;
+pub(crate) const MAX_META_FRAME: u32 = 256 << 20;
 const READ_CHUNK: usize = 1 << 20;
 
 pub(crate) fn corrupt(what: &'static str) -> Error {
@@ -1200,6 +1200,11 @@ pub(crate) fn check_tail<F: VfsFile + ?Sized>(f: &F, c: &Superblock) -> Result<b
         return Ok(false);
     }
     if rec.first_frame < LOG_START || rec.first_frame > c.head_frame {
+        return Ok(false);
+    }
+    // Every frame takes at least a header, so a count the bytes before the
+    // commit frame cannot hold is damage, found before it sizes anything.
+    if u64::from(rec.frames) > (c.head_frame - rec.first_frame) / HDR as u64 {
         return Ok(false);
     }
     let mut crcs = Vec::with_capacity(rec.frames as usize);

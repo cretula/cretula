@@ -2855,7 +2855,7 @@ fn build_and_publish<V: Vfs + Clone>(
         source_ref,
         target: &target,
     });
-    publish(vfs, dir, name, temp, &view, &verified, gate.as_mut(), t)?;
+    publish(vfs, dir, name, (temp, &temp_locks), &view, &verified, gate.as_mut(), t)?;
     drop(temp_locks);
     for ext in ["vidx", "lock", "open"] {
         let _ = remove_quiet(vfs, &path_of(dir, temp, ext));
@@ -2904,21 +2904,37 @@ fn lock_store<V: Vfs>(vfs: &V, dir: &Path, name: &str) -> Result<StoreLocks<V::F
     Ok(StoreLocks { open, writer })
 }
 
+/// The two lock files `locks` holds are still the files at the names of
+/// store `name`: a lock file removed while held (a writable directory is
+/// enough) is a new file at the next open, locked beside this one, as in
+/// `LogBackend`'s check before a rewrite or a swap.
+fn check_held<V: Vfs>(vfs: &V, dir: &Path, name: &str, locks: &StoreLocks<V::File>) -> Result<()> {
+    if vfs.still_names(&path_of(dir, name, "lock"), &locks.writer)? && vfs.still_names(&path_of(dir, name, "open"), &locks.open)? {
+        Ok(())
+    } else {
+        Err(Error::Busy {
+            what: "a lock file of the store was removed or replaced while the rebuild held it; the old store is kept",
+        })
+    }
+}
+
 /// Publishes the verified temporary store (module docs); each step done is
 /// recorded in `t`, the backup store name included. With a confirmation,
 /// the plan and the source revision are checked first under the locks.
+/// Before the first change to the old store, both stores' lock files must
+/// still be the ones locked (`Busy` otherwise, the old store kept).
 #[allow(clippy::too_many_arguments)]
 fn publish<V: Vfs>(
     vfs: &V,
     dir: &Path,
     name: &str,
-    temp: &str,
+    (temp, temp_locks): (&str, &StoreLocks<V::File>),
     view: &OldView,
     verified: &Hash,
     gate: Option<&mut Gate<'_, '_>>,
     t: &mut Track<'_>,
 ) -> Result<()> {
-    let _locks = lock_store(vfs, dir, name)?;
+    let locks = lock_store(vfs, dir, name)?;
     if let Some(g) = gate {
         if g.plan != g.confirm.plan {
             return t.stale(StaleReason::Plan);
@@ -2958,6 +2974,8 @@ fn publish<V: Vfs>(
     t.did(Step::Backup);
     vfs.sync_dir(dir)?;
     t.did(Step::BackupSynced);
+    check_held(vfs, dir, name, &locks)?;
+    check_held(vfs, dir, temp, temp_locks)?;
     if hash_copy(vfs, &path_of(dir, temp, "vlog"), None)? != *verified {
         return Err(Error::invalid("the verified rebuild store changed before publishing"));
     }

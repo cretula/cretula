@@ -122,9 +122,11 @@
 //! written; a hit is `purge-output-hit`. Table names
 //! and record ids equal to a target value are keys outside the purge.
 //! The preview lists them, the credential records them, and a
-//! string of a system record equal to one is a key position, not a hit,
-//! in the preview, under the lock, and in step 5. So a purge P1 accepted
-//! never finds its own writes in step 5.
+//! string equal to one is a key position, not a hit, only at a place a
+//! system record's layout fixes for a table name or record id (the list
+//! is in `guard::erase`), in the preview, under the lock, and in step 5;
+//! the same string anywhere else in a system record still hits. So a purge
+//! P1 accepted never finds its own writes in step 5.
 //!
 //! While the state is `Masked` or `Rewriting`, `load_git`, compaction,
 //! `rebuild_from_git`, `import_git_rev`, and another purge are
@@ -177,6 +179,7 @@ use crate::guard::{
 use crate::hash::sha256::Sha256;
 use crate::hashing::{StoreNodes, write_made_nodes};
 use crate::history;
+use crate::j1_state;
 use crate::prolly;
 use crate::rebuild;
 use crate::record::{self, Record};
@@ -681,6 +684,20 @@ pub enum Unerasable {
         kind: replay::PendingKind,
         /// Its `pending_id`.
         entry: Hash,
+    },
+    /// An A14 window event, in any `gate` tree the store keeps (a replay
+    /// state's or a local line's), whose key holds a target value as the
+    /// step's actor (`0x05 ‖ event_ms ‖ actor ‖ 0x00 ‖ change_digest`, the
+    /// actor as written in the step's session header). P1 does not change
+    /// gate trees and the rewrite copies them, so the new file still holds
+    /// the actor in clear. The current tree drops the leaf at the first step
+    /// whose event time is 24 hours or more after `event_ms`; a tree a
+    /// checkpoint keeps never changes.
+    GateWindow {
+        /// Engine time of the event.
+        event_ms: u64,
+        /// `change_digest` of that step.
+        change: Hash,
     },
 }
 
@@ -1618,11 +1635,32 @@ fn entry_hits(cred: &ScanCredential, p: &replay::Pending) -> bool {
     })
 }
 
+/// `(event_ms, actor, change_digest)` of every A14 window key (`0x05`) of
+/// the `gate` tree at `root`.
+fn window_keys(r: &dyn BackendRead, root: &Hash) -> Result<Vec<(u64, String, Hash)>> {
+    let start = [j1_state::KEY_WINDOW];
+    let mut keys = Vec::new();
+    prolly::scan(&StoreNodes(r), root, Some(&start), &mut |k, _| {
+        if k.first() != Some(&j1_state::KEY_WINDOW) {
+            return std::ops::ControlFlow::Break(());
+        }
+        keys.push(k.to_vec());
+        std::ops::ControlFlow::Continue(())
+    })?;
+    keys.iter()
+        .map(|k| match j1_state::GateKey::decode(k)? {
+            j1_state::GateKey::Window { event_ms, actor, change } => Ok((event_ms, actor, change)),
+            _ => Err(corrupt("a window key is out of its space")),
+        })
+        .collect()
+}
+
 /// Scans every full record version of the closure with `cred`. Versions
 /// in `skip` (the targets) give no position; a `_reports` version among
 /// them is still read for what cannot be erased. Every pending entry the
 /// closure keeps is read for what cannot be erased too
-/// ([`Unerasable::Pending`]).
+/// ([`Unerasable::Pending`]), and so is the actor of every A14 window key
+/// of every `gate` tree it keeps ([`Unerasable::GateWindow`]).
 ///
 /// A first pass records in `cred` every table name and record id equal to
 /// a target value (listed as [`Unerasable::Key`]); the second pass counts
@@ -1635,10 +1673,25 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
     let mut out = Found::default();
     let mut full: Vec<Hash> = Vec::new();
     let mut blobs: Vec<Hash> = Vec::new();
+    let mut gates: BTreeSet<Hash> = BTreeSet::new();
     for h in crate::storage::reachable(r, &replay::WALKER)? {
         let Some(o) = r.object(&h)? else { continue };
         if o.kind == ObjKind::BLOB && o.repr == Repr::Full {
             blobs.push(h);
+            continue;
+        }
+        if o.kind == ObjKind::PENDING && o.repr == Repr::Full {
+            match o.bytes.first() {
+                Some(&j1_state::STATE_FORMAT) => {
+                    gates.insert(j1_state::J1State::decode(&o.bytes)?.gate);
+                }
+                Some(&replay::POINTER_FORMAT) => {
+                    if let (_, _, Some(local)) = replay::decode_pending_pointer(&o.bytes)? {
+                        gates.insert(local.gate);
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         if o.kind != ObjKind::RECORD || o.repr != Repr::Full {
@@ -1748,6 +1801,13 @@ fn scan(r: &dyn BackendRead, cred: &mut ScanCredential, skip: &BTreeSet<Hash>) -
             && entry_hits(cred, &p)
         {
             out.unerasable.insert(Unerasable::Pending { kind: p.kind, entry: p.id() });
+        }
+    }
+    for g in &gates {
+        for (event_ms, actor, change) in window_keys(r, g)? {
+            if cred.hits_text(&actor)? {
+                out.unerasable.insert(Unerasable::GateWindow { event_ms, change });
+            }
         }
     }
     out.hits.sort();

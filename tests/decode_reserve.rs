@@ -1533,4 +1533,120 @@ mod store_index {
         let got = b.snapshot().expect("snapshot").kv_get(Kv::Dict, b"k").expect("get");
         assert_eq!(got.as_deref(), Some(b"v".as_slice()));
     }
+
+    /// `IX_HEAD`, then txn: where the base's committed length, head frame,
+    /// and commit CRC are.
+    const LOG_LEN_AT: usize = 44 + 8;
+    const HEAD_FRAME_AT: usize = LOG_LEN_AT + 8;
+    const COMMIT_CRC_AT: usize = HEAD_FRAME_AT + 8;
+    /// A frame header: CRC, kind, codec, then the content length.
+    const FRAME_HDR: usize = 30;
+    const FRAME_LEN_AT: usize = 6;
+    /// In a commit frame's content: txn, first frame, then the frame count.
+    const FRAMES_AT: usize = 16;
+
+    /// One transaction of `objects` objects of `size` bytes each that do
+    /// not compress, so `.vidx` is one base.
+    fn one_txn_store(vfs: &MemVfs, dir: &Path, objects: usize, size: usize) {
+        let mut b = LogBackend::create(vfs.clone(), dir, "s", cfg()).expect("create");
+        let mut x = b.begin(WriteClass::Normal, SpaceBudget::new(1 << 30)).expect("begin");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..objects {
+            let mut bytes = Vec::with_capacity(size);
+            while bytes.len() < size {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                bytes.extend_from_slice(&seed.to_le_bytes());
+            }
+            x.put_object(ObjKind::RECORD, &bytes).expect("put");
+        }
+        let c = x.put_object(ObjKind::COMMIT, b"commit 0").expect("put");
+        x.set_local(LocalChange::SetRef { name: "main".into(), target: c }).expect("ref");
+        x.kv_put(Kv::Dict, b"k", b"v").expect("kv");
+        x.commit(Head { txn: 0, commit: c, db_root: Hash([1; 32]), time_ms: 1 }, Durability::Full).expect("commit");
+        drop(b);
+        let v = vfs.contents(&dir.join("s.vidx")).expect("index");
+        assert_eq!(read_u64(&v, 36), v.len(), "one base, no records");
+    }
+
+    fn write_whole(vfs: &MemVfs, path: &Path, bytes: &[u8]) {
+        let f = vfs.open(path, OpenMode::ReadWrite).expect("open");
+        f.write_at(bytes, 0).expect("write");
+    }
+
+    fn reseal_base(v: &mut [u8]) {
+        let base = read_u64(v, 36);
+        let crc = crc32c(&v[..base - 4]);
+        v[base - 4..base].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// G-1 of the final review: the newest commit frame's frame count
+    /// (CRC recomputed in the log and in `.vidx`: neither takes a key)
+    /// sized the list of frame CRCs before one frame was walked. A count
+    /// the bytes before the frame cannot hold is now damage first.
+    fn forge_frame_count(vfs: &MemVfs, dir: &Path, frames: u32) {
+        let (pl, pi) = (dir.join("s.vlog"), dir.join("s.vidx"));
+        let mut log = vfs.contents(&pl).expect("log");
+        let mut idx = vfs.contents(&pi).expect("index");
+        let hf = read_u64(&idx, HEAD_FRAME_AT);
+        let len = read_u32(&log, hf + FRAME_LEN_AT) as usize;
+        assert!(read_u32(&log, hf + FRAME_HDR + FRAMES_AT) < 64, "a transaction of a few frames");
+        log[hf + FRAME_HDR + FRAMES_AT..hf + FRAME_HDR + FRAMES_AT + 4].copy_from_slice(&frames.to_le_bytes());
+        let crc = crc32c(&log[hf + 4..hf + FRAME_HDR + len]);
+        log[hf..hf + 4].copy_from_slice(&crc.to_le_bytes());
+        idx[COMMIT_CRC_AT..COMMIT_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+        reseal_base(&mut idx);
+        write_whole(vfs, &pl, &log);
+        write_whole(vfs, &pi, &idx);
+    }
+
+    #[test]
+    fn a_commit_frame_count_is_not_reserved_by_a_writable_open() {
+        let _serial = serial();
+        let vfs = MemVfs::new();
+        let dir = Path::new("/db");
+        one_txn_store(&vfs, dir, 1, 64);
+        forge_frame_count(&vfs, dir, 1 << 24);
+        let (opened, largest) = largest_during(|| LogBackend::open(vfs.clone(), dir, "s", cfg()));
+        assert!(largest < 16 << 20, "the open reserved {largest} bytes at once");
+        assert!(opened.is_err(), "the forged commit frame is damage");
+    }
+
+    #[test]
+    fn a_commit_frame_count_is_not_reserved_by_a_read_only_open() {
+        let _serial = serial();
+        let vfs = MemVfs::new();
+        let dir = Path::new("/db");
+        one_txn_store(&vfs, dir, 1, 64);
+        forge_frame_count(&vfs, dir, 1 << 24);
+        let (opened, largest) = largest_during(|| cretula::storage::open_snapshot(vfs.clone(), dir, "s", cfg()));
+        assert!(largest < 16 << 20, "the open reserved {largest} bytes at once");
+        assert!(opened.is_err(), "the forged commit frame is damage");
+    }
+
+    /// G-1 of the final review: `.vidx` alone (CRC recomputed) moved its
+    /// head frame back to the log's start, and the open read from there to
+    /// the committed length in one buffer before it looked at the frame
+    /// header. The header is now checked first: the base is refused, the
+    /// open replays the log, and serves what was committed.
+    #[test]
+    fn a_vidx_commit_span_is_not_read_whole() {
+        let _serial = serial();
+        let vfs = MemVfs::new();
+        let dir = Path::new("/db");
+        one_txn_store(&vfs, dir, 96, 256 << 10);
+        let pi = dir.join("s.vidx");
+        let mut idx = vfs.contents(&pi).expect("index");
+        let log_len = read_u64(&idx, LOG_LEN_AT);
+        assert!(log_len > 24 << 20, "a log longer than the bound below");
+        idx[HEAD_FRAME_AT..HEAD_FRAME_AT + 8].copy_from_slice(&8192u64.to_le_bytes());
+        reseal_base(&mut idx);
+        write_whole(&vfs, &pi, &idx);
+        let (opened, largest) = largest_during(|| LogBackend::open(vfs.clone(), dir, "s", cfg()));
+        assert!(largest < 16 << 20, "the open reserved {largest} bytes at once");
+        let b = opened.expect("the open replays the log");
+        let got = b.snapshot().expect("snapshot").kv_get(Kv::Dict, b"k").expect("get");
+        assert_eq!(got.as_deref(), Some(b"v".as_slice()));
+    }
 }

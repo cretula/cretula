@@ -338,6 +338,44 @@ fn a_store_changed_after_the_preview_is_stale_before_any_write() {
     assert_eq!(kept(&vfs), before);
 }
 
+/// FC-3 of the final review: the old store's lock files are removed while
+/// the publish holds them (after its backup), and another writer opens the
+/// store through new lock files and commits. The publish used to rename
+/// the rebuilt store over that commit; now it checks its locks before the
+/// first change to the old store, is `Busy`, and the commit stays.
+#[test]
+fn a_lock_file_removed_during_the_publish_keeps_the_old_store() {
+    let (mut g, chain) = history();
+    let vfs = MemVfs::new();
+    old_store(&vfs, &mut g, &chain[1], &Options::new(1));
+    let ro = ro_main(Options::new(1));
+    let p = preview(&vfs.contents(&vlog_path()).expect("file"), &mut g, &hex(&chain[2]), &ro);
+    let intruder = RefCell::new(g.clone());
+    let committed = RefCell::new(None);
+    let intrude = |s: Step| {
+        if s != Step::BackupSynced {
+            return;
+        }
+        for ext in ["lock", "open"] {
+            vfs.remove(&dir().join(format!("{NAME}.{ext}"))).expect("remove the lock file");
+        }
+        let mut b = LogBackend::open(vfs.clone(), dir(), NAME, cfg()).expect("a second writer gets in");
+        replay::load_git(&mut b, &mut *intruder.borrow_mut(), &hex(&chain[3]), &Options::new(1)).expect("and commits");
+        drop(b);
+        *committed.borrow_mut() = vfs.contents(&vlog_path());
+    };
+    let ro2 = RebuildOptions {
+        after_step: Some(&intrude),
+        ..ro_main(Options::new(1))
+    };
+    let mut refs = Refs::with("main", &chain[2]);
+    let t = apply(&vfs, &mut g, &chain[2], &ro2, p.base, p.plan, &mut refs);
+    assert!(matches!(t.result, Err(Error::Busy { .. })), "{:?}", t.result);
+    assert!(t.progress.backup.is_some() && !t.progress.index_removed && !t.progress.renamed, "{:?}", t.progress);
+    let committed = committed.borrow().clone().expect("the second writer committed");
+    assert_eq!(vfs.contents(&vlog_path()), Some(committed), "the second writer's commit is the active store");
+}
+
 #[test]
 fn without_a_seal_check_only_an_unsealed_run_publishes_and_acceptances_must_match() {
     let (mut g, chain) = history();

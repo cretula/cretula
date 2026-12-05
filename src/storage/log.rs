@@ -440,14 +440,19 @@ impl<V: Vfs> Shared<V> {
             return None;
         }
         // Bound to the exact commit frame it was taken at: same offset,
-        // same end, and the same CRC, recomputed over the frame.
-        let frame = logfmt::read_upto(file, ix.head_frame, usize::try_from(ix.log_len - ix.head_frame).ok()?).ok()?;
-        let fh = logfmt::frame_head(&frame).ok()?;
-        let bound = fh.crc == ix.commit_crc
-            && fh.kind == 0
-            && fh.codec == META_COMMIT
-            && ix.head_frame + HDR as u64 + u64::from(fh.len) == ix.log_len
-            && crc32c(frame.get(4..).unwrap_or_default()) == fh.crc;
+        // same end, and the same CRC, recomputed over the frame. The header
+        // is checked first, so the span `.vidx` names sizes nothing.
+        let fh = logfmt::frame_head(&logfmt::read_upto(file, ix.head_frame, HDR).ok()?).ok()?;
+        if fh.crc != ix.commit_crc
+            || fh.kind != 0
+            || fh.codec != META_COMMIT
+            || fh.len > logfmt::MAX_META_FRAME
+            || ix.head_frame + HDR as u64 + u64::from(fh.len) != ix.log_len
+        {
+            return None;
+        }
+        let frame = logfmt::read_upto(file, ix.head_frame, HDR + fh.len as usize).ok()?;
+        let bound = frame.len() == HDR + fh.len as usize && crc32c(frame.get(4..).unwrap_or_default()) == fh.crc;
         if !bound {
             return None;
         }

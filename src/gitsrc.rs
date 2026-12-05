@@ -1469,4 +1469,49 @@ mod transport_tests {
         assert!(marker.exists(), "without GIT_ALLOW_PROTOCOL the ext:: command runs on this Git");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Item 3 of the final review (area D): the setting that refuses every
+    /// transport is the name no transport has, whatever Git runs here. With
+    /// `file` allowed, a partial clone fetched its missing objects from a
+    /// local promisor remote on Git without the May 2024 fixes (D-2).
+    #[test]
+    fn every_engine_git_command_allows_no_transport() {
+        let c = command_for(std::ffi::OsStr::new("git"), Path::new("."));
+        let env: Vec<_> = c.get_envs().filter(|(k, _)| *k == "GIT_ALLOW_PROTOCOL").map(|(_, v)| v).collect();
+        assert_eq!(env, [Some(std::ffi::OsStr::new("none"))]);
+    }
+
+    /// The same, run: a local repository at a plain path is the `file`
+    /// transport, and an engine Git command refuses it. With `file`
+    /// allowed the same command reads it (the check is not vacuous).
+    #[test]
+    fn a_local_path_remote_is_refused() {
+        let base = std::env::temp_dir().join(format!("cretula-gitsrc-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        crate::fsperm::create_private_dir(&base).expect("dir");
+        let (repo, other) = (base.join("repo"), base.join("other"));
+        for r in [&repo, &other] {
+            let init = Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(r)
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("git init");
+            assert!(init.success());
+        }
+        let limits = Limits { timeout: DEFAULT_TIMEOUT, max_output: 1 << 20 };
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.arg("ls-remote").arg(&other);
+        let (status, _, err) = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(!status.success(), "the file transport was refused");
+        assert!(String::from_utf8_lossy(&err).contains("transport 'file' not allowed"), "{}", String::from_utf8_lossy(&err));
+
+        let mut c = command_for(std::ffi::OsStr::new("git"), &repo);
+        c.env("GIT_ALLOW_PROTOCOL", "file").arg("ls-remote").arg(&other);
+        let (status, _, err) = run_limited(c, "ls-remote", None, limits).expect("ran");
+        assert!(status.success(), "with file allowed the local remote is read: {}", String::from_utf8_lossy(&err));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
