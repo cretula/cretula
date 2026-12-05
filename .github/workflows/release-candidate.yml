@@ -29,9 +29,9 @@ env:
   # signer script means changing these lines too, which takes the Workflows
   # permission; scripts/test_release_scripts.sh checks that they match.
   SIGNER_SCRIPTS_SHA256: |
-    1978631a8ad6418cbf67db8c4d53c298c91ff6ec67dc6f93c2086acb272a6d7a  ops/signer/messages.zh-TW.txt
+    730c2992a9e0f5e1a3d74f0ab7feeaeca3b85719d7509059aec870ca2c56d136  ops/signer/messages.zh-TW.txt
     dc293b738b5776021de29b7bc13fde4c00c03dda36c620de621159c859ad5658  ops/signer/run.ps1
-    f9b1adf1ea7de4e37eaea29c622549d5a06854df698d4fb38ec2f9dfd8bf2d71  ops/signer/sign_release.ps1
+    32fa33a060f0773e42f9d5f67076e5c6d0048b0d9568a56cdfdfc2bbe4f5646e  ops/signer/sign_release.ps1
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1

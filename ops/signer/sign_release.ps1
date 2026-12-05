@@ -9,9 +9,18 @@ check. This file is ASCII only; every sentence the owner reads comes from
 messages.zh-TW.txt next to it.
 
 Real mode:
-  0. Stops if any other Windows session is still open (the AI account `pc`
-     must be signed out, not just switched away from), and if a token is
-     already inserted (it goes in only when step 4 asks).
+  0. Looks at the other Windows sessions (quser.exe, also the ones only
+     switched away from). It stops if one belongs to a member of the local
+     Administrators group (S-1-5-32-544), or if it cannot tell (quser or
+     the group cannot be read, a user name does not resolve); without
+     quser it stops for any other session, as before. A session of a
+     standard user, such as the AI account `pc` once it is one, may stay
+     open; the screen names it. Programs in that session keep running
+     while the owner signs: they cannot see this session's screen or
+     keyboard, but they may try the card reader, and they have no PIN. An
+     elevated program in that session, started with an administrator's
+     password, is not seen. It also stops if a token is already inserted
+     (it goes in only when step 4 asks).
   1. Reads the release keys from bin\release-key.conf (next to this file):
      plain data, parsed line by line as key=value with a fixed set of keys,
      never run. Its SHA-256 is in bin\reviewed.sha256 like the scripts, and
@@ -75,7 +84,7 @@ otherwise a built-in sample. A list from the inbox is checked against GitHub
 and the result is shown; nothing stops on it. With no GitHub page to read, a
 rehearsal then shows the 8 + 8 characters to type; ended input (no console)
 skips that question.
-A rehearsal only reports whether another session is open; it never looks
+A rehearsal only reports what the session check would do; it never looks
 for a token. -RehearsalWrongSigner signs with a second
 throwaway key to show that the pinned-key check stops the script. A
 rehearsal also reports whether bin\release-key.conf is present and well
@@ -649,6 +658,83 @@ function Get-OtherSessions {
     return , $ids
 }
 
+# The users of the other Windows sessions as quser.exe lists them (also
+# disconnected ones): @( @{ Id; User } ), or $null when quser cannot be run
+# or a line cannot be read.
+function Get-SessionUsers {
+    $mine = (Get-Process -Id $PID).SessionId
+    $exe = Join-Path $env:SystemRoot 'System32\quser.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+    $r = Invoke-Tool $exe '' $null
+    if ($r.Code -ne 0) { return $null }
+    $lines = @($r.Out.Replace("`r", '').Split([char]10) | Where-Object { $_.Trim() -ne '' })
+    if ($lines.Count -lt 2) { return $null }
+    $users = @()
+    # The first line is the (translated) header. A line is
+    # [>]USER [SESSIONNAME] ID STATE ...; a disconnected session has no name.
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $t = @($lines[$i].Trim().TrimStart('>').Split([char[]]@(' ', "`t"), [StringSplitOptions]::RemoveEmptyEntries))
+        $id = $null
+        foreach ($k in 1, 2) {
+            if ($t.Count -gt $k -and $t[$k] -cmatch '^[0-9]{1,9}$') { $id = [int]$t[$k]; break }
+        }
+        if ($null -eq $id) { return $null }
+        if ($id -ne $mine -and $id -ne 0) { $users += @{ Id = $id; User = $t[0] } }
+    }
+    return , $users
+}
+
+# SIDs of the members of the local Administrators group, or $null.
+function Get-AdminSids {
+    try {
+        return , @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+    } catch {
+        return $null
+    }
+}
+
+# The SID of a local account name, or $null.
+function Get-AccountSid([string]$name) {
+    try {
+        return (New-Object Security.Principal.NTAccount $name).Translate([Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        return $null
+    }
+}
+
+# Whether the other Windows sessions keep signing from starting:
+# @{ Stop; Key; Why; Standard = user names allowed to stay }. A session of
+# a member of the local Administrators group stops it, and so does one
+# whose user cannot be told apart. A session of a standard user may stay.
+# Without quser, any other session stops it, as before.
+function Test-OtherSessions {
+    $res = @{ Stop = $false; Key = ''; Why = ''; Standard = @() }
+    $users = Get-SessionUsers
+    if ($null -eq $users) {
+        $others = Get-OtherSessions
+        if ($others.Count -gt 0) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'quser.exe gave no list; other sessions: ' + ($others -join ', ') }
+        return $res
+    }
+    if ($users.Count -eq 0) { return $res }
+    $admins = Get-AdminSids
+    if ($null -eq $admins) {
+        $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'the members of Administrators cannot be read'
+        return $res
+    }
+    foreach ($u in $users) {
+        $label = $u.User + ' (' + $u.Id + ')'
+        $sid = Get-AccountSid $u.User
+        if ($null -eq $sid) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = $label; return $res }
+        if ($admins -contains $sid) { $res.Stop = $true; $res.Key = 'session_admin'; $res.Why = $label; return $res }
+        $res.Standard += $u.User
+    }
+    return $res
+}
+
+function Show-StandardSessions($s) {
+    foreach ($name in $s.Standard) { Write-Host ($name + (T 'session_standard')) -ForegroundColor Yellow }
+}
+
 function Show-Manifest($info) {
     Write-Host ''
     Say 'show_version' $info.Version
@@ -726,8 +812,10 @@ function New-WorkDir([string]$prefix) {
 function Invoke-Rehearsal {
     Say 'title_rehearsal'
     Say 'intro_rehearsal'
-    $others = Get-OtherSessions
-    if ($others.Count -gt 0) { Say 'session_other_rehearsal' (' ' + ($others -join ', ')) } else { Say 'session_none_rehearsal' }
+    $sessions = Test-OtherSessions
+    if ($sessions.Stop) { Say ($sessions.Key + '_rehearsal') (' ' + $sessions.Why) }
+    elseif ($sessions.Standard.Count -gt 0) { Show-StandardSessions $sessions }
+    else { Say 'session_none_rehearsal' }
     Assert-Tool $SshKeygen
     if (Test-Path -LiteralPath $ReleaseKeyConf) {
         $keys = Read-ReleaseKeys $ReleaseKeyConf
@@ -793,8 +881,9 @@ function Invoke-Rehearsal {
 
 function Invoke-Real {
     Say 'title_real'
-    $others = Get-OtherSessions
-    if ($others.Count -gt 0) { Stop-Signing 1 'session_other' (' ' + ($others -join ', ')) }
+    $sessions = Test-OtherSessions
+    if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
+    Show-StandardSessions $sessions
     $ReleaseKeys = Read-ReleaseKeys $ReleaseKeyConf
     if ($ReleaseKeys -is [string]) { Stop-Signing 1 'conf_bad' $ReleaseKeys }
     $ReleaseKeys = @($ReleaseKeys)
