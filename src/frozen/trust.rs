@@ -3,8 +3,11 @@
 //! Snapshot and Release trust for a formal pack.
 //!
 //! The reader calls the evidence codec. It does not open a store, read Git,
-//! or write. A trust file's CRC is structural. [`judge`] verifies the anchor
-//! chain, every release signature, and the device path. The first path seal
+//! or write. A trust file's CRC is structural. [`judge`] opens the trust
+//! file (which verifies the anchor chain and the release seals of the
+//! anchor's own release keys), then checks the signature of each device path
+//! seal whose key the anchor chain ever named as a release key; a seal by any
+//! other key is not checked and voids the path from it on. The first path seal
 //! must be the caller's built-in `seal_id`. Decoding a seal does not grant
 //! that exemption, and an empty path is not a first install from the network.
 //!
@@ -15,7 +18,7 @@
 //!
 //! [`position_status`] and [`AnchorView::is_withdrawn`] are both called.
 //! `position_status` does not re-check path signatures, so this module checks
-//! them first. The release floor moves only after the new anchor has
+//! the release-key ones itself, after the trust file is open. The release floor moves only after the new anchor has
 //! verified and `position_status` on the device's whole stored path returns
 //! `Voided { last_good }`, and then only to that `last_good`. `Valid`,
 //! `ReleaseMismatch`, `ReleaseBehind`, and a `last_good` named by the file

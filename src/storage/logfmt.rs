@@ -1207,7 +1207,9 @@ pub(crate) fn check_tail<F: VfsFile + ?Sized>(f: &F, c: &Superblock) -> Result<b
     if u64::from(rec.frames) > (c.head_frame - rec.first_frame) / HDR as u64 {
         return Ok(false);
     }
-    let mut crcs = Vec::with_capacity(rec.frames as usize);
+    // Grown as frames are read: the span above follows the file's apparent
+    // length, which a sparse file makes large without the bytes to back it.
+    let mut crcs = Vec::new();
     let mut rd = Chunks {
         f,
         to: c.head_frame,
