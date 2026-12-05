@@ -15,7 +15,8 @@
 #                   the real scripts as release-candidate.yml builds it, then
 #                   recomputed
 #   manifest-check  release_manifest.sh check on lists that are off by one
-#                   space or a TAB
+#                   space or a TAB or out of bytewise order (digit-only paths
+#                   included), and compare on hashes that are the same number
 #   release.yml     its parsed shape (scripts/check_release_workflow.rb):
 #                   trigger, inputs, jobs, permissions of every workflow,
 #                   action pins, script pins, cargo only with --no-verify
@@ -227,6 +228,35 @@ t "the fixture list" expect_ok "format ok" mc "$ml"
 t "two spaces before the .crate name" expect_fail "line 5: fields not separated by exactly one space" mc "$tmp/ml_two_spaces"
 t "a trailing space on an artifact line" expect_fail "line 6: fields not separated by exactly one space" mc "$tmp/ml_trailing"
 t "a TAB between the hash and the path" expect_fail "line 7: fields not separated by exactly one space" mc "$tmp/ml_tab"
+# lst <hash> <path...>: the fixture's first five lines, then one file line per path.
+lst() {
+    lh=$1
+    shift
+    head -n 5 "$ml"
+    for lp in "$@"; do printf 'file: %s %s\n' "$lh" "$lp"; done
+}
+fh=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+lst "$fh" 10 9 > "$tmp/ml_sorted_digits"
+lst "$fh" 9 10 > "$tmp/ml_unsorted_digits"
+lst "$fh" 1e5 2e5 > "$tmp/ml_sorted_exp"
+lst "$fh" 2e5 1e5 > "$tmp/ml_unsorted_exp"
+lst "$fh" src/b src/a > "$tmp/ml_unsorted_words"
+lst "$fh" 10 10 > "$tmp/ml_twice_digits"
+t "paths 10 then 9 are in bytewise order" expect_ok "format ok" mc "$tmp/ml_sorted_digits"
+t "paths 9 then 10 are not in bytewise order" expect_fail "line 7: file paths not sorted or listed twice: 10" mc "$tmp/ml_unsorted_digits"
+t "paths 1e5 then 2e5 are in bytewise order" expect_ok "format ok" mc "$tmp/ml_sorted_exp"
+t "paths 2e5 then 1e5 are not in bytewise order" expect_fail "line 7: file paths not sorted or listed twice: 1e5" mc "$tmp/ml_unsorted_exp"
+t "paths src/b then src/a are not in bytewise order" expect_fail "line 7: file paths not sorted or listed twice: src/a" mc "$tmp/ml_unsorted_words"
+t "the same numeric-looking path twice" expect_fail "line 7: file paths not sorted or listed twice: 10" mc "$tmp/ml_twice_digits"
+# Two hashes of ten-plus digits that awk reads as the same number.
+d1=1234567890123456789012345678901234567890123456789012345678901234
+d2=1234567890123456789012345678901234567890123456789012345678909999
+lst "$d1" README.md > "$tmp/ml_digits_1"
+lst "$d2" README.md > "$tmp/ml_digits_2"
+lst "$d1" README.md > "$tmp/ml_digits_1_again"
+mcmp() { sh "$here/release_manifest.sh" compare "$1" "$2"; }
+t "compare: identical lists with all-digit hashes match" expect_ok "manifest match 2/2" mcmp "$tmp/ml_digits_1" "$tmp/ml_digits_1_again"
+t "compare: all-digit hashes that differ only in the last digits" expect_fail "release_manifest: manifest mismatch (1 of 2 entries match)" mcmp "$tmp/ml_digits_1" "$tmp/ml_digits_2"
 summary manifest-check
 
 # ---- previous release from the crates.io index

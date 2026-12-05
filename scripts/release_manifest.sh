@@ -135,7 +135,7 @@ NR == 4 { if ($0 !~ /^ci-run: [1-9][0-9]*$/) fail("expected \"ci-run: <run id>\"
     if (!arts) fail("file line before any artifact line")
     if (NF != 3 || $2 !~ /^[0-9a-f]+$/ || length($2) != 64 || $3 !~ /^[A-Za-z0-9._+-][A-Za-z0-9._+\/-]*$/) fail("bad file line")
     if ($3 ~ /(^|\/)\.\.?(\/|$)/ || $3 ~ /\/\//) fail("path with . or .. segments")
-    if (files++ && !($3 > last)) fail("file paths not sorted or listed twice: " $3)
+    if (files++ && !(($3 "") > (last ""))) fail("file paths not sorted or listed twice: " $3)
     last = $3
     next
 }
@@ -159,7 +159,7 @@ FNR > 4 {
     else {
         got[k] = 1
         if (!(k in want)) { printf "release_manifest: %s is built but not in the expected manifest\n", k > "/dev/stderr"; bad = 1 }
-        else if (want[k] != $2) { printf "release_manifest: %s has hash %s, expected %s\n", k, $2, want[k] > "/dev/stderr"; bad = 1 }
+        else if ((want[k] "") != ($2 "")) { printf "release_manifest: %s has hash %s, expected %s\n", k, $2, want[k] > "/dev/stderr"; bad = 1 }
         else ok++
     }
 }
