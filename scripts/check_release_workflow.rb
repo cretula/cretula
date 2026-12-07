@@ -11,7 +11,7 @@
 #   ruby scripts/check_release_workflow.rb <repo> rc-step-run <job> <step name>
 #
 # Prints "ok: <what>" and exits 0, or prints why and exits 1. The checks
-# first-step-run, guard-run, step-run, rc-step-run and first-use-pins print
+# first-step-run, guard-run, step-run, rc-step-run and release-key-pins print
 # data for the caller instead.
 # Ruby standard library only (yaml, digest); Ruby 2.6 or later.
 
@@ -256,9 +256,42 @@ when 'pins'
   die("pinned scripts: #{names.inspect}") unless names == SCRIPTS
   ok('the pinned hashes match scripts/')
 
-when 'first-use-pins'
-  puts R['env']['FIRST_USE_FINGERPRINTS'].to_s.lines.map(&:strip).reject(&:empty?).sort
+when 'release-key-pins'
+  puts R['env']['RELEASE_KEY_FINGERPRINTS'].to_s.lines.map(&:strip).reject(&:empty?).sort
   exit 0
+
+when 'release-keys'
+  # Every release is checked against the pinned release keys: the step
+  # before the signature check writes them unconditionally (first use
+  # included), and the check passes them to verify_signed.sh verify.
+  die('release.yml: FIRST_USE_FINGERPRINTS is still there') if R['env'].key?('FIRST_USE_FINGERPRINTS')
+  pins = R['env']['RELEASE_KEY_FINGERPRINTS'].to_s.lines.map(&:strip).reject(&:empty?)
+  die("RELEASE_KEY_FINGERPRINTS: #{pins.inspect}") unless !pins.empty? && pins.all? { |l| l =~ %r{\ASHA256:[A-Za-z0-9+/]{43}\z} }
+  prev = step('verify-signed', 'allowed_signers of the newest signed release')['run']
+  write = %q(printf '%s' "$RELEASE_KEY_FINGERPRINTS" > "$p/pins")
+  i = prev.index(write)
+  die('verify-signed does not write RELEASE_KEY_FINGERPRINTS to $p/pins') unless i
+  die('verify-signed writes the pins only after it may stop early') unless prev.index('exit 0').nil? || i < prev.index('exit 0')
+  chk = step('verify-signed', 'Check the signatures')['run']
+  die('the signature check does not pass the pinned keys to verify_signed.sh verify') unless
+    chk.include?(%q("$S/verify_signed.sh" verify "$p/pins" "$(cat "$p/path")" "$(cat "$p/order")"))
+  ok('every release is checked against RELEASE_KEY_FINGERPRINTS')
+
+when 'publish-precheck'
+  # publish packs the candidate and compares it with the signed list
+  # before the token exchange and before cargo publish.
+  ps = job('publish')['steps']
+  pre = ps.index { |s| s['name'] == 'The crate to upload matches the signed list' }
+  auth = ps.index { |s| s['uses'].to_s.start_with?('rust-lang/crates-io-auth-action@') }
+  pub = ps.index { |s| s['name'] == 'Publish' }
+  die('publish: no step compares the crate to upload with the signed list') unless pre
+  die('publish: the comparison comes after the token exchange or cargo publish') unless auth && pub && pre < auth && pre < pub
+  r = ps[pre]['run'].to_s
+  ['cargo package --no-verify', '"$S/release_manifest.sh" build', '"$S/release_manifest.sh" compare "$m"'].each do |x|
+    die("publish: the comparison step lacks #{x}") unless r.include?(x)
+  end
+  die('publish: the comparison step is conditional') if ps[pre].key?('if')
+  ok('publish compares the crate it would upload with the signed list before uploading')
 
 when 'tag-and-release'
   names = job('github-release')['steps'].map { |s| s['name'] }
@@ -273,9 +306,13 @@ when 'tag-and-release'
   ['--verify-tag --draft', '-F draft=false', 'check_release "$id"', 'tag_on_commit'].each do |x|
     die("the release step lacks #{x}") unless r.include?(x)
   end
+  after = r[r.index('-F draft=false')..-1]
+  unless after.include?(%q(if ! check_release "$id" || ! tag_on_commit; then)) && after.include?(%q(gh api -X DELETE "repos/$R/releases/$id"))
+    die('the release step does not delete a published release that fails the check')
+  end
   g = step('gate', 'No tag v<version>, or only one on the candidate commit')['run']
   die('gate does not read the tag with ci_gate.sh tag') unless g.include?(%("#{TRUSTED}/ci_gate.sh" tag))
-  ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes')
+  ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes, and deletes a published release that fails the check')
 
 when 'ci-query'
   r = step('gate', 'ci passed on this commit for a push to main, in the run the signed list names')['run']
@@ -425,6 +462,30 @@ when 'install-command'
   die("the install command is not the reviewed one:\n#{cmd}") unless cmd == INSTALL_CMD
   die('RELEASING.md does not quote the install command as it is') unless File.read(File.join($root, 'RELEASING.md')).include?(cmd)
   ok('the install command checks install_signer.ps1 against its pin, and RELEASING.md quotes it')
+
+when 'signer-lockdown'
+  # run.ps1 and sign_release.ps1 switch module autoloading off and set
+  # PSModulePath to $PSHOME\Modules before anything but Set-StrictMode
+  # runs, import the two modules they use by full path, and check every
+  # cmdlet with Get-Command (ops/signer/test_signer.ps1 checks the same on
+  # Windows from the syntax tree, and that a module in PSModulePath is not
+  # loaded).
+  allowed = /\A(|#.*|\[CmdletBinding\(\)\]|param\(.*|\s+\[(switch|string)\]\$[A-Za-z]+,?|\)|Set-StrictMode -Version 2\.0|\$ErrorActionPreference = 'Stop')\z/
+  %w[run.ps1 sign_release.ps1].each do |f|
+    lines = File.read(File.join($root, 'ops', 'signer', f)).lines.map(&:chomp)
+    help_end = lines.index('#>') or die("#{f}: no comment-based help")
+    at = lines.index("$PSModuleAutoLoadingPreference = 'None'") or die("#{f}: module autoloading is not switched off")
+    bad = lines[(help_end + 1)...at].reject { |l| l =~ allowed }
+    die("#{f}: runs this before switching module autoloading off: #{bad.first}") unless bad.empty?
+    die("#{f}: PSModulePath is not set to $PSHOME\\Modules next") unless lines[at + 1] == "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')"
+    text = lines.join("\n")
+    [%q[Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules', $lockModule, $lockModule + '.psd1'))],
+     %q[Microsoft.PowerShell.Core\Get-Command -Name $lockName -All -ErrorAction SilentlyContinue],
+     %q[$lockCmd[0].CommandType -ne [Management.Automation.CommandTypes]::Cmdlet]].each do |x|
+      die("#{f}: the lock-down lacks #{x}") unless text.include?(x)
+    end
+  end
+  ok('run.ps1 and sign_release.ps1 load modules only from $PSHOME\\Modules and check their cmdlets first')
 
 when 'signer-not-run'
   # No workflow step names a file under ops/signer/: the signer scripts

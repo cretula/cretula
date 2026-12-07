@@ -11,25 +11,31 @@ name: release
 #                  and `ci` passed on the commit for a push to main, with all
 #                  13 matrix cells, agent-boundary and ref-py, in the ci run
 #                  that the signed list names.
-#   verify-signed  The maintainer's signature on release-v<version>.txt
-#                  (from main) checks out against the previous release's
-#                  allowed_signers (for the first signed release: exactly the
-#                  keys pinned below), and rebuilding the package and SBOM
-#                  from the commit gives the same hashes.
+#   verify-signed  The candidate's allowed_signers lists exactly the release
+#                  keys pinned below, the maintainer's signature on
+#                  release-v<version>.txt (from main) checks out against it,
+#                  a change of keys since the newest signed release on
+#                  crates.io is signed with a key of that release and comes
+#                  in a version above every one on crates.io, crates.io has
+#                  no higher version of the same major.minor, and rebuilding
+#                  the package and SBOM from the commit gives the same hashes.
 #   github-release Runs in the `release` environment, which admits only
 #                  runs from main, and only after gate and verify-signed
 #                  passed. Creates the tag v<version> on the commit gate
 #                  checked (an existing tag is used only if it is on that
 #                  commit, and never moved), then the GitHub release as a
 #                  draft, checks its files against the signed list, and
-#                  publishes it. It runs before publish: if the tag name is
-#                  taken, the run stops while nothing is on crates.io yet.
-#   publish        Runs in the `release` environment too, publishes through
-#                  Trusted Publishing (no token is stored here) unless
-#                  crates.io has the version already, and checks the crate
-#                  crates.io serves. It is a separate job so that the job
-#                  that can publish never holds a token that can write to
-#                  the repository.
+#                  publishes it; a published release that no longer checks
+#                  out is deleted at once and the run stops. It runs before
+#                  publish: if the tag name is taken, the run stops while
+#                  nothing is on crates.io yet.
+#   publish        Runs in the `release` environment too, packs the
+#                  candidate and compares it with the signed list, publishes
+#                  through Trusted Publishing (no token is stored here)
+#                  unless crates.io has the version already, and checks the
+#                  crate crates.io serves. It is a separate job so that the
+#                  job that can publish never holds a token that can write
+#                  to the repository.
 # Mode `rehearsal` (the default) runs gate and verify-signed only: nothing
 # is published and no tag is created. Mode `release` runs all four jobs.
 # Every job can run again after a failure (Re-run failed jobs, or a new run
@@ -80,13 +86,15 @@ env:
   RELEASE_SCRIPTS_SHA256: |
     aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
     a7ac9720c2534ab75b8847300a58c1281bdf4c9d9d0c1408e06bdb0afe0e772c  scripts/check_sbom.sh
-    5976076d080b39a4f43d39768b30838f440ffe1e356708a4d0997bbeb5a5c8ba  scripts/release_manifest.sh
+    f4a8d2613987113af90abb12aaa000f3fe143beb2959c5dcf54ab53d8763f4c1  scripts/release_manifest.sh
     c7681f2bd554d7e0230e792b5a18bf628a48a4e42f57c9de4c0c30ed61086597  scripts/sbom.sh
-    fb475f0391dbbf187c086947fe1edfe1e8fba5e4094ea74a9d9019930e2f5a4c  scripts/verify_signed.sh
-  # The release keys of the first signed release (0.2.0), as printed on the
-  # maintainer's paper. With no earlier signed release on crates.io, the
-  # candidate's allowed_signers must list exactly these keys.
-  FIRST_USE_FINGERPRINTS: |
+    dfdc4a990b9122fdc088007a67cdfa43ad41fe4da76b12eabc14bd2d97679c57  scripts/verify_signed.sh
+  # The release keys, as printed on the maintainer's paper. Every release's
+  # allowed_signers must list exactly these keys, so changing the keys
+  # takes a change to this file (the Workflows permission), merged by the
+  # maintainer, in the same pull request as the new allowed_signers and its
+  # allowed_signers.sig (RELEASING.md, "Changing the release keys").
+  RELEASE_KEY_FINGERPRINTS: |
     SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY
     SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8
 
@@ -264,24 +272,27 @@ jobs:
           if ! sed -n 4p "$s/release-v$VERSION.txt" | grep -qx "ci-run: $CI_RUN"; then
             echo "the signed list does not name ci run $CI_RUN, the run gate checked"; exit 1
           fi
-      - name: allowed_signers of the previous release
+      - name: allowed_signers of the newest signed release
         shell: bash
         working-directory: candidate
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          # The previous release is the highest version below this one that
-          # crates.io has (SemVer precedence), and its commit is the one
-          # recorded in the .crate crates.io serves (checked against the index
-          # checksum), so a tag moved or added on GitHub cannot choose the
-          # keys. First use is allowed only while crates.io has no signed
-          # release (0.2.0 or later) other than this version, and only for
-          # the pinned keys; after that, a previous signed release with
-          # allowed_signers is required.
+          # Every release is checked against the release keys pinned above.
+          # The newest signed release is the highest version at or above
+          # 0.2.0 that crates.io has (SemVer precedence), this version not
+          # counted, and its commit is the one recorded in the .crate
+          # crates.io serves (checked against the index checksum), so a tag
+          # moved or added on GitHub cannot choose it. Its allowed_signers
+          # only tells whether the keys changed. With no signed release on
+          # crates.io yet, there is nothing to compare (first use).
+          # previous also stops a version below a higher one of the same
+          # major.minor on crates.io.
           S="$GITHUB_WORKSPACE/trusted/scripts"
           p="$RUNNER_TEMP/previous"
           mkdir -p "$p"
+          printf '%s' "$RELEASE_KEY_FINGERPRINTS" > "$p/pins"
           code="$(curl -sS --retry 3 -o "$p/index" -w '%{http_code}' https://index.crates.io/cr/et/cretula)"
           case "$code" in
             200) ;;
@@ -290,13 +301,15 @@ jobs:
           esac
           prev="$(sh "$S/verify_signed.sh" previous "$VERSION" "$p/index")"
           if [ "$prev" = first-use ]; then
-            printf '%s' "$FIRST_USE_FINGERPRINTS" > "$p/first-use"
-            echo "first-use:$p/first-use" > "$p/path"
-            echo "first use: the two release keys pinned in release.yml" > "$p/source"
+            echo first-use > "$p/path"
+            echo newest > "$p/order"
+            echo "first use: no signed release on crates.io yet; the release keys pinned in release.yml" > "$p/source"
             cat "$p/source"
             exit 0
           fi
-          read -r pv ck <<< "$prev"
+          read -r pv ck order <<< "$prev"
+          case "$order" in newest | older) ;; *) echo "verify_signed.sh previous gave no order"; exit 1 ;; esac
+          echo "$order" > "$p/order"
           curl -fsSL --retry 3 -o "$p/prev.crate" "https://static.crates.io/crates/cretula/cretula-$pv.crate"
           echo "$ck  $p/prev.crate" | sha256sum -c -
           pc="$(tar -xzOf "$p/prev.crate" "cretula-$pv/.cargo_vcs_info.json" | sed -n 's/^ *"sha1": *"\([0-9a-f]\{40\}\)",*$/\1/p')"
@@ -307,7 +320,7 @@ jobs:
           fi
           git show "$pc:release-signatures/allowed_signers" > "$p/allowed_signers"
           echo "$p/allowed_signers" > "$p/path"
-          echo "the keys of cretula $pv (commit $pc)" > "$p/source"
+          echo "the release keys pinned in release.yml; compared with cretula $pv (commit $pc), the newest signed release; this version is $order" > "$p/source"
           cat "$p/source"
       - name: Check the signatures
         id: signed
@@ -324,7 +337,8 @@ jobs:
           s="$RUNNER_TEMP/signed"
           sig=-
           if [ -f release-signatures/allowed_signers.sig ]; then sig=release-signatures/allowed_signers.sig; fi
-          sh "$S/verify_signed.sh" verify "$(cat "$RUNNER_TEMP/previous/path")" \
+          p="$RUNNER_TEMP/previous"
+          sh "$S/verify_signed.sh" verify "$p/pins" "$(cat "$p/path")" "$(cat "$p/order")" \
             release-signatures/allowed_signers "$sig" \
             "$s/release-v$VERSION.txt" "$s/release-v$VERSION.txt.sig" "$VERSION" "$COMMIT"
           mkdir -p "$RUNNER_TEMP/release"
@@ -562,8 +576,15 @@ jobs:
           # The tag once more, right before the release becomes public.
           tag_on_commit
           gh api -X PATCH "repos/$R/releases/$id" -F draft=false > /dev/null
-          check_release "$id"
-          tag_on_commit
+          # Published, it must still be the release checked above (its
+          # files could be changed while it was a draft). If not, it is
+          # deleted at once and the run stops before publish; the version
+          # number is then used up (RELEASING.md, "If a release stops").
+          if ! check_release "$id" || ! tag_on_commit; then
+            echo "release $id for v$VERSION does not match the signed list once published: deleting it"
+            gh api -X DELETE "repos/$R/releases/$id"
+            exit 1
+          fi
           echo "release v$VERSION published; immutable: $(jq -r '.immutable // "not reported"' "$w/rel.json")"
 
   publish:
@@ -620,6 +641,29 @@ jobs:
             echo "refusing: Cargo.toml [package] names a build script"; exit 1
           fi
           echo "no .cargo folder and no build script"
+      - name: The crate to upload matches the signed list
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # cargo publish packs the candidate again; this is the same
+          # packing, compared with the signed list before anything is
+          # uploaded. The list holds no dependency (release_manifest.sh
+          # build refuses one), so nothing here is resolved from a registry.
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          u="$RUNNER_TEMP/upload"
+          mkdir -p "$u"
+          cargo package --no-verify
+          cp "target/package/cretula-$VERSION.crate" "$u/"
+          sbom="$(sh "$S/release_manifest.sh" sbom "$u/cretula-$VERSION.crate" "$u")"
+          m="$RUNNER_TEMP/release/release-v$VERSION.txt"
+          run="$(sed -n 's/^ci-run: //p' "$m")"
+          sh "$S/release_manifest.sh" build "$u/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$sbom" > "$RUNNER_TEMP/upload.txt"
+          sh "$S/release_manifest.sh" compare "$m" "$RUNNER_TEMP/upload.txt"
       - name: Is this version on crates.io already
         id: state
         shell: bash

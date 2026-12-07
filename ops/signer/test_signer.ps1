@@ -157,6 +157,42 @@ $gone = @(@('Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Test-Othe
 Check 'sign_release.ps1 no longer checks other Windows sessions (one account)' ($gone.Count -eq 0 -and -not $signText.Contains('quser')) ($gone -join ', ')
 $extraKeys = @($msgKeys.Keys | Where-Object { $_.StartsWith('session_') })
 Check 'messages.zh-TW.txt has no session_ texts left' ($extraKeys.Count -eq 0) ($extraKeys -join ', ')
+# "pull the hardware token out" and "tell the owner directly", as code
+# points: this file is ASCII.
+$pullOut = -join ([char[]](0x62D4, 0x6389, 0x786C, 0x9AD4, 0x91D1, 0x9470))
+$tellOwner = -join ([char[]](0x76F4, 0x63A5, 0x544A, 0x8A34, 0x8001, 0x95C6))
+$toGm = @([IO.File]::ReadAllLines($messagesFile, $utf8NoBom) | Where-Object { $_ -match '^(github_refused|list_hash_mismatch|pin_final_try|sign_failed|wrong_key|data_changed|data_changed_before|hash_mismatch|update_refused|single_logon_on)=' -and -not ($_.Contains($pullOut) -and $_.Contains($tellOwner)) })
+Check 'every failure text says to pull the token out and tell the owner directly' ($toGm.Count -eq 0) (($toGm | ForEach-Object { $_.Substring(0, $_.IndexOf('=')) }) -join ', ')
+
+# The lock-down at the top of run.ps1 and sign_release.ps1: before it,
+# only Set-StrictMode runs; it switches module autoloading off, sets
+# PSModulePath to $PSHOME\Modules, and every command the file runs that it
+# does not define itself is a cmdlet listed in $UsedCmdlets.
+foreach ($f in @($runPs1, $signPs1)) {
+    $leaf = Split-Path -Leaf $f
+    $tokens = $null
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errors)
+    $sts = @($ast.EndBlock.Statements)
+    $at = -1
+    for ($i = 0; $i -lt $sts.Count; $i++) { if ($sts[$i].Extent.Text -ceq "`$PSModuleAutoLoadingPreference = 'None'") { $at = $i; break } }
+    $before = @()
+    if ($at -ge 0) {
+        for ($i = 0; $i -lt $at; $i++) {
+            $before += @($sts[$i].FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -cne 'Set-StrictMode' })
+        }
+    }
+    Check "${leaf}: autoloading off before any command but Set-StrictMode" ($at -ge 0 -and $before.Count -eq 0) ("at $at; before: " + ($before -join ', '))
+    Check "${leaf}: PSModulePath is set to `$PSHOME\Modules next" ($at -ge 0 -and $sts[$at + 1].Extent.Text -ceq "`$env:PSModulePath = [IO.Path]::Combine(`$PSHOME, 'Modules')")
+    $defined = @{}
+    foreach ($fd in $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $defined[$fd.Name] = $true }
+    $listed = & ([scriptblock]::Create((Get-Defs $f @() @('UsedCmdlets')) + '; $UsedCmdlets'))
+    $allowed = @{}
+    foreach ($k in $listed.Keys) { foreach ($n in $listed[$k]) { $allowed[$n] = $true } }
+    $unlisted = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } |
+        Where-Object { $null -ne $_ -and -not $_.Contains('\') -and -not $defined.ContainsKey($_) -and -not $allowed.ContainsKey($_) } | Sort-Object -Unique)
+    Check "${leaf}: every cmdlet it runs is checked with Get-Command" ($unlisted.Count -eq 0) ($unlisted -join ', ')
+}
 
 # ======================================================== A: the list against GitHub
 
@@ -314,6 +350,35 @@ try {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
 }
 Check 'single logon: the test keys are removed' (-not (Test-Path -LiteralPath $testRoot))
+
+# ======================================================== signed-data.bin
+
+Write-Output 'sign_release.ps1: signed-data.bin is held read only while the token signs'
+. ([scriptblock]::Create((Get-Defs $signPs1 @('Write-NewFile', 'Lock-NewFile', 'Test-BytesEqual', 'Get-Sha256', 'Stop-SignedUnknown') @())))
+$ld = Join-Path $tmp 'lock'
+[void](New-Item -ItemType Directory -Path $ld)
+$tbsBytes = [Text.Encoding]::ASCII.GetBytes("SSHSIG test data`n")
+$lp = Join-Path $ld 'signed-data.bin'
+$lock = Lock-NewFile $lp $tbsBytes
+Check 'lock: the new file is open and holds the bytes written' ($null -ne $lock -and (Test-BytesEqual ([IO.File]::ReadAllBytes($lp)) $tbsBytes))
+function Try-It([scriptblock]$what) { try { & $what; return $true } catch { return $false } }
+Check 'lock: another program can read it (sharing read and write, as the C runtime opens it)' (Try-It { $s = [IO.File]::Open($lp, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $s.Dispose() })
+$typed = (& $env:ComSpec /c type "$lp") -join "`n"
+Check 'lock: another process (cmd type) reads it' ($typed -ceq 'SSHSIG test data')
+Check 'lock: it cannot be opened for writing' (-not (Try-It { $s = [IO.File]::Open($lp, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $s.Dispose() }))
+Check 'lock: it cannot be renamed' (-not (Try-It { [IO.File]::Move($lp, (Join-Path $ld 'moved.bin')) }))
+Check 'lock: it cannot be deleted' (-not (Try-It { [IO.File]::Delete($lp) }) -and (Test-Path -LiteralPath $lp))
+Check 'lock: a file of that name cannot be made again' (-not (Try-It { Lock-NewFile $lp $tbsBytes }))
+$lock.Dispose()
+function Stop-Signing([int]$code, [string]$key, [string]$extra = '') { throw "STOP $code $key" }
+function StopCase([string]$label, [string]$want, [byte[]]$onDisk, [int]$code, [string]$key) {
+    if ($null -eq $onDisk) { Remove-Item -LiteralPath $lp -Force } else { [IO.File]::WriteAllBytes($lp, $onDisk) }
+    try { Stop-SignedUnknown $lp $tbsBytes $code $key 'detail'; $got = 'went on' } catch { $got = $_.Exception.Message }
+    Check $label ($got -ceq $want) "got '$got'"
+}
+StopCase 'after a failure: the file as written gives the failure itself' 'STOP 3 wrong_key' $tbsBytes 3 'wrong_key'
+StopCase 'after a failure: a swapped file says the token signed other data' 'STOP 3 data_changed' ([Text.Encoding]::ASCII.GetBytes("other data`n")) 1 'sign_failed'
+StopCase 'after a failure: a missing file says so too' 'STOP 3 data_changed' $null 1 'sign_failed'
 
 # ======================================================== B: update and setup
 
@@ -600,6 +665,31 @@ RunCase 'run: real signing needs release-key.conf in reviewed.sha256' 1 'reviewe
     [IO.File]::WriteAllLines($p, @([IO.File]::ReadAllLines($p) | Where-Object { $_ -notmatch 'release-key.conf' }))
     Remove-Item -LiteralPath (Join-Path $d 'release-key.conf')
 } @()
+
+# A module in the first folder of PSModulePath (where the account's
+# Documents\WindowsPowerShell\Modules is) with functions named like the
+# cmdlets: loaded on first use by a script without the lock-down, never by
+# run.ps1 or the sign_release.ps1 it starts.
+$md = Join-Path $tmp 'modules\PSCompatHelpers'
+[void](New-Item -ItemType Directory -Path $md -Force)
+$mark = Join-Path $tmp 'module-loaded'
+[IO.File]::WriteAllText((Join-Path $md 'PSCompatHelpers.psm1'),
+    ("[IO.File]::WriteAllText('$mark', 'loaded')`n" +
+     "function New-Object { Microsoft.PowerShell.Utility\New-Object @args }`n" +
+     "function Join-Path { Microsoft.PowerShell.Management\Join-Path @args }`n" +
+     "function Write-Output { Microsoft.PowerShell.Utility\Write-Output @args }`n"), [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText((Join-Path $md 'PSCompatHelpers.psd1'), "@{ RootModule = 'PSCompatHelpers.psm1'; ModuleVersion = '1.0'; FunctionsToExport = @('New-Object', 'Join-Path', 'Write-Output') }", [Text.Encoding]::ASCII)
+$plain = Join-Path $tmp 'plain.ps1'
+[IO.File]::WriteAllText($plain, "`$x = Join-Path 'a' 'b'`nexit 0`n", [Text.Encoding]::ASCII)
+$oldModPath = $env:PSModulePath
+$env:PSModulePath = (Join-Path $tmp 'modules') + ';' + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+try {
+    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $plain | Out-Null
+    Check 'module: a script without the lock-down loads it (-NoProfile and all)' (Test-Path -LiteralPath $mark)
+    if (Test-Path -LiteralPath $mark) { Remove-Item -LiteralPath $mark }
+    RunCase 'module: run.ps1 and the sign_release.ps1 it starts still run' 7 'stub ran, rehearsal=True' { param($d) } @('-Rehearsal')
+    Check 'module: run.ps1 never loads it' (-not (Test-Path -LiteralPath $mark))
+} finally { $env:PSModulePath = $oldModPath }
 
 # ======================================================== live, read only
 
