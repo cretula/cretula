@@ -24,10 +24,13 @@ name: release
 #                  passed. Creates the tag v<version> on the commit gate
 #                  checked (an existing tag is used only if it is on that
 #                  commit, and never moved), then the GitHub release as a
-#                  draft, checks its files against the signed list, and
-#                  publishes it; a published release that GitHub shows no
-#                  longer checks out is deleted at once and the run stops
-#                  (one GitHub cannot be read for is kept, for a re-run). It runs before
+#                  draft, checks its files (and that github-actions[bot]
+#                  uploaded them) against the signed list, checks that it
+#                  is still a draft, and publishes it. If it stops after
+#                  the draft was made, it deletes its draft, and a public
+#                  release for the tag that someone else published or that
+#                  GitHub shows no longer checks out, then stops (one
+#                  GitHub cannot be read for is kept, for a re-run). It runs before
 #                  publish: if the tag name is taken, the run stops while
 #                  nothing is on crates.io yet.
 #   publish        Runs in the `release` environment too, packs the
@@ -538,8 +541,9 @@ jobs:
             return 1
           }
           # check_release <id>: 0 when the release is for the tag, has these
-          # notes and exactly the two files of the signed list with the
-          # signed hashes; 1 when GitHub answered and something differs; 2
+          # notes and exactly the two files of the signed list, uploaded by
+          # github-actions[bot], with the signed hashes; 1 when GitHub
+          # answered and something differs; 2
           # when an answer could not be read (API or network error, or a
           # download shorter or longer than the size GitHub gives), which
           # proves nothing either way. Every status is checked here: called
@@ -558,6 +562,13 @@ jobs:
               { echo "release $rid: the file list cannot be read"; return 2; }
             if [ "$(cut -d ' ' -f 3 "$w/assets")" != "$(cut -d ' ' -f 3 "$w/expected.sha256" | LC_ALL=C sort)" ]; then
               echo "release $rid has these files, not the two of the signed list:"; cat "$w/assets"; return 1
+            fi
+            # Only this workflow uploads them: a file someone else put there
+            # differs even when its bytes are the same.
+            if ! jq -e '[.assets[] | .uploader.login == "github-actions[bot]"] | all' "$w/rel.json" > /dev/null 2>&1; then
+              echo "release $rid has files that github-actions[bot] did not upload:"
+              jq -r '.assets[] | "\(.name) \(.uploader.login // "unknown")"' "$w/rel.json" || true
+              return 1
             fi
             rm -rf "$w/dl"
             mkdir "$w/dl"
@@ -618,15 +629,87 @@ jobs:
             echo "deleting the unpublished draft $id and making it again"
             gh api -X DELETE "repos/$R/releases/$id"
           fi
-          gh release create "v$VERSION" --repo "$R" --verify-tag --draft \
-            --title "cretula $VERSION" --notes-file "$w/notes.md" \
-            "${files[@]/#/$r/}"
-          releases_for_tag > "$w/found"
-          [ "$(wc -l < "$w/found")" -eq 1 ] || { echo "expected one draft for v$VERSION"; cat "$w/found"; exit 1; }
-          read -r id draft < "$w/found"
+          # From here on this run has a draft, and anyone who can write to
+          # the repository can change it or make it public. So every stop
+          # from here until the check after publishing goes through
+          # after_draft, which reads again, by id, this run's release and
+          # every release GitHub lists for the tag. A draft of this run is
+          # deleted, so nobody can publish it later. A public one is
+          # deleted if this run had not yet asked to publish (someone else
+          # published it), or if it fails check_release; one GitHub cannot
+          # be read for is kept, for a re-run. A run cancelled before its
+          # end does none of this (RELEASING.md, "If a release stops").
+          id=
+          sent=no
+          after_draft() {
+            local rc=$? rid crc
+            trap - EXIT
+            [ "$rc" != 0 ] || return 0
+            set +e
+            echo "stopping after the draft was made: reading the releases for v$VERSION again"
+            { [ -z "$id" ] || echo "$id"; releases_for_tag | cut -d ' ' -f 1; } | LC_ALL=C sort -u > "$w/again"
+            while read -r rid <&3; do
+              [[ "$rid" =~ ^[0-9]+$ ]] || continue
+              if ! gh_get "repos/$R/releases/$rid" "$w/again.json" ||
+                ! jq -e '(.draft | type) == "boolean"' "$w/again.json" > /dev/null 2>&1; then
+                echo "release $rid: GitHub could not be read; kept: check it in the browser, or re-run the failed job"
+                continue
+              fi
+              if [ "$(jq -r .draft "$w/again.json")" = true ]; then
+                if [ "$rid" = "$id" ]; then
+                  echo "deleting this run's draft $rid"
+                  gh api -X DELETE "repos/$R/releases/$rid"
+                fi
+                continue
+              fi
+              if [ "$sent" = no ]; then
+                echo "release $rid for v$VERSION was made public before this run published it: deleting it"
+                gh api -X DELETE "repos/$R/releases/$rid"
+                continue
+              fi
+              crc=0
+              check_release "$rid" || crc=$?
+              case "$crc" in
+                0) echo "release $rid for v$VERSION matches the signed list: kept" ;;
+                1)
+                  echo "release $rid for v$VERSION is public and does not match the signed list: deleting it"
+                  gh api -X DELETE "repos/$R/releases/$rid"
+                  ;;
+                *) echo "release $rid for v$VERSION is public, but GitHub could not be read to check it: kept; re-run the failed job" ;;
+              esac
+            done 3< "$w/again"
+            exit "$rc"
+          }
+          trap after_draft EXIT
+          # The draft is made through the API, which answers with its id;
+          # the files are then uploaded to that release, by id.
+          jq -n --arg t "v$VERSION" --arg c "$COMMIT" --arg n "cretula $VERSION" --rawfile b "$w/notes.md" \
+            '{tag_name: $t, target_commitish: $c, name: $n, body: $b, draft: true}' > "$w/new.json"
+          gh api -X POST "repos/$R/releases" --input "$w/new.json" > "$w/created.json"
+          id="$(jq -r '.id // ""' "$w/created.json")"
+          [[ "$id" =~ ^[0-9]+$ ]] || { id=; echo "creating the draft gave no release id"; exit 1; }
+          up="$(jq -r '.upload_url // ""' "$w/created.json")"
+          up="${up%%\{*}"
+          case "$up" in
+            https://*/repos/"$R"/releases/"$id"/assets) ;;
+            *) echo "release $id: unexpected upload URL $up"; exit 1 ;;
+          esac
+          for f in "${files[@]}"; do
+            code="$(curl -sS -o "$w/upload.json" -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$r/$f" "$up?name=$f")" || code=000
+            [ "$code" = 201 ] || { echo "uploading $f to release $id answered HTTP $code"; exit 1; }
+          done
           check_release "$id"
           # The tag once more, right before the release becomes public.
           tag_on_commit
+          # Still a draft: nobody else has published it.
+          gh_get "repos/$R/releases/$id" "$w/now.json"
+          [ "$(jq -r '.draft' "$w/now.json")" = true ] || { echo "release $id for v$VERSION is no longer a draft: someone else published it"; exit 1; }
+          sent=yes
           gh api -X PATCH "repos/$R/releases/$id" -F draft=false > /dev/null
           # Published, it must still be the release checked above (its
           # files could be changed while it was a draft). If GitHub answers
@@ -638,6 +721,7 @@ jobs:
           rc=0
           check_release "$id" || rc=$?
           if [ "$rc" = 0 ]; then tag_on_commit || rc=$?; fi
+          trap - EXIT
           case "$rc" in
             0) ;;
             1)
