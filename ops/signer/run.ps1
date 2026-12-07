@@ -96,7 +96,7 @@ foreach ($lockModule in @($UsedCmdlets.Keys)) {
         $lockCmd = @(Microsoft.PowerShell.Core\Get-Command -Name $lockName -All -ErrorAction SilentlyContinue)
         if ($lockCmd.Count -ne 1 -or $lockCmd[0].CommandType -ne [Management.Automation.CommandTypes]::Cmdlet -or $lockCmd[0].ModuleName -cne $lockModule -or
             ($lockModule -cne 'Microsoft.PowerShell.Core' -and $lockCmd[0].Module.ModuleBase -ne $PSHOME)) {
-            [Console]::WriteLine('STOP: ' + $lockName + ' is not the cmdlet of ' + $lockModule + ' in ' + $PSHOME + '. Nothing was signed. Pull the hardware token out if it is in, and tell the owner directly, not an AI assistant.')
+            [Console]::WriteLine('STOP: ' + $lockName + ' is not the cmdlet of ' + $lockModule + ' in ' + $PSHOME + '. Nothing was signed. Pull the hardware token out. Do not hand this failure to the GM or another AI; find out yourself what happened (RELEASING.md, "If the signing screen shows a failure it cannot explain").')
             exit 1
         }
     }
@@ -377,7 +377,7 @@ function Confirm-Update($u) {
     if ($u.Result -eq 'refused') {
         Write-Host ''
         Write-Host (T ('update_refused_' + $u.Code) 'The signer scripts on GitHub failed a check.') -ForegroundColor Red
-        Stop-Run 'update_refused' 'STOP: nothing was updated or signed. Pull the hardware token out if it is in, and tell the owner directly, not an AI assistant. ' $u.Why
+        Stop-Run 'update_refused' 'STOP: nothing was updated or signed. Pull the hardware token out. Do not hand this failure to the GM or another AI; find out yourself what happened (RELEASING.md, "If the signing screen shows a failure it cannot explain"). ' $u.Why
     }
     if ($u.Code -eq 'limit') {
         Write-Host (T 'update_limit' 'GitHub refused more anonymous requests from this network for now (60 an hour, other programs on this network count too).') -ForegroundColor Yellow

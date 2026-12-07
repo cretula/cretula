@@ -40,9 +40,9 @@ env:
   #   [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $c = (Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/cretula/cretula/branches/main).commit.sha; $u = "https://raw.githubusercontent.com/cretula/cretula/$c"; $f = "$env:TEMP\install_signer.ps1"; Invoke-WebRequest -UseBasicParsing "$u/ops/signer/install_signer.ps1" -OutFile $f; $w = (Invoke-WebRequest -UseBasicParsing "$u/.github/workflows/release-candidate.yml").Content; if ($c -match '^[0-9a-f]{40}$' -and $w -match ('(?m)^ +' + (Get-FileHash $f).Hash.ToLower() + '  ops/signer/install_signer\.ps1\r?$')) { powershell -NoProfile -ExecutionPolicy Bypass -File $f -Commit $c } else { Write-Host 'STOP: install_signer.ps1 is not the one pinned on main' -ForegroundColor Red }
   SIGNER_SCRIPTS_SHA256: |
     4652ded0fad8e8aa248ad29fd905ee79d027c9b084e618ecec39d88f9f02c9b9  ops/signer/install_signer.ps1
-    3f1a8fdb0bf15241691599ca69cc24d288eaa4078060d084b2841fbc727bf5ea  ops/signer/messages.zh-TW.txt
-    33e34b79753a2834bc71d42462f013387a14c71a604ae0fa376b09539c4df506  ops/signer/run.ps1
-    6fd72530f746bfbb27b5c2ef24b79e89feb1870ca0a6042425ac888de83c1c52  ops/signer/sign_release.ps1
+    283d8bb9547e242c295c19c6a8cab9dbdc1a362db94c00f84ef5875dc77feab2  ops/signer/messages.zh-TW.txt
+    36eb448206ba20c7fcfae6e313f806c7482da73f76db4a55aebb51fd070b884b  ops/signer/run.ps1
+    eccb2e428bcbfc6422e615a2d30d4fc2331a9c80f0b2e3e965781b6f59fa01bf  ops/signer/sign_release.ps1
 
 # Actions are pinned to full commit SHAs:
 #   actions/checkout v7.0.1                    3d3c42e5aac5ba805825da76410c181273ba90b1

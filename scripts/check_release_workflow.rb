@@ -89,6 +89,12 @@ def step(jobname, stepname)
   job(jobname)['steps'].find { |s| s['name'] == stepname } || die("#{jobname}: no step \"#{stepname}\"")
 end
 
+# The lines of a shell or PowerShell text that are not comment lines, so a
+# line that is only commented out does not count.
+def code_lines(text)
+  text.to_s.lines.reject { |l| l =~ /\A\s*#/ }.join
+end
+
 case $check
 when 'trigger'
   on = triggers(R)
@@ -267,12 +273,12 @@ when 'release-keys'
   die('release.yml: FIRST_USE_FINGERPRINTS is still there') if R['env'].key?('FIRST_USE_FINGERPRINTS')
   pins = R['env']['RELEASE_KEY_FINGERPRINTS'].to_s.lines.map(&:strip).reject(&:empty?)
   die("RELEASE_KEY_FINGERPRINTS: #{pins.inspect}") unless !pins.empty? && pins.all? { |l| l =~ %r{\ASHA256:[A-Za-z0-9+/]{43}\z} }
-  prev = step('verify-signed', 'allowed_signers of the newest signed release')['run']
+  prev = code_lines(step('verify-signed', 'allowed_signers of the newest signed release')['run'])
   write = %q(printf '%s' "$RELEASE_KEY_FINGERPRINTS" > "$p/pins")
   i = prev.index(write)
   die('verify-signed does not write RELEASE_KEY_FINGERPRINTS to $p/pins') unless i
-  die('verify-signed writes the pins only after it may stop early') unless prev.index('exit 0').nil? || i < prev.index('exit 0')
-  chk = step('verify-signed', 'Check the signatures')['run']
+  die('verify-signed writes the pins only after it may stop early') unless prev.index('exit').nil? || i < prev.index('exit')
+  chk = code_lines(step('verify-signed', 'Check the signatures')['run'])
   die('the signature check does not pass the pinned keys to verify_signed.sh verify') unless
     chk.include?(%q("$S/verify_signed.sh" verify "$p/pins" "$(cat "$p/path")" "$(cat "$p/order")"))
   ok('every release is checked against RELEASE_KEY_FINGERPRINTS')
@@ -286,7 +292,7 @@ when 'publish-precheck'
   pub = ps.index { |s| s['name'] == 'Publish' }
   die('publish: no step compares the crate to upload with the signed list') unless pre
   die('publish: the comparison comes after the token exchange or cargo publish') unless auth && pub && pre < auth && pre < pub
-  r = ps[pre]['run'].to_s
+  r = code_lines(ps[pre]['run'])
   ['cargo package --no-verify', '"$S/release_manifest.sh" build', '"$S/release_manifest.sh" compare "$m"'].each do |x|
     die("publish: the comparison step lacks #{x}") unless r.include?(x)
   end
@@ -298,17 +304,21 @@ when 'tag-and-release'
   a = names.index('Create the tag on the candidate commit')
   b = names.index('Create, check and publish the GitHub release')
   die("github-release steps: #{names.inspect}") unless a && b && a < b
-  t = step('github-release', 'Create the tag on the candidate commit')['run']
+  t = code_lines(step('github-release', 'Create the tag on the candidate commit')['run'])
   ['-X POST', '/git/refs")', '"$S/ci_gate.sh" tag', '/git/ref/tags/v$VERSION"'].each do |x|
     die("the tag step lacks #{x}") unless t.include?(x)
   end
-  r = step('github-release', 'Create, check and publish the GitHub release')['run']
+  r = code_lines(step('github-release', 'Create, check and publish the GitHub release')['run'])
   ['--verify-tag --draft', '-F draft=false', 'check_release "$id"', 'tag_on_commit'].each do |x|
     die("the release step lacks #{x}") unless r.include?(x)
   end
+  # Once published: deleted only when GitHub answered and it differs
+  # (status 1); kept when GitHub could not be read (any other status).
   after = r[r.index('-F draft=false')..-1]
-  unless after.include?(%q(if ! check_release "$id" || ! tag_on_commit; then)) && after.include?(%q(gh api -X DELETE "repos/$R/releases/$id"))
-    die('the release step does not delete a published release that fails the check')
+  del = %q(gh api -X DELETE "repos/$R/releases/$id")
+  m = /check_release "\$id" \|\| rc=\$\?\n.*tag_on_commit \|\| rc=\$\?.*\n\s*case "\$rc" in\n\s*0\) ;;\n\s*1\)\n(.*?)\n\s*;;\n\s*\*\)\n(.*?)\n\s*;;\n\s*esac/m.match(after)
+  unless m && m[1].include?(del) && m[1].include?('exit 1') && !m[2].include?('DELETE') && m[2].include?('exit 1')
+    die('the release step does not delete a published release that fails the check, or deletes one it could not read')
   end
   g = step('gate', 'No tag v<version>, or only one on the candidate commit')['run']
   die('gate does not read the tag with ci_gate.sh tag') unless g.include?(%("#{TRUSTED}/ci_gate.sh" tag))
@@ -470,19 +480,31 @@ when 'signer-lockdown'
   # cmdlet with Get-Command (ops/signer/test_signer.ps1 checks the same on
   # Windows from the syntax tree, and that a module in PSModulePath is not
   # loaded).
-  allowed = /\A(|#.*|\[CmdletBinding\(\)\]|param\(.*|\s+\[(switch|string)\]\$[A-Za-z]+,?|\)|Set-StrictMode -Version 2\.0|\$ErrorActionPreference = 'Stop')\z/
+  # Before the lock-down only these lines: blank, comment, the attribute,
+  # parameters declared without a default value (a default can be any
+  # expression, run before the body), and the two settings.
+  param = '\[(switch|string)\]\$[A-Za-z]+'
+  allowed = /\A(|#.*|\[CmdletBinding\(\)\]|param\((\s*#{param}\s*,)*(\s*#{param})?\s*\)?|\s+#{param},?|\)|Set-StrictMode -Version 2\.0|\$ErrorActionPreference = 'Stop')\z/
   %w[run.ps1 sign_release.ps1].each do |f|
     lines = File.read(File.join($root, 'ops', 'signer', f)).lines.map(&:chomp)
+    die("#{f}: the first line is not the start of the comment-based help (<#)") unless lines[0] == '<#'
     help_end = lines.index('#>') or die("#{f}: no comment-based help")
+    die("#{f}: the comment-based help ends inside a line") if lines[1...help_end].any? { |l| l.include?('#>') }
     at = lines.index("$PSModuleAutoLoadingPreference = 'None'") or die("#{f}: module autoloading is not switched off")
+    die("#{f}: module autoloading is switched off inside the help") if at < help_end
     bad = lines[(help_end + 1)...at].reject { |l| l =~ allowed }
     die("#{f}: runs this before switching module autoloading off: #{bad.first}") unless bad.empty?
     die("#{f}: PSModulePath is not set to $PSHOME\\Modules next") unless lines[at + 1] == "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')"
-    text = lines.join("\n")
+    text = code_lines(lines[help_end + 1..-1].join("\n") + "\n")
     [%q[Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules', $lockModule, $lockModule + '.psd1'))],
      %q[Microsoft.PowerShell.Core\Get-Command -Name $lockName -All -ErrorAction SilentlyContinue],
-     %q[$lockCmd[0].CommandType -ne [Management.Automation.CommandTypes]::Cmdlet]].each do |x|
+     %q[$lockCmd[0].CommandType -ne [Management.Automation.CommandTypes]::Cmdlet],
+     '$UsedCmdlets = @{'].each do |x|
       die("#{f}: the lock-down lacks #{x}") unless text.include?(x)
+    end
+    %w[Core Utility Management].each do |mod|
+      die("#{f}: $UsedCmdlets lists no cmdlet of Microsoft.PowerShell.#{mod}") unless
+        text =~ /^\s+'Microsoft\.PowerShell\.#{mod}' = @\('[A-Z][a-zA-Z]*-[A-Z][a-zA-Z]*'/
     end
   end
   ok('run.ps1 and sign_release.ps1 load modules only from $PSHOME\\Modules and check their cmdlets first')

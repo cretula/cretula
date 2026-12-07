@@ -69,18 +69,63 @@ is() { printf '%s\n' "$2" | grep -Eq "$1"; }
 # a release takes nothing from a registry. `cargo publish` packs the commit
 # again, and a dependency could resolve to another version then; so a
 # Cargo.toml that names any dependency table or key, and a Cargo.lock that
-# lists anything but the package itself, are refused.
+# lists anything but the package itself, are refused. Only table names and
+# keys count: a string value (a description that says "dependencies.") is
+# not read, and a quoted key or table name with a backslash escape, which
+# could spell "dependencies" another way, is refused.
 no_dependencies() {
     LC_ALL=C awk -v q="'" '
-BEGIN { key = "(^|[^A-Za-z0-9_-])[\"" q "]?(dev[-_]|build[-_])?dependencies[\"" q "]?[[:space:]]*[=.]" }
+# scan(line, header): the line with every string value replaced by "" and
+# every quoted key (every string in a table name) unquoted; a comment ends
+# it. Sets esc for a key with a backslash. ml holds the delimiter of a
+# multi-line string that runs on past this line.
+function scan(s, header,   out, i, c, j, k, str, rest) {
+    out = ""
+    if (ml != "") {
+        j = index(s, ml)
+        if (!j) return ""
+        s = substr(s, j + 3); ml = ""; out = "\"\""
+    }
+    i = 1
+    while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (c == "#") break
+        if (c == "\"" || c == q) {
+            if (substr(s, i, 3) == c c c) {
+                rest = substr(s, i + 3); j = index(rest, c c c)
+                if (!j) { ml = c c c; return out "\"\"" }
+                out = out "\"\""; i = i + 3 + j + 2; continue
+            }
+            str = ""; j = i + 1
+            while (j <= length(s)) {
+                k = substr(s, j, 1)
+                if (c == "\"" && k == "\\") { str = str k substr(s, j + 1, 1); j += 2; continue }
+                if (k == c) break
+                str = str k; j++
+            }
+            rest = substr(s, j + 1); sub(/^[ \t]*/, "", rest)
+            if (header || rest ~ /^[=.]/) {
+                if (index(str, "\\")) esc = 1
+                out = out str
+            } else out = out "\"\""
+            i = j + 1; continue
+        }
+        out = out c; i++
+    }
+    return out
+}
 { sub(/\r$/, "") }
-/^[[:space:]]*(#|$)/ { next }
-/^[[:space:]]*\[/ {
-    h = $0; gsub(/[[:space:]"]/, "", h); gsub(q, "", h)
+ml == "" && /^[[:space:]]*\[/ {
+    h = scan($0, 1); gsub(/[[:space:]]/, "", h)
+    if (esc) { print "escaped table name: " $0; exit 1 }
     if (h ~ /(^|\.|\[)(dev[-_]|build[-_])?dependencies(\.|\]|$)/) { print; exit 1 }
     next
 }
-$0 ~ key { print; exit 1 }' "$1/Cargo.toml" > "$tmp/deps" ||
+{
+    t = scan($0, 0)
+    if (esc) { print "escaped key: " $0; exit 1 }
+    if (t ~ /(^|[^A-Za-z0-9_-])(dev[-_]|build[-_])?dependencies[[:space:]]*[=.]/) { print; exit 1 }
+}' "$1/Cargo.toml" > "$tmp/deps" ||
         die "$2: Cargo.toml names a dependency: $(head -n 1 "$tmp/deps")"
     [ -f "$1/Cargo.lock" ] || return 0
     LC_ALL=C awk -v name="$3" -v version="$4" '

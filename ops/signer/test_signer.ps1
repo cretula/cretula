@@ -157,12 +157,22 @@ $gone = @(@('Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Test-Othe
 Check 'sign_release.ps1 no longer checks other Windows sessions (one account)' ($gone.Count -eq 0 -and -not $signText.Contains('quser')) ($gone -join ', ')
 $extraKeys = @($msgKeys.Keys | Where-Object { $_.StartsWith('session_') })
 Check 'messages.zh-TW.txt has no session_ texts left' ($extraKeys.Count -eq 0) ($extraKeys -join ', ')
-# "pull the hardware token out" and "tell the owner directly", as code
-# points: this file is ASCII.
-$pullOut = -join ([char[]](0x62D4, 0x6389, 0x786C, 0x9AD4, 0x91D1, 0x9470))
-$tellOwner = -join ([char[]](0x76F4, 0x63A5, 0x544A, 0x8A34, 0x8001, 0x95C6))
-$toGm = @([IO.File]::ReadAllLines($messagesFile, $utf8NoBom) | Where-Object { $_ -match '^(github_refused|list_hash_mismatch|pin_final_try|sign_failed|wrong_key|data_changed|data_changed_before|hash_mismatch|update_refused|single_logon_on)=' -and -not ($_.Contains($pullOut) -and $_.Contains($tellOwner)) })
-Check 'every failure text says to pull the token out and tell the owner directly' ($toGm.Count -eq 0) (($toGm | ForEach-Object { $_.Substring(0, $_.IndexOf('=')) }) -join ', ')
+# The sentence every failure text ends with, as code points (this file is
+# ASCII): "Pull the hardware token out. Do not hand this failure to the GM
+# or another AI; find out yourself what happened (see RELEASING.md, ...)."
+function Text([object[]]$parts) { return (-join ($parts | ForEach-Object { if ($_ -is [int]) { [string][char]$_ } else { [string]$_ } })) }
+$failTail = Text @(0x8ACB, 0x62D4, 0x6389, 0x786C, 0x9AD4, 0x91D1, 0x9470, 0x3002, 0x4E0D, 0x8981, 0x628A, 0x9019, 0x6B21, 0x5931, 0x6557,
+    0x4EA4, 0x7D66, 0x7E3D, 0x7D93, 0x7406, 0x6216, 0x5176, 0x4ED6, ' AI ', 0x8655, 0x7406, 0xFF0C, 0x8ACB, 0x81EA, 0x5DF1, 0x78BA, 0x8A8D,
+    0x767C, 0x751F, 0x4E86, 0x4EC0, 0x9EBC, 0xFF08, 0x898B, ' RELEASING.md ', 0x7684, 0x3008,
+    'If the signing screen shows a failure it cannot explain', 0x3009, 0xFF09, 0x3002)
+# "tell the GM" and "tell the owner directly", which no failure text may say any more.
+$tellGm = Text @(0x544A, 0x8A34, 0x7E3D, 0x7D93, 0x7406)
+$tellOwner = Text @(0x76F4, 0x63A5, 0x544A, 0x8A34, 0x8001, 0x95C6)
+$failKeys = '^(github_refused|list_hash_mismatch|pin_final_try|sign_failed|wrong_key|data_changed|data_changed_before|hash_mismatch|update_refused|single_logon_on)='
+$off = @([IO.File]::ReadAllLines($messagesFile, $utf8NoBom) | Where-Object { $_ -match $failKeys -and (-not $_.Contains($failTail) -or $_.Contains($tellGm) -or $_.Contains($tellOwner)) })
+Check 'every failure text says to pull the token out and find out yourself, not to hand it to an AI' ($off.Count -eq 0) (($off | ForEach-Object { $_.Substring(0, $_.IndexOf('=')) }) -join ', ')
+$english = @(@($runPs1, $signPs1) | ForEach-Object { [IO.File]::ReadAllText($_) } | Where-Object { $_.Contains('tell the owner directly') -or $_.Contains('Tell the GM') })
+Check 'the English stop texts say the same' ($english.Count -eq 0)
 
 # The lock-down at the top of run.ps1 and sign_release.ps1: before it,
 # only Set-StrictMode runs; it switches module autoloading off, sets

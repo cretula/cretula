@@ -113,7 +113,7 @@ Because `automation` keys run in unattended jobs, the engine hardcodes structura
 
 Human signing operations are divided into two isolation tiers:
 
-- **Release tier (`release` and routine `maintainer` signing):** Performed under a dedicated operating-system user account where AI assistants, model-driven coding agents, and untrusted third-party extensions are not installed or run. The release signing keys of section 1 are used this way today.
+- **Release tier (`release` and routine `maintainer` signing):** Performed under a dedicated operating-system user account where AI assistants, model-driven coding agents, and untrusted third-party extensions are not installed or run. The release signing keys of section 1 are not used this way today: they are used in the everyday account the AI assistants run in (section 1).
 - **Owner tier (`owner` anchor signing), planned:** Performed under a dedicated non-AI user account with three additional controls before any signature is produced: all network interfaces are disconnected, all automated background programs and scheduled tasks are stopped, and the operator reads the printed human-readable text of the `AnchorStatement` in full to verify every key, floor, cut, and revocation entry before signing.
 
 ## 12. Composite Keys and Software Key Principles

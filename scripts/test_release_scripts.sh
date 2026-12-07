@@ -406,6 +406,21 @@ t "build: dependencies inside an inline table" expect_fail "Cargo.toml names a d
 [target]
 x = { dependencies = { atk5dep = \"1\" } }
 " "$lock_self"
+t "build: a string value that says \"dependencies.\" and \"dependencies =\"" expect_ok "list built" crate prose "documentation = \"Storage engine with zero dependencies. Standard library only.\"
+homepage = 'dependencies = none'
+" "$lock_self"
+t "build: a multi-line string with a dependencies line in it" expect_ok "list built" crate multiline "readme-text = \"\"\"
+[dependencies]
+dependencies.atk5dep = \"1\"
+\"\"\"
+" "$lock_self"
+t "build: a table name spelled with an escape, no Cargo.lock" expect_fail "escaped table name" crate escaped-table "
+[\"\\u0064ependencies\"]
+atk5dep = \"1\"
+" -
+t "build: a key spelled with an escape" expect_fail "escaped key" crate escaped-key "
+\"\\u0064ependencies\".atk5dep = \"1\"
+" -
 summary manifest-check
 
 # ---- previous release from the crates.io index
@@ -749,6 +764,135 @@ awk -v h="$(printf '%064d' 9)" 'f == 0 && /^file: / { $2 = h; f = 1 } { print }'
 t "publish: the crate it would upload matches the signed list" expect_ok "manifest match" precheck "$tmp/cand.txt"
 t "publish: a list that differs from the crate stops it before uploading" expect_fail "manifest mismatch" precheck "$tmp/cand_other.txt"
 rm -rf "$c/target"
+# As tests/attack_atk_5.rs (attack/atk-5) reads release.yml: in the text of
+# the publish job, comments included, a comparison with the signed list
+# comes before the first "cargo publish".
+c_atk5_order() {
+    awk '/^  publish:/ { p = 1 } p && /cargo publish/ && !u { u = NR } p && /release_manifest.sh" compare/ && !c { c = NR }
+        END { printf "first compare at line %d, first cargo publish at line %d\n", c, u; exit !(c && u && c < u) }' \
+        "$top/.github/workflows/release.yml"
+}
+t "publish: the text compares before it names cargo publish (atk-5's check)" expect_ok "first compare" c_atk5_order
+
+# github-release, the step that creates, checks and publishes the GitHub
+# release, run with a fake gh and curl (nothing is sent) on a list of two
+# small files. After the release is made public, GitHub may fail to answer
+# (kept: the run stops and a re-run checks it again) or answer with other
+# files (deleted at once).
+wf step-run github-release 'Create, check and publish the GitHub release' > "$wx/grstep.sh"
+gr=$wx/gr
+mkdir -p "$gr/trusted" "$gr/rt/release" "$gr/bin"
+cp -R "$here" "$gr/trusted/scripts"
+printf 'crate bytes\n' > "$gr/rt/release/cretula-0.2.0.crate"
+printf '# SBOM\n' > "$gr/rt/release/sbom.md"
+printf 'SHA256:not-a-key\n' > "$gr/rt/release/fingerprints.txt"
+{
+    printf 'cretula release manifest v1\nversion: 0.2.0\ncommit: %s\nci-run: 47150000002\n' "$sha"
+    for a in cretula-0.2.0.crate sbom.md; do
+        printf 'artifact: %s %s\n' "$(sha256sum "$gr/rt/release/$a" | cut -d ' ' -f 1)" "$a"
+    done
+} > "$gr/rt/release/release-v0.2.0.txt"
+cat > "$gr/bin/gh" << 'EOF'
+#!/bin/sh
+# A fake gh: one release, id 999, kept in $GHF. $GH_FAULT says what goes
+# wrong once the release is public.
+st=$GHF
+if [ "$1" = release ]; then
+    # gh release create v<version> --repo ... --notes-file <notes> <files...>
+    shift 3
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --repo | --title) shift 2 ;;
+        --notes-file) cp "$2" "$st/notes"; shift 2 ;;
+        --*) shift ;;
+        *) cp "$1" "$st/asset_$(basename "$1")"; shift ;;
+        esac
+    done
+    echo true > "$st/draft"
+    exit 0
+fi
+shift
+method=GET path=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -X) method=$2; shift 2 ;;
+    -H | -F | --jq) shift 2 ;;
+    --paginate) shift ;;
+    *) path=$1; shift ;;
+    esac
+done
+size() { wc -c < "$st/asset_$1" | tr -d ' '; }
+case "$method $path" in
+*'releases?per_page=100')
+    [ ! -f "$st/draft" ] || printf '999 %s\n' "$(cat "$st/draft")"
+    exit 0 ;;
+'PATCH '*/releases/999)
+    echo false > "$st/draft"
+    # Changed while it was a draft, right before it became public.
+    [ "$GH_FAULT" != swap ] || printf 'other bytes, longer\n' > "$st/asset_cretula-0.2.0.crate"
+    echo '{}'
+    exit 0 ;;
+'DELETE '*/releases/999) echo deleted > "$st/deleted"; rm -f "$st/draft"; exit 0 ;;
+esac
+if [ "$(cat "$st/draft" 2> /dev/null)" = false ]; then
+    case "$GH_FAULT $path" in
+    'read502 '*/releases/999 | 'asset502 '*/assets/*) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+    'asset502once '*/assets/1)
+        if [ ! -f "$st/failed" ]; then : > "$st/failed"; echo "HTTP 502: Bad Gateway" >&2; exit 1; fi ;;
+    'short '*/assets/1) head -c 3 "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
+    esac
+fi
+case "$path" in
+*/releases/999)
+    jq -n --rawfile b "$st/notes" --arg s1 "$(size cretula-0.2.0.crate)" --arg s2 "$(size sbom.md)" \
+        '{id: 999, tag_name: "v0.2.0", body: $b, immutable: true,
+          assets: [{id: 1, size: ($s1 | tonumber), name: "cretula-0.2.0.crate"}, {id: 2, size: ($s2 | tonumber), name: "sbom.md"}]}'
+    exit 0 ;;
+*/assets/1) cat "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
+*/assets/2) cat "$st/asset_sbom.md"; exit 0 ;;
+esac
+echo "fake gh: unexpected $method $path" >&2
+exit 1
+EOF
+cat > "$gr/bin/curl" << 'EOF'
+#!/bin/sh
+# A fake curl for the tag: a plain tag on the candidate, or HTTP 502 once
+# the release is public and $GH_FAULT is tag502.
+out=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -w | -H) shift 2 ;; *) shift ;; esac; done
+if [ "$GH_FAULT" = tag502 ] && [ "$(cat "$GHF/draft" 2> /dev/null)" = false ]; then printf '{}' > "$out"; printf 502; exit 0; fi
+cp "$FIXTURE_TAG" "$out"
+printf 200
+EOF
+printf '#!/bin/sh\n' > "$gr/bin/sleep"
+chmod +x "$gr/bin/gh" "$gr/bin/curl" "$gr/bin/sleep"
+# grstep <fault>: the step from a fresh state; the release is never deleted
+# unless $gr/gh/deleted exists afterwards.
+grstep() {
+    rm -rf "$gr/gh" "$gr/rt/gh"
+    mkdir "$gr/gh"
+    (cd "$gr" && PATH="$gr/bin:$PATH" GHF="$gr/gh" GH_FAULT=$1 FIXTURE_TAG="$g/ref_on_candidate.json" GH_TOKEN=not-a-token \
+        VERSION=0.2.0 COMMIT=$sha GITHUB_WORKSPACE=$gr GITHUB_REPOSITORY=cretula/cretula GITHUB_SERVER_URL=https://github.com \
+        GITHUB_API_URL=https://api.github.com RUNNER_TEMP=$gr/rt gs "$wx/grstep.sh")
+}
+gr_published() { grstep "$1" || return 1; [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "published and kept"; }
+gr_kept() {
+    if grstep "$1"; then echo "expected the step to stop"; return 1; fi
+    [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "stopped; the published release is kept"
+}
+gr_deleted() {
+    if grstep "$1"; then echo "expected the step to stop"; return 1; fi
+    [ -f "$gr/gh/deleted" ] && echo "stopped; the published release is deleted"
+}
+t "github-release: published and checked" expect_ok "published and kept" gr_published none
+t "github-release: one 502 on a download, then an answer" expect_ok "published and kept" gr_published asset502once
+t "github-release: the release cannot be read once public (502): kept for a re-run" expect_ok "the published release is kept" gr_kept read502
+t "github-release: the files cannot be downloaded once public (502): kept" expect_ok "the published release is kept" gr_kept asset502
+t "github-release: a download shorter than GitHub says: kept" expect_ok "the published release is kept" gr_kept short
+t "github-release: no answer for the tag once public (502): kept" expect_ok "the published release is kept" gr_kept tag502
+t "github-release: the message says to re-run" expect_fail "could not be read to check it again: kept; re-run the failed job" grstep read502
+t "github-release: other files once public: deleted" expect_ok "the published release is deleted" gr_deleted swap
+t "github-release: the message says why it is deleted" expect_fail "does not match the signed list once published: deleting it" grstep swap
 
 # Every job: the release scripts are the pinned ones (one byte more; one
 # script gone).
@@ -841,9 +985,18 @@ mut() {
     pins-late) rsub "$wx/mut/.github/workflows/release.yml" "          printf '%s' \"\$RELEASE_KEY_FINGERPRINTS\" > \"\$p/pins\"${nl}" "" &&
         rsub "$wx/mut/.github/workflows/release.yml" "          read -r pv ck order" "          printf '%s' \"\$RELEASE_KEY_FINGERPRINTS\" > \"\$p/pins\"${nl}          read -r pv ck order" ;;
     no-precheck) rsub "$wx/mut/.github/workflows/release.yml" "- name: The crate to upload matches the signed list" "- name: Pack the crate" ;;
-    keep-bad) rsub "$wx/mut/.github/workflows/release.yml" "if ! check_release \"\$id\" || ! tag_on_commit; then" "if false; then" ;;
+    keep-bad) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" "" ;;
+    comment-delete) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"" "              # gh api -X DELETE \"repos/\$R/releases/\$id\"" ;;
+    delete-unread) rsub "$wx/mut/.github/workflows/release.yml" "kept; re-run the failed job to check it\"${nl}" "kept; re-run the failed job to check it\"${nl}              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
+    comment-compare) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" "          # sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" ;;
+    comment-pins) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" "          # sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" ;;
     autoload) rsub "$wx/mut/ops/signer/run.ps1" "\$PSModuleAutoLoadingPreference = 'None'${nl}" "" ;;
     late-lock) rsub "$wx/mut/ops/signer/sign_release.ps1" "\$ErrorActionPreference = 'Stop'${nl}" "\$ErrorActionPreference = 'Stop'${nl}\$x = Join-Path 'a' 'b'${nl}" ;;
+    before-help) rsub "$wx/mut/ops/signer/run.ps1" "<#${nl}" "Join-Path a b${nl}<#${nl}" ;;
+    param-default) rsub "$wx/mut/ops/signer/run.ps1" "param([switch]\$Rehearsal, [switch]\$NoUpdate)" "param([switch]\$Rehearsal = (Join-Path a b), [switch]\$NoUpdate)" ;;
+    help-ends-early) rsub "$wx/mut/ops/signer/sign_release.ps1" ".SYNOPSIS${nl}" ".SYNOPSIS #> Join-Path a b <#${nl}" ;;
+    no-cmdlets) rsub "$wx/mut/ops/signer/run.ps1" "'Microsoft.PowerShell.Utility' = @('Invoke-RestMethod', 'New-Object', 'Sort-Object', 'Write-Host')" "'Microsoft.PowerShell.Utility' = @()" ;;
+    comment-lock) rsub "$wx/mut/ops/signer/run.ps1" "        \$lockCmd = @(Microsoft.PowerShell.Core\\Get-Command" "        # \$lockCmd = @(Microsoft.PowerShell.Core\\Get-Command" ;;
     esac || return 1
     ruby "$here/check_release_workflow.rb" "$wx/mut" "$2"
 }
@@ -866,6 +1019,15 @@ t "caught: verify-signed does not pass the pinned keys" expect_fail "does not pa
 t "caught: the pinned keys are written only when there is a signed release" expect_fail "only after it may stop early" mut pins-late release-keys
 t "caught: publish uploads without comparing first" expect_fail "no step compares the crate to upload" mut no-precheck publish-precheck
 t "caught: a published release that fails the check is kept" expect_fail "does not delete a published release" mut keep-bad tag-and-release
+t "caught: the deletion is only commented out" expect_fail "does not delete a published release" mut comment-delete tag-and-release
+t "caught: a published release GitHub could not be read for is deleted" expect_fail "deletes one it could not read" mut delete-unread tag-and-release
+t "caught: publish's comparison is only commented out" expect_fail "the comparison step lacks" mut comment-compare publish-precheck
+t "caught: the pinned keys are passed only in a comment" expect_fail "does not pass the pinned keys" mut comment-pins release-keys
+t "caught: run.ps1 runs a cmdlet before its help block" expect_fail "the first line is not the start of the comment-based help" mut before-help signer-lockdown
+t "caught: a parameter default runs a cmdlet before the lock-down" expect_fail "run.ps1: runs this before switching" mut param-default signer-lockdown
+t "caught: sign_release.ps1 ends its help block inside a line" expect_fail "the comment-based help ends inside a line" mut help-ends-early signer-lockdown
+t "caught: run.ps1 checks no cmdlet of Utility" expect_fail "lists no cmdlet of Microsoft.PowerShell.Utility" mut no-cmdlets signer-lockdown
+t "caught: the Get-Command check is only commented out" expect_fail "the lock-down lacks" mut comment-lock signer-lockdown
 t "caught: run.ps1 leaves module autoloading on" expect_fail "run.ps1: module autoloading is not switched off" mut autoload signer-lockdown
 t "caught: sign_release.ps1 runs a cmdlet before the lock-down" expect_fail "sign_release.ps1: runs this before switching" mut late-lock signer-lockdown
 summary release.yml
