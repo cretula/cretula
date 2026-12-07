@@ -414,6 +414,22 @@ t "build: a multi-line string with a dependencies line in it" expect_ok "list bu
 dependencies.atk5dep = \"1\"
 \"\"\"
 " "$lock_self"
+t "build: an escaped quote in a multi-line string does not end it" expect_ok "list built" crate ml-escape "readme-text = \"\"\"
+a\\\"\"\"
+dependencies = none
+\"\"\"
+" "$lock_self"
+t "build: a multi-line string that seems to end at an escaped quote hides no table" expect_fail "Cargo.toml names a dependency: [dependencies]" crate ml-escape-hide "readme-text = \"\"\"
+a\\\"\"\"
+\"\"\"
+[dependencies]
+atk5dep = \"1\"
+" -
+t "build: four and five quotes close a multi-line string" expect_fail "Cargo.toml names a dependency: [dependencies]" crate ml-quotes "readme-text = \"\"\"a\"\"\"\"
+other = '''b'''''
+[dependencies]
+atk5dep = \"1\"
+" -
 t "build: a table name spelled with an escape, no Cargo.lock" expect_fail "escaped table name" crate escaped-table "
 [\"\\u0064ependencies\"]
 atk5dep = \"1\"
@@ -856,11 +872,18 @@ exit 1
 EOF
 cat > "$gr/bin/curl" << 'EOF'
 #!/bin/sh
-# A fake curl for the tag: a plain tag on the candidate, or HTTP 502 once
-# the release is public and $GH_FAULT is tag502.
+# A fake curl for the tag: a plain tag on the candidate; once the release
+# is public, $GH_FAULT tag502 answers HTTP 502, tagjunk a 200 that is not
+# JSON, tagnoobject a 200 without the object.
 out=
 while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -w | -H) shift 2 ;; *) shift ;; esac; done
-if [ "$GH_FAULT" = tag502 ] && [ "$(cat "$GHF/draft" 2> /dev/null)" = false ]; then printf '{}' > "$out"; printf 502; exit 0; fi
+if [ "$(cat "$GHF/draft" 2> /dev/null)" = false ]; then
+    case "$GH_FAULT" in
+    tag502) printf '{}' > "$out"; printf 502; exit 0 ;;
+    tagjunk) printf '<html>Bad Gateway</html>' > "$out"; printf 200; exit 0 ;;
+    tagnoobject) printf '{"ref":"refs/tags/v0.2.0"}' > "$out"; printf 200; exit 0 ;;
+    esac
+fi
 cp "$FIXTURE_TAG" "$out"
 printf 200
 EOF
@@ -868,12 +891,28 @@ printf '#!/bin/sh\n' > "$gr/bin/sleep"
 chmod +x "$gr/bin/gh" "$gr/bin/curl" "$gr/bin/sleep"
 # grstep <fault>: the step from a fresh state; the release is never deleted
 # unless $gr/gh/deleted exists afterwards.
-grstep() {
-    rm -rf "$gr/gh" "$gr/rt/gh"
-    mkdir "$gr/gh"
+grrun() {
+    rm -rf "$gr/rt/gh"
     (cd "$gr" && PATH="$gr/bin:$PATH" GHF="$gr/gh" GH_FAULT=$1 FIXTURE_TAG="$g/ref_on_candidate.json" GH_TOKEN=not-a-token \
         VERSION=0.2.0 COMMIT=$sha GITHUB_WORKSPACE=$gr GITHUB_REPOSITORY=cretula/cretula GITHUB_SERVER_URL=https://github.com \
         GITHUB_API_URL=https://api.github.com RUNNER_TEMP=$gr/rt gs "$wx/grstep.sh")
+}
+grstep() {
+    rm -rf "$gr/gh"
+    mkdir "$gr/gh"
+    grrun "$1"
+}
+# grrerun <fault|changed>: a first run publishes the release, then the step
+# runs again (Re-run failed jobs); changed: its .crate was changed between.
+grrerun() {
+    grstep none > /dev/null 2>&1 || { echo "the first run failed"; return 1; }
+    f=$1
+    if [ "$f" = changed ]; then printf 'other bytes, longer\n' > "$gr/gh/asset_cretula-0.2.0.crate"; f=none; fi
+    grrun "$f"
+}
+gr_rerun_stops() {
+    if grrerun "$1"; then echo "expected the re-run to stop"; return 1; fi
+    [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "the re-run stopped; nothing deleted"
 }
 gr_published() { grstep "$1" || return 1; [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "published and kept"; }
 gr_kept() {
@@ -893,6 +932,16 @@ t "github-release: no answer for the tag once public (502): kept" expect_ok "the
 t "github-release: the message says to re-run" expect_fail "could not be read to check it again: kept; re-run the failed job" grstep read502
 t "github-release: other files once public: deleted" expect_ok "the published release is deleted" gr_deleted swap
 t "github-release: the message says why it is deleted" expect_fail "does not match the signed list once published: deleting it" grstep swap
+t "github-release: a tag answer that is not JSON once public: kept" expect_ok "the published release is kept" gr_kept tagjunk
+t "github-release: a tag answer without its object once public: kept" expect_ok "the published release is kept" gr_kept tagnoobject
+t "github-release: the message for a tag answer that cannot be read" expect_fail "HTTP 200, but the answer cannot be read" grstep tagjunk
+t "github-release re-run: published and matching" expect_ok "is published and matches the signed list" grrerun none
+t "github-release re-run: other files: stops, deletes nothing" expect_ok "the re-run stopped; nothing deleted" gr_rerun_stops changed
+t "github-release re-run: other files: says to check and delete by hand" \
+    expect_fail "does not match the signed list; it is not deleted automatically: check it in the browser and delete it by hand" grrerun changed
+t "github-release re-run: cannot be read (502): stops, deletes nothing" expect_ok "the re-run stopped; nothing deleted" gr_rerun_stops read502
+t "github-release re-run: cannot be read (502): says to re-run" expect_fail "could not be read to check it: re-run the failed job" grrerun read502
+t "github-release re-run: tag answer not JSON: says to re-run" expect_fail "could not be read to check it: re-run the failed job" grrerun tagjunk
 
 # Every job: the release scripts are the pinned ones (one byte more; one
 # script gone).
@@ -988,6 +1037,9 @@ mut() {
     keep-bad) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" "" ;;
     comment-delete) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"" "              # gh api -X DELETE \"repos/\$R/releases/\$id\"" ;;
     delete-unread) rsub "$wx/mut/.github/workflows/release.yml" "kept; re-run the failed job to check it\"${nl}" "kept; re-run the failed job to check it\"${nl}              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
+    rerun-delete) rsub "$wx/mut/.github/workflows/release.yml" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}                  gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
+    rerun-plain) rsub "$wx/mut/.github/workflows/release.yml" "              check_release \"\$id\" || rc=\$?${nl}              if [ \"\$rc\" = 0 ]; then tag_on_commit || rc=\$?; fi${nl}" "              check_release \"\$id\"${nl}              tag_on_commit${nl}" ;;
+    tag-json) rsub "$wx/mut/.github/workflows/release.yml" "if [ \"\$code\" = 200 ] && ! jq -e" "if false && ! jq -e" ;;
     comment-compare) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" "          # sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" ;;
     comment-pins) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" "          # sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" ;;
     autoload) rsub "$wx/mut/ops/signer/run.ps1" "\$PSModuleAutoLoadingPreference = 'None'${nl}" "" ;;
@@ -1021,6 +1073,9 @@ t "caught: publish uploads without comparing first" expect_fail "no step compare
 t "caught: a published release that fails the check is kept" expect_fail "does not delete a published release" mut keep-bad tag-and-release
 t "caught: the deletion is only commented out" expect_fail "does not delete a published release" mut comment-delete tag-and-release
 t "caught: a published release GitHub could not be read for is deleted" expect_fail "deletes one it could not read" mut delete-unread tag-and-release
+t "caught: a re-run deletes a published release that differs" expect_fail "or deletes a published release" mut rerun-delete tag-and-release
+t "caught: a re-run does not tell why it stops" expect_fail "a re-run does not tell a release that differs" mut rerun-plain tag-and-release
+t "caught: a tag answer that is not a ref counts as an answer" expect_fail "a 200 answer is a ref with an object" mut tag-json tag-and-release
 t "caught: publish's comparison is only commented out" expect_fail "the comparison step lacks" mut comment-compare publish-precheck
 t "caught: the pinned keys are passed only in a comment" expect_fail "does not pass the pinned keys" mut comment-pins release-keys
 t "caught: run.ps1 runs a cmdlet before its help block" expect_fail "the first line is not the start of the comment-based help" mut before-help signer-lockdown

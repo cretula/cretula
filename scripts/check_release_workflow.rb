@@ -320,6 +320,18 @@ when 'tag-and-release'
   unless m && m[1].include?(del) && m[1].include?('exit 1') && !m[2].include?('DELETE') && m[2].include?('exit 1')
     die('the release step does not delete a published release that fails the check, or deletes one it could not read')
   end
+  # A re-run that finds the release published checks it and says which
+  # way it failed, and never deletes it.
+  r0 = r.index('if [ "$draft" = false ]; then')
+  r1 = r.index('deleting the unpublished draft')
+  rerun = r0 && r1 && r0 < r1 ? r[r0...r1] : ''
+  unless ['check_release "$id" || rc=$?', 'tag_on_commit || rc=$?', 'it is not deleted automatically', 'could not be read to check it: re-run'].all? { |x| rerun.include?(x) } &&
+         !rerun.include?('DELETE')
+    die('a re-run does not tell a release that differs from one it could not read, or deletes a published release')
+  end
+  # A tag answer that is not a ref with an object was not read (status 2).
+  die('tag_on_commit does not check that a 200 answer is a ref with an object') unless
+    r.include?(%q[if [ "$code" = 200 ] && ! jq -e '(.ref | type) == "string" and (.object | type) == "object"' "$w/tag.json"])
   g = step('gate', 'No tag v<version>, or only one on the candidate commit')['run']
   die('gate does not read the tag with ci_gate.sh tag') unless g.include?(%("#{TRUSTED}/ci_gate.sh" tag))
   ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes, and deletes a published release that fails the check')

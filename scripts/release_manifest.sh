@@ -75,16 +75,34 @@ is() { printf '%s\n' "$2" | grep -Eq "$1"; }
 # could spell "dependencies" another way, is refused.
 no_dependencies() {
     LC_ALL=C awk -v q="'" '
+# mlend(s, i, c): where the multi-line string quoted with c c c that goes
+# on at s[i] ends: the index just past its closing quotes, or 0 when it
+# runs on past this line. In a basic one (c is ") a backslash escapes the
+# next character; a run of three to five quotes closes it, the first one
+# or two being part of the string.
+function mlend(s, i, c,   n) {
+    while (i <= length(s)) {
+        if (c == "\"" && substr(s, i, 1) == "\\") { i += 2; continue }
+        if (substr(s, i, 1) == c) {
+            n = 0
+            while (substr(s, i + n, 1) == c) n++
+            if (n >= 3) return i + n
+            i += n; continue
+        }
+        i++
+    }
+    return 0
+}
 # scan(line, header): the line with every string value replaced by "" and
 # every quoted key (every string in a table name) unquoted; a comment ends
-# it. Sets esc for a key with a backslash. ml holds the delimiter of a
-# multi-line string that runs on past this line.
+# it. Sets esc for a key with a backslash. ml holds the quote character of
+# a multi-line string that runs on past this line.
 function scan(s, header,   out, i, c, j, k, str, rest) {
     out = ""
     if (ml != "") {
-        j = index(s, ml)
+        j = mlend(s, 1, ml)
         if (!j) return ""
-        s = substr(s, j + 3); ml = ""; out = "\"\""
+        s = substr(s, j); ml = ""; out = "\"\""
     }
     i = 1
     while (i <= length(s)) {
@@ -92,9 +110,9 @@ function scan(s, header,   out, i, c, j, k, str, rest) {
         if (c == "#") break
         if (c == "\"" || c == q) {
             if (substr(s, i, 3) == c c c) {
-                rest = substr(s, i + 3); j = index(rest, c c c)
-                if (!j) { ml = c c c; return out "\"\"" }
-                out = out "\"\""; i = i + 3 + j + 2; continue
+                j = mlend(s, i + 3, c)
+                if (!j) { ml = c; return out "\"\"" }
+                out = out "\"\""; i = j; continue
             }
             str = ""; j = i + 1
             while (j <= length(s)) {

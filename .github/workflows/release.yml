@@ -87,7 +87,7 @@ env:
   RELEASE_SCRIPTS_SHA256: |
     aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
     a7ac9720c2534ab75b8847300a58c1281bdf4c9d9d0c1408e06bdb0afe0e772c  scripts/check_sbom.sh
-    b728a8b92306abd109d9c371a832ea868062c47e01cbe39950a5f66d3a88e3f3  scripts/release_manifest.sh
+    3c2eec3bfc2cb53326f77ebfd64791d25772009ce2e7dc4526fad4b24627e847  scripts/release_manifest.sh
     c7681f2bd554d7e0230e792b5a18bf628a48a4e42f57c9de4c0c30ed61086597  scripts/sbom.sh
     dfdc4a990b9122fdc088007a67cdfa43ad41fe4da76b12eabc14bd2d97679c57  scripts/verify_signed.sh
   # The release keys, as printed on the maintainer's paper. Every release's
@@ -581,6 +581,10 @@ jobs:
               200 | 404) ;;
               *) echo "tag v$VERSION: HTTP $code"; return 2 ;;
             esac
+            # A 200 whose body is not a ref with an object was not read.
+            if [ "$code" = 200 ] && ! jq -e '(.ref | type) == "string" and (.object | type) == "object"' "$w/tag.json" > /dev/null 2>&1; then
+              echo "tag v$VERSION: HTTP 200, but the answer cannot be read"; return 2
+            fi
             state="$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$code" "$w/tag.json")" || return 1
             [ "$state" = present ] || { echo "tag v$VERSION is $state, not on $COMMIT"; return 1; }
           }
@@ -589,9 +593,23 @@ jobs:
           if [ -s "$w/found" ]; then
             read -r id draft < "$w/found"
             if [ "$draft" = false ]; then
+              # Published by an earlier run (or by someone else): checked,
+              # never changed or deleted here.
               echo "release $id for v$VERSION is published already: checking it"
-              check_release "$id"
-              tag_on_commit
+              rc=0
+              check_release "$id" || rc=$?
+              if [ "$rc" = 0 ]; then tag_on_commit || rc=$?; fi
+              case "$rc" in
+                0) ;;
+                1)
+                  echo "release $id for v$VERSION is published and does not match the signed list; it is not deleted automatically: check it in the browser and delete it by hand if it is wrong (RELEASING.md, \"If a release stops\")"
+                  exit 1
+                  ;;
+                *)
+                  echo "release $id for v$VERSION is published, but GitHub could not be read to check it: re-run the failed job"
+                  exit 1
+                  ;;
+              esac
               echo "release v$VERSION is published and matches the signed list"
               exit 0
             fi
