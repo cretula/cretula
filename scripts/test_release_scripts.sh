@@ -31,7 +31,9 @@
 #                   hash, the script pins, publish's comparison before
 #                   uploading) run with chosen inputs in throwaway trees and
 #                   repositories; every release checked against the pinned
-#                   keys; a published release that fails its check deleted
+#                   keys; a published release that fails its check deleted;
+#                   a draft whose files someone else uploaded, or that
+#                   someone else published, deleted
 #   release-candidate.yml  list-status writes commit statuses only, after
 #                   candidate (ci on a push to main), with no action or
 #                   checkout; no other job can write statuses; the signer
@@ -794,7 +796,10 @@ t "publish: the text compares before it names cargo publish (atk-5's check)" exp
 # release, run with a fake gh and curl (nothing is sent) on a list of two
 # small files. After the release is made public, GitHub may fail to answer
 # (kept: the run stops and a re-run checks it again) or answer with other
-# files (deleted at once).
+# files (deleted at once). While it is a draft, someone else with write
+# access may change its files or publish it (a test on a throwaway
+# repository did both within seconds): the run stops and deletes the
+# draft, or the release that was made public.
 wf step-run github-release 'Create, check and publish the GitHub release' > "$wx/grstep.sh"
 gr=$wx/gr
 mkdir -p "$gr/trusted" "$gr/rt/release" "$gr/bin"
@@ -810,28 +815,16 @@ printf 'SHA256:not-a-key\n' > "$gr/rt/release/fingerprints.txt"
 } > "$gr/rt/release/release-v0.2.0.txt"
 cat > "$gr/bin/gh" << 'EOF'
 #!/bin/sh
-# A fake gh: one release, id 999, kept in $GHF. $GH_FAULT says what goes
+# A fake gh api: one release, id 999, kept in $GHF (draft: true or false,
+# notes, asset_<name>, by_<name>: who uploaded it). $GH_FAULT says what goes
 # wrong once the release is public.
 st=$GHF
-if [ "$1" = release ]; then
-    # gh release create v<version> --repo ... --notes-file <notes> <files...>
-    shift 3
-    while [ $# -gt 0 ]; do
-        case $1 in
-        --repo | --title) shift 2 ;;
-        --notes-file) cp "$2" "$st/notes"; shift 2 ;;
-        --*) shift ;;
-        *) cp "$1" "$st/asset_$(basename "$1")"; shift ;;
-        esac
-    done
-    echo true > "$st/draft"
-    exit 0
-fi
 shift
-method=GET path=
+method=GET path= input=
 while [ $# -gt 0 ]; do
     case $1 in
     -X) method=$2; shift 2 ;;
+    --input) input=$2; shift 2 ;;
     -H | -F | --jq) shift 2 ;;
     --paginate) shift ;;
     *) path=$1; shift ;;
@@ -840,9 +833,31 @@ done
 size() { wc -c < "$st/asset_$1" | tr -d ' '; }
 case "$method $path" in
 *'releases?per_page=100')
+    # list502: the second list (the first after the draft) gets a 502.
+    c=$(($(cat "$st/lists" 2> /dev/null || echo 0) + 1))
+    echo "$c" > "$st/lists"
+    if [ "$GH_FAULT" = list502 ] && [ "$c" = 2 ]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
     [ ! -f "$st/draft" ] || printf '999 %s\n' "$(cat "$st/draft")"
+    [ ! -f "$st/other" ] || echo '777 false'
+    exit 0 ;;
+'GET '*/releases/777)
+    # Another release for the tag, made and published by someone else.
+    [ -f "$st/other" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
+    echo '{"id": 777, "tag_name": "v0.2.0", "draft": false, "body": "looks official", "assets": [{"id": 3, "size": 5, "name": "cretula-0.2.0.crate", "uploader": {"login": "someone-else"}}]}'
+    exit 0 ;;
+'DELETE '*/releases/777) echo deleted > "$st/other_deleted"; rm -f "$st/other"; exit 0 ;;
+'POST '*/releases)
+    # taken, list502: someone published another release for the tag just
+    # before, so GitHub refuses this one.
+    case "$GH_FAULT" in taken | list502) echo false > "$st/other"; echo "HTTP 422: Validation Failed" >&2; exit 1 ;; esac
+    [ "$(jq -r '.draft, .tag_name' "$input" | tr '\n' ' ')" = 'true v0.2.0 ' ] || { echo "fake gh: not a draft for v0.2.0" >&2; exit 1; }
+    jq -j .body "$input" > "$st/notes"
+    echo true > "$st/draft"
+    echo '{"id": 999, "upload_url": "https://uploads.github.com/repos/cretula/cretula/releases/999/assets{?name,label}"}'
     exit 0 ;;
 'PATCH '*/releases/999)
+    # Another published release holds the tag: GitHub refuses a second one.
+    [ ! -f "$st/other" ] || { echo "HTTP 422: Validation Failed" >&2; exit 1; }
     echo false > "$st/draft"
     # Changed while it was a draft, right before it became public.
     [ "$GH_FAULT" != swap ] || printf 'other bytes, longer\n' > "$st/asset_cretula-0.2.0.crate"
@@ -850,9 +865,10 @@ case "$method $path" in
     exit 0 ;;
 'DELETE '*/releases/999) echo deleted > "$st/deleted"; rm -f "$st/draft"; exit 0 ;;
 esac
-if [ "$(cat "$st/draft" 2> /dev/null)" = false ]; then
+[ -f "$st/draft" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
+if [ "$(cat "$st/draft")" = false ]; then
     case "$GH_FAULT $path" in
-    'read502 '*/releases/999 | 'asset502 '*/assets/*) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+    'read502 '*/releases/999 | 'asset502 '*/assets/* | 'grab502 '*/releases/999) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
     'asset502once '*/assets/1)
         if [ ! -f "$st/failed" ]; then : > "$st/failed"; echo "HTTP 502: Bad Gateway" >&2; exit 1; fi ;;
     'short '*/assets/1) head -c 3 "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
@@ -860,9 +876,15 @@ if [ "$(cat "$st/draft" 2> /dev/null)" = false ]; then
 fi
 case "$path" in
 */releases/999)
-    jq -n --rawfile b "$st/notes" --arg s1 "$(size cretula-0.2.0.crate)" --arg s2 "$(size sbom.md)" \
-        '{id: 999, tag_name: "v0.2.0", body: $b, immutable: true,
-          assets: [{id: 1, size: ($s1 | tonumber), name: "cretula-0.2.0.crate"}, {id: 2, size: ($s2 | tonumber), name: "sbom.md"}]}'
+    a='[]'
+    for k in 1:cretula-0.2.0.crate 2:sbom.md; do
+        f=${k#*:}
+        [ -f "$st/asset_$f" ] || continue
+        a=$(printf '%s' "$a" | jq --argjson i "${k%%:*}" --arg f "$f" --argjson s "$(size "$f")" --arg u "$(cat "$st/by_$f")" \
+            '. + [{id: $i, size: $s, name: $f, uploader: {login: $u}}]')
+    done
+    jq -n --rawfile b "$st/notes" --arg d "$(cat "$st/draft")" --argjson a "$a" \
+        '{id: 999, tag_name: "v0.2.0", draft: ($d == "true"), body: $b, immutable: true, assets: $a}'
     exit 0 ;;
 */assets/1) cat "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
 */assets/2) cat "$st/asset_sbom.md"; exit 0 ;;
@@ -872,11 +894,46 @@ exit 1
 EOF
 cat > "$gr/bin/curl" << 'EOF'
 #!/bin/sh
-# A fake curl for the tag: a plain tag on the candidate; once the release
-# is public, $GH_FAULT tag502 answers HTTP 502, tagjunk a 200 that is not
-# JSON, tagnoobject a 200 without the object.
-out=
-while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -w | -H) shift 2 ;; *) shift ;; esac; done
+# A fake curl. Uploads to release 999 are kept in $GHF, uploaded by
+# github-actions[bot]. Once both files are there, someone else with write
+# access may act ($GH_FAULT): grab and grab502 put another .crate there
+# and publish the draft, early publishes it unchanged, reupload puts the
+# same bytes there again, other publishes another release (id 777) for the
+# tag; upload500 refuses the first upload.
+# For the tag: a plain tag on the candidate; once the release is public,
+# tag502 answers HTTP 502, tagjunk a 200 that is not JSON, tagnoobject a
+# 200 without the object.
+out= data= url=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -o) out=$2; shift 2 ;;
+    --data-binary) data=${2#@}; shift 2 ;;
+    -w | -H | -X | --retry) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+    esac
+done
+case "$url" in
+https://uploads.github.com/repos/cretula/cretula/releases/999/assets?name=*)
+    name=${url##*name=}
+    printf '{}' > "$out"
+    if [ "$GH_FAULT" = upload500 ]; then printf 500; exit 0; fi
+    cp "$data" "$GHF/asset_$name"
+    echo 'github-actions[bot]' > "$GHF/by_$name"
+    if [ "$name" = sbom.md ]; then
+        case "$GH_FAULT" in
+        grab | grab502)
+            printf 'not the signed crate\n' > "$GHF/asset_cretula-0.2.0.crate"
+            echo someone-else > "$GHF/by_cretula-0.2.0.crate"
+            echo false > "$GHF/draft" ;;
+        early) echo false > "$GHF/draft" ;;
+        reupload) echo someone-else > "$GHF/by_cretula-0.2.0.crate" ;;
+        other) echo false > "$GHF/other" ;;
+        esac
+    fi
+    printf 201
+    exit 0 ;;
+esac
 if [ "$(cat "$GHF/draft" 2> /dev/null)" = false ]; then
     case "$GH_FAULT" in
     tag502) printf '{}' > "$out"; printf 502; exit 0 ;;
@@ -935,6 +992,47 @@ t "github-release: the message says why it is deleted" expect_fail "does not mat
 t "github-release: a tag answer that is not JSON once public: kept" expect_ok "the published release is kept" gr_kept tagjunk
 t "github-release: a tag answer without its object once public: kept" expect_ok "the published release is kept" gr_kept tagnoobject
 t "github-release: the message for a tag answer that cannot be read" expect_fail "HTTP 200, but the answer cannot be read" grstep tagjunk
+t "github-release: draft published by someone else with another .crate: deleted" expect_ok "the published release is deleted" gr_deleted grab
+t "github-release: draft published by someone else: the message says so" \
+    expect_fail "was made public before this run published it: deleting it" grstep grab
+t "github-release: draft published by someone else: the file's uploader is named" \
+    expect_fail "cretula-0.2.0.crate someone-else" grstep grab
+t "github-release: draft published unchanged by someone else: deleted" expect_ok "the published release is deleted" gr_deleted early
+t "github-release: draft published unchanged by someone else: not a draft any more" \
+    expect_fail "is no longer a draft: someone else published it" grstep early
+t "github-release: same bytes uploaded by someone else: the draft is deleted" expect_ok "the published release is deleted" gr_deleted reupload
+t "github-release: same bytes uploaded by someone else: the message says so" \
+    expect_fail "did not upload" grstep reupload
+c_reupload_draft() {
+    if grstep reupload > "$wx/reupload.out" 2>&1; then cat "$wx/reupload.out"; return 1; fi
+    grep -Fq "deleting this run's draft 999" "$wx/reupload.out" && [ -f "$gr/gh/deleted" ] && echo "the draft was deleted unpublished"
+}
+t "github-release: same bytes uploaded by someone else: deleted while still a draft" \
+    expect_ok "the draft was deleted unpublished" c_reupload_draft
+t "github-release: an upload refused: the draft is deleted" expect_ok "the published release is deleted" gr_deleted upload500
+t "github-release: an upload refused: the message says so" expect_fail "answered HTTP 500" grstep upload500
+t "github-release: published by someone else, then GitHub cannot be read: kept" \
+    expect_ok "the published release is kept" gr_kept grab502
+t "github-release: published by someone else, then GitHub cannot be read: says so" \
+    expect_fail "GitHub could not be read; kept" grstep grab502
+gr_other_deleted() {
+    if grstep "$1"; then echo "expected the step to stop"; return 1; fi
+    [ -f "$gr/gh/other_deleted" ] && echo "stopped; the other release is deleted"
+}
+t "github-release: another release published for the tag before the draft: deleted" \
+    expect_ok "the other release is deleted" gr_other_deleted taken
+t "github-release: another release published before the draft: the message says so" \
+    expect_fail "release 777 for v0.2.0 was made public before this run published it: deleting it" grstep taken
+c_other() {
+    if grstep other > "$wx/other.out" 2>&1; then cat "$wx/other.out"; return 1; fi
+    cat "$wx/other.out"
+    [ -f "$gr/gh/other_deleted" ] && [ -f "$gr/gh/deleted" ] && echo "both deleted"
+}
+t "github-release: another release published after the upload: it and the draft deleted" expect_ok "both deleted" c_other
+t "github-release: another release published after the upload: the message says why" \
+    expect_ok "release 777 for v0.2.0 is public and does not match the signed list: deleting it" c_other
+t "github-release: one 502 on the list after the draft: read again, the other release deleted" \
+    expect_ok "the other release is deleted" gr_other_deleted list502
 t "github-release re-run: published and matching" expect_ok "is published and matches the signed list" grrerun none
 t "github-release re-run: other files: stops, deletes nothing" expect_ok "the re-run stopped; nothing deleted" gr_rerun_stops changed
 t "github-release re-run: other files: says to check and delete by hand" \
@@ -1040,6 +1138,15 @@ mut() {
     rerun-delete) rsub "$wx/mut/.github/workflows/release.yml" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}                  gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
     rerun-plain) rsub "$wx/mut/.github/workflows/release.yml" "              check_release \"\$id\" || rc=\$?${nl}              if [ \"\$rc\" = 0 ]; then tag_on_commit || rc=\$?; fi${nl}" "              check_release \"\$id\"${nl}              tag_on_commit${nl}" ;;
     tag-json) rsub "$wx/mut/.github/workflows/release.yml" "if [ \"\$code\" = 200 ] && ! jq -e" "if false && ! jq -e" ;;
+    no-trap) rsub "$wx/mut/.github/workflows/release.yml" "          trap after_draft EXIT${nl}" "" ;;
+    keep-grabbed) rsub "$wx/mut/.github/workflows/release.yml" "published it: deleting it\"${nl}                gh api -X DELETE \"repos/\$R/releases/\$rid\"${nl}" "published it: deleting it\"${nl}" ;;
+    keep-own-draft) rsub "$wx/mut/.github/workflows/release.yml" "this run's draft \$rid\"${nl}                  gh api -X DELETE \"repos/\$R/releases/\$rid\"${nl}" "this run's draft \$rid\"${nl}" ;;
+    no-uploader) rsub "$wx/mut/.github/workflows/release.yml" '.uploader.login == "github-actions[bot]"] | all' '.uploader.login != null] | all' ;;
+    no-draft-check) rsub "$wx/mut/.github/workflows/release.yml" '= true ] || { echo "release $id for v$VERSION is no longer' '= true ] || true || { echo "release $id for v$VERSION is no longer' ;;
+    sweep-own-only) rsub "$wx/mut/.github/workflows/release.yml" " releases_for_tag | cut -d ' ' -f 1;" "" ;;
+    no-precheck-release) rsub "$wx/mut/.github/workflows/release.yml" "          done${nl}          check_release \"\$id\"${nl}" "          done${nl}" ;;
+    list-once) rsub "$wx/mut/.github/workflows/release.yml" "            for i in 1 2 3; do${nl}              if gh api --paginate" "            for i in 1; do${nl}              if gh api --paginate" ;;
+    trap-kept) rsub "$wx/mut/.github/workflows/release.yml" "tag_on_commit || rc=\$?; fi${nl}          trap - EXIT${nl}" "tag_on_commit || rc=\$?; fi${nl}" ;;
     comment-compare) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" "          # sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" ;;
     comment-pins) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" "          # sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" ;;
     autoload) rsub "$wx/mut/ops/signer/run.ps1" "\$PSModuleAutoLoadingPreference = 'None'${nl}" "" ;;
@@ -1076,6 +1183,15 @@ t "caught: a published release GitHub could not be read for is deleted" expect_f
 t "caught: a re-run deletes a published release that differs" expect_fail "or deletes a published release" mut rerun-delete tag-and-release
 t "caught: a re-run does not tell why it stops" expect_fail "a re-run does not tell a release that differs" mut rerun-plain tag-and-release
 t "caught: a tag answer that is not a ref counts as an answer" expect_fail "a 200 answer is a ref with an object" mut tag-json tag-and-release
+t "caught: no clean-up when the step stops after the draft was made" expect_fail "a stop after the draft was made does not delete" mut no-trap tag-and-release
+t "caught: a release someone else published before this run is kept" expect_fail "a stop after the draft was made does not delete" mut keep-grabbed tag-and-release
+t "caught: this run's draft is kept when it stops" expect_fail "a stop after the draft was made does not delete" mut keep-own-draft tag-and-release
+t "caught: files uploaded by someone else are accepted" expect_fail "does not check that github-actions[bot] uploaded" mut no-uploader tag-and-release
+t "caught: no check that the release is still a draft before publishing" expect_fail "still a draft right before publishing" mut no-draft-check tag-and-release
+t "caught: the clean-up reads only this run's release" expect_fail "a stop after the draft was made does not delete" mut sweep-own-only tag-and-release
+t "caught: the uploaded files are not checked before publishing" expect_fail "does not check the uploaded files before publishing" mut no-precheck-release tag-and-release
+t "caught: the list of releases is read once" expect_fail "releases_for_tag does not try three times" mut list-once tag-and-release
+t "caught: the clean-up trap still set when the check after publishing decides" expect_fail "does not end the after_draft trap first" mut trap-kept tag-and-release
 t "caught: publish's comparison is only commented out" expect_fail "the comparison step lacks" mut comment-compare publish-precheck
 t "caught: the pinned keys are passed only in a comment" expect_fail "does not pass the pinned keys" mut comment-pins release-keys
 t "caught: run.ps1 runs a cmdlet before its help block" expect_fail "the first line is not the start of the comment-based help" mut before-help signer-lockdown

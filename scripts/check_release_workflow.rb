@@ -309,9 +309,54 @@ when 'tag-and-release'
     die("the tag step lacks #{x}") unless t.include?(x)
   end
   r = code_lines(step('github-release', 'Create, check and publish the GitHub release')['run'])
-  ['--verify-tag --draft', '-F draft=false', 'check_release "$id"', 'tag_on_commit'].each do |x|
+  [%q(gh api -X POST "repos/$R/releases" --input), '-F draft=false', 'check_release "$id"', 'tag_on_commit'].each do |x|
     die("the release step lacks #{x}") unless r.include?(x)
   end
+  # Every file must have been uploaded by github-actions[bot].
+  c0 = r.index('check_release() {')
+  c1 = r.index('tag_on_commit() {')
+  unless c0 && c1 && c0 < c1 &&
+         r[c0...c1].include?(%q(if ! jq -e '[.assets[] | .uploader.login == "github-actions[bot]"] | all' "$w/rel.json"))
+    die('check_release does not check that github-actions[bot] uploaded every file')
+  end
+  # Once the draft exists, every stop goes through after_draft, an EXIT
+  # trap set before the draft is made: it deletes this run's draft, a public
+  # release this run had not asked to publish yet, and a public one that
+  # fails check_release; it keeps one GitHub cannot be read for.
+  f0 = r.index('after_draft() {')
+  f1 = r.index('trap after_draft EXIT')
+  mk = r.index(%q(gh api -X POST "repos/$R/releases"))
+  fn = f0 && f1 && f0 < f1 ? r[f0...f1] : ''
+  rdel = %q(gh api -X DELETE "repos/$R/releases/$rid")
+  own = /if \[ "\$rid" = "\$id" \]; then\n(.*?)\n\s*fi/m.match(fn)
+  sw = /if \[ "\$sent" = no \]; then\n(.*?)\n\s*continue\n\s*fi/m.match(fn)
+  cm = /check_release "\$rid" \|\| crc=\$\?\n\s*case "\$crc" in\n\s*0\)[^\n]*\n\s*1\)\n(.*?)\n\s*;;\n\s*\*\)([^\n]*)\n\s*esac/m.match(fn)
+  # It reads this run's id and every release GitHub lists for the tag
+  # (another id published first, or a draft whose id never came back).
+  unless mk && f1 && f1 < mk && fn.include?('trap - EXIT') && fn.include?('exit "$rc"') &&
+         fn.include?(%q({ [ -z "$id" ] || echo "$id"; releases_for_tag | cut -d ' ' -f 1; } | LC_ALL=C sort -u > "$w/again")) &&
+         fn.include?(%q(done 3< "$w/again")) &&
+         own && own[1].include?(rdel) && sw && sw[1].include?(rdel) && cm && cm[1].include?(rdel) && !cm[2].include?('DELETE')
+    die('a stop after the draft was made does not delete the draft and a wrong public release, or deletes one it could not read')
+  end
+  # After the upload and before the request to publish: the files are
+  # checked, then the release is still a draft.
+  up = r.index('--data-binary "@$r/$f"')
+  pc = up && r.index(/^\s*check_release "\$id"$/, up)
+  g = r.index(%q(gh_get "repos/$R/releases/$id" "$w/now.json"))
+  d = r.index(%q([ "$(jq -r '.draft' "$w/now.json")" = true ] || {))
+  p = r.index('-F draft=false')
+  unless up && pc && p && mk < up && up < pc && pc < p
+    die('the release step does not check the uploaded files before publishing them')
+  end
+  unless g && d && pc < g && g < d && d < p && r =~ /\n\s*sent=yes\n\s*gh api -X PATCH "repos\/\$R\/releases\/\$id" -F draft=false/
+    die('the release step does not check that the release is still a draft right before publishing it')
+  end
+  # The list of releases for the tag is read with retries, as gh_get reads.
+  l0 = r.index('releases_for_tag() {')
+  l1 = r.index('gh_get() {')
+  lf = l0 && l1 && l0 < l1 ? r[l0...l1] : ''
+  die('releases_for_tag does not try three times') unless lf.include?('for i in 1 2 3; do') && lf.include?('return 0') && lf.include?('return 1')
   # Once published: deleted only when GitHub answered and it differs
   # (status 1); kept when GitHub could not be read (any other status).
   after = r[r.index('-F draft=false')..-1]
@@ -320,6 +365,8 @@ when 'tag-and-release'
   unless m && m[1].include?(del) && m[1].include?('exit 1') && !m[2].include?('DELETE') && m[2].include?('exit 1')
     die('the release step does not delete a published release that fails the check, or deletes one it could not read')
   end
+  die('the check after publishing does not end the after_draft trap first') unless
+    after =~ /tag_on_commit \|\| rc=\$\?; fi\n\s*trap - EXIT\n\s*case "\$rc" in/
   # A re-run that finds the release published checks it and says which
   # way it failed, and never deletes it.
   r0 = r.index('if [ "$draft" = false ]; then')
@@ -334,7 +381,7 @@ when 'tag-and-release'
     r.include?(%q[if [ "$code" = 200 ] && ! jq -e '(.ref | type) == "string" and (.object | type) == "object"' "$w/tag.json"])
   g = step('gate', 'No tag v<version>, or only one on the candidate commit')['run']
   die('gate does not read the tag with ci_gate.sh tag') unless g.include?(%("#{TRUSTED}/ci_gate.sh" tag))
-  ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes, and deletes a published release that fails the check')
+  ok('gate checks the tag; github-release makes or reuses it, then drafts, checks and publishes, and deletes a published release that fails the check or that someone else published')
 
 when 'ci-query'
   r = step('gate', 'ci passed on this commit for a push to main, in the run the signed list names')['run']
@@ -474,7 +521,7 @@ when 'signer-pins'
 
 when 'install-command'
   # The one-time setup command sits in a comment of release-candidate.yml
-  # (changing it takes the Workflows permission), RELEASING.md quotes it
+  # (a change to it needs the maintainer's Code Owner approval), RELEASING.md quotes it
   # word for word, and it runs install_signer.ps1 only after comparing its
   # SHA-256 with the pin for ops/signer/install_signer.ps1.
   rc_text = File.read(File.join($wfdir, 'release-candidate.yml'))

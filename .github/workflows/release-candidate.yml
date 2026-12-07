@@ -29,9 +29,9 @@ env:
   # SHA-256 of the signer scripts. No step here uses them: ops/signer/run.ps1
   # on the maintainer's Windows machine reads these lines from main and
   # installs a signer script from main only if its hash is listed here.
-  # Changing a signer script means changing these lines too, which takes the
-  # Workflows permission; scripts/test_release_scripts.sh checks that they
-  # match.
+  # Changing a signer script means changing these lines too, a change under
+  # .github/ that reaches main only after the maintainer approves it as Code
+  # Owner; scripts/test_release_scripts.sh checks that they match.
   #
   # One-time setup on the maintainer's Windows account (RELEASING.md, "The
   # signing scripts"): run the line below, without its leading "#", in
