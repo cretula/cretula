@@ -4,40 +4,29 @@ Signs one cretula release manifest (release-v<version>.txt) with the release
 key on the inserted hardware token.
 
 .DESCRIPTION
-Runs in the signing account, started by bin\run.ps1 after the reviewed hash
-check. This file is ASCII only; every sentence the owner reads comes from
+Runs in the maintainer's everyday Windows account, started by
+bin\run.ps1 (desktop icon "Sign cretula release") after the hash check.
+This file is ASCII only; every sentence the owner reads comes from
 messages.zh-TW.txt next to it.
 
 Real mode:
-  0. Looks at the other Windows sessions (quser.exe, also the ones only
-     switched away from). It stops if one belongs to a member of the local
-     Administrators group (S-1-5-32-544), or if it cannot tell (quser or
-     the group cannot be read, a user name does not resolve); without
-     quser it stops for any other session, as before. A session of a
-     standard user, such as the AI account `pc` once it is one, may stay
-     open; the screen names it. Programs in that session keep running
-     while the owner signs: they cannot see this session's screen or
-     keyboard, but they may try the card reader, guess PINs and use up
-     the token's tries (which can lock it); whether the token's software
-     lets them use a login made here has not been tried with the token. An
-     elevated program in that session, started with an administrator's
-     password, is not seen. It stops if SafeNet Authentication Client's
-     "single logon" (a PIN reused by other programs) is set to anything but
-     0 under HKLM or HKCU, policies included (read only; off by default).
-     It also stops if a token is already inserted (it goes in only when
-     step 4 asks).
+  0. Stops if SafeNet Authentication Client's "single logon" (a PIN reused
+     by other programs) is set to anything but 0 under HKLM or HKCU,
+     policies included (read only; off by default). It also stops if a
+     token is already inserted (it goes in only when step 4 asks).
   1. Reads the release keys from bin\release-key.conf (next to this file):
      plain data, parsed line by line as key=value with a fixed set of keys,
      never run. Its SHA-256 is in bin\reviewed.sha256 like the scripts, and
      run.ps1 prints its content and hash before every run.
-  2. Takes exactly one release-v<version>.txt from C:\cretula-sign\inbox\.
+  2. Takes exactly one release-v<version>.txt from
+     %USERPROFILE%\cretula-sign\inbox\.
      Everything in inbox is untrusted: the size is checked before reading,
      the bytes are read once and checked against the strict manifest format
      (VERIFYING.md, "What is signed"; scripts/release_manifest.sh). Anything
      else stops the script.
   3. Shows the version, commit, ci run, every artifact with its hash and
-     the number of files. The list came from the AI account, so it is
-     checked against GitHub, not against this screen. The script asks
+     the number of files. The list was put there by the AI assistant, so
+     it is checked against GitHub, not against this screen. The script asks
      api.github.com (anonymous GET requests only) whether
        - the commit is on main of cretula/cretula (compare
          heads/main...<commit> says identical or behind; a tag called main
@@ -65,8 +54,11 @@ Real mode:
      the one inserted token by its serial number and picks that
      token's release key from release-key.conf. No parameter chooses a key;
      the owner keys never appear here (they are used only by rotate.ps1).
-  5. Builds the SSHSIG signed data for namespace cretula-release and signs
-     it with `pkcs11-tool --login --sign --mechanism SHA512-RSA-PKCS`: one
+  5. Builds the SSHSIG signed data for namespace cretula-release, writes it
+     to signed-data.bin in a new folder under %TEMP% and keeps that file
+     open read only (other programs may read it, not write, rename or
+     delete it) until step 6 is done, and signs it with
+     `pkcs11-tool --login --sign --mechanism SHA512-RSA-PKCS`: one
      PIN entry, one signature. pkcs11-tool keeps the console for itself (no
      output is redirected, so its PIN prompt shows at once whichever stream
      it uses). The key is never loaded into ssh-agent. A failed login (wrong
@@ -76,33 +68,51 @@ Real mode:
   6. Wraps the signature in the SSHSIG armor with the pinned public key and
      checks it twice against that pinned key in namespace cretula-release:
      RSA PKCS#1 v1.5 SHA-512 in .NET, and `ssh-keygen -Y verify`. If it was
-     not made by the pinned release key, the output is deleted and the
-     script stops.
-  7. Writes the exact signed bytes and the .sig to C:\cretula-sign\outbox\
-     as new files (never over an existing one).
+     not made by the pinned release key over these bytes, or pkcs11-tool
+     fails after the PIN, nothing is written to the outbox and the script
+     stops: it reads signed-data.bin again and says whether it was swapped,
+     and the screen says to treat it as one signature over unknown content
+     (RELEASING.md, "If the signing screen shows a failure it cannot
+     explain").
+  7. Writes the exact signed bytes and the .sig to
+     %USERPROFILE%\cretula-sign\outbox\ as new files (never over an
+     existing one), and tells the owner to pull the token out.
+
+Before step 0 it locks down how commands are found, as run.ps1 does (no
+module loads on its own, PSModulePath is $PSHOME\Modules, every cmdlet used
+is checked with Get-Command), so a module left in a folder of PSModulePath
+is never loaded.
 
 Pinning the release key guards against mistakes, not against an edited
-script or key file. What protects the signing is the separate account that
-runs no AI, the folder permissions, and the hashes in bin\reviewed.sha256
-that run.ps1 checks before every run. run.ps1 takes this file from main
-(ops/signer in cretula/cretula), so whoever can change main can change it.
+script or key file. AI assistants run in the same Windows account, and
+nothing on this machine keeps a program there from changing these files,
+reading the screen and keyboard, changing this process while it runs, or
+using the token while it is inserted; such a program can make every line
+of this screen look as it should while the token signs something else.
+What limits that: the token goes in only when step 4 asks and comes out
+right after; the release workflow accepts only a list for a commit on main
+whose ci passed and whose rebuild gives the same hashes. run.ps1 takes this
+file from main (ops/signer in cretula/cretula) only when its SHA-256 is
+pinned in a workflow file, so whoever can change workflow files on main
+can change it.
 
 -Rehearsal: the same steps with a throwaway Ed25519 key made in %TEMP% and
 the built-in `ssh-keygen -Y sign`; the token is never touched. The manifest
-is the one in -RehearsalInbox (or C:\cretula-sign\inbox\) when there is one,
+is the one in -RehearsalInbox (or the inbox above) when there is one,
 otherwise a built-in sample. A list from the inbox is checked against GitHub
 and the result is shown; nothing stops on it. With no GitHub page to read, a
 rehearsal then shows the 8 + 8 characters to type; ended input (no console)
 skips that question.
-A rehearsal only reports what the session check would do; it never looks
-for a token. -RehearsalWrongSigner signs with a second
+A rehearsal only reports what the single logon check would do; it never
+looks for a token. -RehearsalWrongSigner signs with a second
 throwaway key to show that the pinned-key check stops the script. A
 rehearsal also reports whether bin\release-key.conf is present and well
 formed, without needing it.
 
 Exit codes: 0 signed and checked; 2 manifest refused (its format, GitHub,
 or the 8 + 8 characters); 3 signature not made
-by the pinned key; 1 anything else (cancelled, token, PIN, tools, setup).
+by the pinned key over this list, or signed-data.bin swapped while the
+token signed; 1 anything else (cancelled, token, PIN, tools, setup).
 #>
 
 [CmdletBinding()]
@@ -115,7 +125,34 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$SignRoot = 'C:\cretula-sign'
+# As in run.ps1: no module loads on its own, PSModulePath is only
+# $PSHOME\Modules, the two modules used are imported from there by full
+# path, and every command used below must be the cmdlet of the module named
+# for it. A module that a program in this account put into a folder of
+# PSModulePath is then never loaded; other ways for such a program to change
+# this process or the screen remain (RELEASING.md, step 4).
+$PSModuleAutoLoadingPreference = 'None'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+foreach ($lockModule in @('Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management')) {
+    Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules', $lockModule, $lockModule + '.psd1'))
+}
+$UsedCmdlets = @{
+    'Microsoft.PowerShell.Core' = @('ForEach-Object', 'Set-StrictMode', 'Where-Object')
+    'Microsoft.PowerShell.Utility' = @('Invoke-RestMethod', 'New-Object', 'Write-Host')
+    'Microsoft.PowerShell.Management' = @('Get-ChildItem', 'Get-Item', 'Get-ItemProperty', 'Join-Path', 'New-Item', 'Remove-Item', 'Test-Path')
+}
+foreach ($lockModule in @($UsedCmdlets.Keys)) {
+    foreach ($lockName in $UsedCmdlets[$lockModule]) {
+        $lockCmd = @(Microsoft.PowerShell.Core\Get-Command -Name $lockName -All -ErrorAction SilentlyContinue)
+        if ($lockCmd.Count -ne 1 -or $lockCmd[0].CommandType -ne [Management.Automation.CommandTypes]::Cmdlet -or $lockCmd[0].ModuleName -cne $lockModule -or
+            ($lockModule -cne 'Microsoft.PowerShell.Core' -and $lockCmd[0].Module.ModuleBase -ne $PSHOME)) {
+            [Console]::WriteLine('STOP: ' + $lockName + ' is not the cmdlet of ' + $lockModule + ' in ' + $PSHOME + '. Nothing was signed. Pull the hardware token out. Do not hand this failure to the GM or another AI; find out yourself what happened (RELEASING.md, "If the signing screen shows a failure it cannot explain").')
+            exit 1
+        }
+    }
+}
+
+$SignRoot = Join-Path $env:USERPROFILE 'cretula-sign'
 $Namespace = 'cretula-release'
 $Header = 'cretula release manifest v1'
 $Pkcs11Tool = 'C:\Program Files\OpenSC Project\OpenSC\tools\pkcs11-tool.exe'
@@ -129,8 +166,8 @@ $StatusContext = 'cretula/release-list'
 $ActionsBotLogin = 'github-actions[bot]'
 $ActionsBotId = 41898282
 
-# bin\release-key.conf: the release key of each token, written by the owner
-# in the signing account. ASCII, one key=value per line, blank lines and
+# bin\release-key.conf: the release key of each token, written once at
+# setup. ASCII, one key=value per line, blank lines and
 # lines starting with # skipped. key1 is required, key2 optional:
 #   key1.serial=<serial number as `pkcs11-tool -L` prints it>
 #   key1.id=<object ID of the release key, lowercase hex, as `pkcs11-tool -O` prints it>
@@ -337,6 +374,43 @@ function Assert-PlainFolder([string]$path) {
 function Write-NewFile([string]$path, [byte[]]$bytes) {
     $fs = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+}
+
+# Writes a new file and opens it again read only, sharing it for reading
+# only: while the returned stream is open, other programs can read the
+# file but not write, rename or delete it. Returns $null when the file no
+# longer holds $bytes once it is open (changed in between).
+function Lock-NewFile([string]$path, [byte[]]$bytes) {
+    Write-NewFile $path $bytes
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $buf = New-Object byte[] ($bytes.Length + 1)
+    $total = 0
+    while ($total -lt $buf.Length) {
+        $got = $fs.Read($buf, $total, $buf.Length - $total)
+        if ($got -le 0) { break }
+        $total += $got
+    }
+    if ($total -ne $bytes.Length -or -not (Test-BytesEqual ([byte[]]$buf[0..($total - 1)]) $bytes)) {
+        $fs.Dispose()
+        return $null
+    }
+    return $fs
+}
+
+# Stops after the token may have signed, for a failure this script cannot
+# explain. signed-data.bin is read again: if it no longer holds the bytes
+# this script wrote, it was swapped and the token signed something else
+# (data_changed); otherwise the screen shows $key. Either way the
+# maintainer treats it as one signature over unknown content (RELEASING.md,
+# "If the signing screen shows a failure it cannot explain").
+function Stop-SignedUnknown([string]$path, [byte[]]$tbs, [int]$code, [string]$key, [string]$extra) {
+    $now = $null
+    try { $now = [IO.File]::ReadAllBytes($path) } catch { $now = $null }
+    $want = Get-Hex (Get-Sha256 $tbs)
+    $have = 'unreadable'
+    if ($null -ne $now) { $have = Get-Hex (Get-Sha256 $now) }
+    if ($have -cne $want) { Stop-Signing 3 'data_changed' (' signed-data.bin SHA-256 ' + $have + ', written ' + $want + '; ' + $extra) }
+    Stop-Signing $code $key $extra
 }
 
 # ---------------------------------------------------------------- release keys
@@ -673,89 +747,6 @@ function Get-NoAnswerCode($r) {
 
 # ---------------------------------------------------------------- main
 
-# Ids of the other interactive Windows sessions: any process outside
-# session 0 (services) and outside this session. A user who only switched
-# away keeps a session; one who signed out does not.
-function Get-OtherSessions {
-    $mine = (Get-Process -Id $PID).SessionId
-    $ids = @(Get-Process | Where-Object { $_.SessionId -ne 0 -and $_.SessionId -ne $mine } |
-        ForEach-Object { $_.SessionId } | Sort-Object -Unique)
-    return , $ids
-}
-
-# The users of the other Windows sessions as quser.exe lists them (also
-# disconnected ones): @( @{ Id; User } ), or $null when quser cannot be run
-# or a line cannot be read.
-function Get-SessionUsers {
-    $mine = (Get-Process -Id $PID).SessionId
-    $exe = Join-Path $env:SystemRoot 'System32\quser.exe'
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
-    $r = Invoke-Tool $exe '' $null
-    if ($r.Code -ne 0) { return $null }
-    $lines = @($r.Out.Replace("`r", '').Split([char]10) | Where-Object { $_.Trim() -ne '' })
-    if ($lines.Count -lt 2) { return $null }
-    $users = @()
-    # The first line is the (translated) header. A line is
-    # [>]USER [SESSIONNAME] ID STATE ...; a disconnected session has no name.
-    for ($i = 1; $i -lt $lines.Count; $i++) {
-        $t = @($lines[$i].Trim().TrimStart('>').Split([char[]]@(' ', "`t"), [StringSplitOptions]::RemoveEmptyEntries))
-        $id = $null
-        foreach ($k in 1, 2) {
-            if ($t.Count -gt $k -and $t[$k] -cmatch '^[0-9]{1,9}$') { $id = [int]$t[$k]; break }
-        }
-        if ($null -eq $id) { return $null }
-        if ($id -ne $mine -and $id -ne 0) { $users += @{ Id = $id; User = $t[0] } }
-    }
-    return , $users
-}
-
-# SIDs of the members of the local Administrators group, or $null.
-function Get-AdminSids {
-    try {
-        return , @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
-    } catch {
-        return $null
-    }
-}
-
-# The SID of a local account name, or $null.
-function Get-AccountSid([string]$name) {
-    try {
-        return (New-Object Security.Principal.NTAccount $name).Translate([Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        return $null
-    }
-}
-
-# Whether the other Windows sessions keep signing from starting:
-# @{ Stop; Key; Why; Standard = user names allowed to stay }. A session of
-# a member of the local Administrators group stops it, and so does one
-# whose user cannot be told apart. A session of a standard user may stay.
-# Without quser, any other session stops it, as before.
-function Test-OtherSessions {
-    $res = @{ Stop = $false; Key = ''; Why = ''; Standard = @() }
-    $users = Get-SessionUsers
-    if ($null -eq $users) {
-        $others = Get-OtherSessions
-        if ($others.Count -gt 0) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'quser.exe gave no list; other sessions: ' + ($others -join ', ') }
-        return $res
-    }
-    if ($users.Count -eq 0) { return $res }
-    $admins = Get-AdminSids
-    if ($null -eq $admins) {
-        $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = 'the members of Administrators cannot be read'
-        return $res
-    }
-    foreach ($u in $users) {
-        $label = $u.User + ' (' + $u.Id + ')'
-        $sid = Get-AccountSid $u.User
-        if ($null -eq $sid) { $res.Stop = $true; $res.Key = 'session_unknown'; $res.Why = $label; return $res }
-        if ($admins -contains $sid) { $res.Stop = $true; $res.Key = 'session_admin'; $res.Why = $label; return $res }
-        $res.Standard += $u.User
-    }
-    return $res
-}
-
 # Where SafeNet Authentication Client keeps its "single logon" setting,
 # which lets other programs reuse a PIN entered once. Read only.
 $SingleLogonKeys = @(
@@ -778,10 +769,6 @@ function Get-SingleLogonOn {
         if ($v.Trim() -ne '0') { $on += ($k + '\SingleLogon=' + (Get-Printable $v)) }
     }
     return , $on
-}
-
-function Show-StandardSessions($s) {
-    foreach ($name in $s.Standard) { Write-Host ($name + (T 'session_standard')) -ForegroundColor Yellow }
 }
 
 function Show-Manifest($info) {
@@ -866,10 +853,6 @@ function New-WorkDir([string]$prefix) {
 function Invoke-Rehearsal {
     Say 'title_rehearsal'
     Say 'intro_rehearsal'
-    $sessions = Test-OtherSessions
-    if ($sessions.Stop) { Say ($sessions.Key + '_rehearsal') (' ' + $sessions.Why) }
-    elseif ($sessions.Standard.Count -gt 0) { Show-StandardSessions $sessions }
-    else { Say 'session_none_rehearsal' }
     $singleLogon = Get-SingleLogonOn
     if ($singleLogon.Count -gt 0) { Say 'single_logon_on_rehearsal' (' ' + ($singleLogon -join '; ')) } else { Say 'single_logon_off_rehearsal' }
     Assert-Tool $SshKeygen
@@ -926,7 +909,7 @@ function Invoke-Rehearsal {
     $why = Test-PinnedSignature $msgPath $sigPath $pinnedLine $work
     if ($null -ne $why) {
         Remove-Item -LiteralPath $sigPath -Force
-        Stop-Signing 3 'wrong_key' $why
+        Stop-Signing 3 'wrong_key_rehearsal' $why
     }
     Remove-Item -LiteralPath "$otherKey.pub" -Force
     Write-Host ''
@@ -937,9 +920,6 @@ function Invoke-Rehearsal {
 
 function Invoke-Real {
     Say 'title_real'
-    $sessions = Test-OtherSessions
-    if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
-    Show-StandardSessions $sessions
     $singleLogon = Get-SingleLogonOn
     if ($singleLogon.Count -gt 0) { Stop-Signing 1 'single_logon_on' (' ' + ($singleLogon -join '; ')) }
     $ReleaseKeys = Read-ReleaseKeys $ReleaseKeyConf
@@ -990,45 +970,53 @@ function Invoke-Real {
     $tbs = Get-SignedData $manifest.Bytes
     $tbsPath = Join-Path $work 'signed-data.bin'
     $rawPath = Join-Path $work 'signature.bin'
-    [IO.File]::WriteAllBytes($tbsPath, $tbs)
-
-    # One PIN entry, one signature. pkcs11-tool gets the console as it is:
-    # nothing is redirected, so its PIN prompt appears at once on whichever
-    # stream it writes, and the PIN never passes through this script.
-    Say 'pin_prompt_note'
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = $Pkcs11Tool
-    $psi.Arguments = '--module ' + (Quote $Pkcs11Module) + ' --login --sign --mechanism SHA512-RSA-PKCS --id ' + $key.ObjectId +
-        ' --input-file ' + (Quote $tbsPath) + ' --output-file ' + (Quote $rawPath)
-    $psi.UseShellExecute = $false
-    $p = [Diagnostics.Process]::Start($psi)
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0) {
-        # No retry. The token flags (no login) say whether a PIN was wrong.
-        $after = Invoke-Tool $Pkcs11Tool ('--module ' + (Quote $Pkcs11Module) + ' -L') $null
-        if ((Get-TokenFlags $after.Out) -match 'user PIN (count low|final try|locked)') { Stop-Signing 1 'pin_error' }
-        Stop-Signing 1 'sign_failed' ('pkcs11-tool exit ' + $p.ExitCode)
-    }
-    $sig = [IO.File]::ReadAllBytes($rawPath)
-    if ($sig.Length -ne 512) { Stop-Signing 1 'sign_failed' ('signature is ' + $sig.Length + ' bytes, expected 512') }
-
-    # Made by the pinned release key? First the RSA check itself.
-    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+    # signed-data.bin stays open here, read only, until the signature is
+    # checked: other programs (pkcs11-tool) may read it, none may write,
+    # rename or delete it.
+    $tbsLock = Lock-NewFile $tbsPath $tbs
+    if ($null -eq $tbsLock) { Stop-Signing 1 'data_changed_before' }
     try {
-        $params = New-Object Security.Cryptography.RSAParameters
-        $params.Modulus = $modulus
-        $params.Exponent = [byte[]](1, 0, 1)
-        $rsa.ImportParameters($params)
-        $ok = $rsa.VerifyData($tbs, 'SHA512', $sig)
-    } finally { $rsa.Dispose() }
-    if (-not $ok) { Stop-Signing 3 'wrong_key' 'RSA check against the pinned release key failed' }
+        # One PIN entry, one signature. pkcs11-tool gets the console as it
+        # is: nothing is redirected, so its PIN prompt appears at once on
+        # whichever stream it writes, and the PIN never passes through this
+        # script.
+        Say 'pin_prompt_note'
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $Pkcs11Tool
+        $psi.Arguments = '--module ' + (Quote $Pkcs11Module) + ' --login --sign --mechanism SHA512-RSA-PKCS --id ' + $key.ObjectId +
+            ' --input-file ' + (Quote $tbsPath) + ' --output-file ' + (Quote $rawPath)
+        $psi.UseShellExecute = $false
+        $p = [Diagnostics.Process]::Start($psi)
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) {
+            # No retry. The token flags (no login) say whether a PIN was wrong.
+            $after = Invoke-Tool $Pkcs11Tool ('--module ' + (Quote $Pkcs11Module) + ' -L') $null
+            if ((Get-TokenFlags $after.Out) -match 'user PIN (count low|final try|locked)') { Stop-Signing 1 'pin_error' }
+            Stop-SignedUnknown $tbsPath $tbs 1 'sign_failed' ('pkcs11-tool exit ' + $p.ExitCode)
+        }
+        $sig = $null
+        try { $sig = [IO.File]::ReadAllBytes($rawPath) } catch { Stop-SignedUnknown $tbsPath $tbs 1 'sign_failed' 'no signature file' }
+        if ($sig.Length -ne 512) { Stop-SignedUnknown $tbsPath $tbs 1 'sign_failed' ('signature is ' + $sig.Length + ' bytes, expected 512') }
+
+        # Made by the pinned release key, over these bytes? First the RSA
+        # check itself.
+        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+        try {
+            $params = New-Object Security.Cryptography.RSAParameters
+            $params.Modulus = $modulus
+            $params.Exponent = [byte[]](1, 0, 1)
+            $rsa.ImportParameters($params)
+            $ok = $rsa.VerifyData($tbs, 'SHA512', $sig)
+        } finally { $rsa.Dispose() }
+        if (-not $ok) { Stop-SignedUnknown $tbsPath $tbs 3 'wrong_key' 'RSA check against the pinned release key failed' }
+    } finally { $tbsLock.Dispose() }
 
     $msgPath = Join-Path $work $manifest.Name
     $sigPath = "$msgPath.sig"
     [IO.File]::WriteAllBytes($msgPath, $manifest.Bytes)
     [IO.File]::WriteAllText($sigPath, (Get-RsaArmor $keyBlob $sig), $Ascii)
     $why = Test-PinnedSignature $msgPath $sigPath $key.PublicKey $work
-    if ($null -ne $why) { Stop-Signing 3 'wrong_key' $why }
+    if ($null -ne $why) { Stop-SignedUnknown $tbsPath $tbs 3 'wrong_key' $why }
 
     Assert-PlainFolder $outbox
     $written = @()

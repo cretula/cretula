@@ -1,19 +1,21 @@
 <#
 .SYNOPSIS
-One-time setup in the signing account: puts the signer scripts from main of
-cretula/cretula into C:\cretula-sign\bin\ and makes the desktop icon
-"Sign cretula release".
+One-time setup in the maintainer's everyday Windows account: makes the
+plain folders %USERPROFILE%\cretula-sign\ with bin, inbox and outbox, puts
+the signer scripts from main of cretula/cretula into bin and makes the
+desktop icon "Sign cretula release".
 
 .DESCRIPTION
-ASCII only. It is not copied in through the working account: in the signing
-account, the owner opens .github/workflows/release-candidate.yml on main in
-a browser at github.com, copies the one-line command in its comments into
-Windows PowerShell, and runs it. That command reads the commit main points
-at, downloads this file from that commit to %TEMP%, and runs it with
+ASCII only. It is started by the one-line command in the comments of
+.github/workflows/release-candidate.yml, run in Windows PowerShell in that
+account (the AI assistant may run it). That command reads the commit main
+points at, downloads this file from that commit to %TEMP%, and runs it with
 -Commit <that commit> only if its SHA-256 is the one pinned for
 ops/signer/install_signer.ps1 in SIGNER_SCRIPTS_SHA256 of the same commit.
 So the setup, like the later updates, rests on main and on the pins that
-only a change under .github/workflows/ can move.
+only a change under .github/workflows/ can move. Programs in the same
+account can change the installed files afterwards; the pins keep a change
+on main that does not touch .github/workflows/ from reaching bin.
 
 Anonymous GET requests to api.github.com only, with the same checks as the
 update in run.ps1: the commit main points at (it must still be -Commit);
@@ -29,10 +31,8 @@ still in bin (release-key.conf keeps the hash the owner recorded). A
 release-key.conf in bin with no line yet gets one for its current content.
 release-key.conf itself is never written here.
 
-Do this only after the branch with ops/signer is merged into main, the
-working account is a standard user, its old GitHub credentials are
-replaced, and a token with only the Contents permission was tried and
-could not merge a pull request that changes .github/workflows/
+release-key.conf (the release keys of the tokens, public data) is put into
+bin by hand; run the command again afterwards so that its hash is recorded
 (RELEASING.md, "The signing scripts").
 
 The functions shared with run.ps1 are copies of the ones there
@@ -47,7 +47,7 @@ param([string]$Commit = '')
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$SignRoot = 'C:\cretula-sign'
+$SignRoot = Join-Path $env:USERPROFILE 'cretula-sign'
 $bin = Join-Path $SignRoot 'bin'
 $listName = 'reviewed.sha256'
 $confName = 'release-key.conf'
@@ -304,13 +304,25 @@ function Test-PlainFolder([string]$path) {
     return -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
 
+# Makes $root and its bin, inbox and outbox where they are missing. $null
+# when all four are plain folders afterwards, otherwise the first that is
+# not (a file, a link or a junction by that name is left alone).
+function Initialize-SignFolders([string]$root) {
+    foreach ($d in @($root, (Join-Path $root 'bin'), (Join-Path $root 'inbox'), (Join-Path $root 'outbox'))) {
+        if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d) }
+        if (-not (Test-PlainFolder $d)) { return $d }
+    }
+    return $null
+}
+
 $code = 1
 try {
     Write-Host ''
     Write-Host '  Installing the cretula signer scripts from GitHub main (read only, no sign-in) ...'
     Write-Host ''
-    if (-not (Test-PlainFolder $SignRoot) -or -not (Test-PlainFolder $bin)) {
-        Write-Host ('  STOPPED: ' + $bin + ' is missing or is not a plain folder. Nothing was installed.') -ForegroundColor Red
+    $badFolder = Initialize-SignFolders $SignRoot
+    if ($null -ne $badFolder) {
+        Write-Host ('  STOPPED: ' + $badFolder + ' is not a plain folder. Nothing was installed.') -ForegroundColor Red
     } else {
         $r = Install-Signer $bin $Commit
         if ($r.Result -ne 'installed') {
@@ -320,8 +332,12 @@ try {
             Write-Host ('  Installed from main ' + $r.Commit + '.') -ForegroundColor Green
             Write-Host '  Desktop icon: "Sign cretula release".' -ForegroundColor Green
             if ($r.ConfAdded) { Write-Host '  release-key.conf had no recorded hash; its current hash was recorded.' -ForegroundColor Yellow }
+            if (-not (Test-Path -LiteralPath (Join-Path $bin $confName) -PathType Leaf)) {
+                Write-Host ('  ' + $bin + ' has no release-key.conf yet: put it there and run this command again before the first real signing.') -ForegroundColor Yellow
+            }
+            Write-Host ('  Lists to sign go into ' + (Join-Path $SignRoot 'inbox') + ', signatures come out in ' + (Join-Path $SignRoot 'outbox') + '.')
             Write-Host ''
-            Write-Host '  Done. Sign out of this account.'
+            Write-Host '  Done.'
             $code = 0
         }
     }

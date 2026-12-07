@@ -19,7 +19,10 @@
 # commit and toolchain, so its hash is listed as well.
 #
 #   release_manifest.sh build <.crate> <commit> <ci-run> [artifact...]
-#       Prints the manifest for a .crate built from <commit>.
+#       Prints the manifest for a .crate built from <commit>. Refuses a
+#       .crate whose Cargo.toml names any dependency or whose Cargo.lock
+#       lists any package but its own: `cargo publish` packs the commit
+#       again, and a dependency could resolve to another version by then.
 #   release_manifest.sh check <manifest> [<version> <commit>]
 #       Checks the format, and the version and commit when given.
 #   release_manifest.sh compare <expected> <actual>
@@ -62,6 +65,99 @@ sha256() {
 
 is() { printf '%s\n' "$2" | grep -Eq "$1"; }
 
+# no_dependencies <unpacked dir> <.crate name> <package name> <version>:
+# a release takes nothing from a registry. `cargo publish` packs the commit
+# again, and a dependency could resolve to another version then; so a
+# Cargo.toml that names any dependency table or key, and a Cargo.lock that
+# lists anything but the package itself, are refused. Only table names and
+# keys count: a string value (a description that says "dependencies.") is
+# not read, and a quoted key or table name with a backslash escape, which
+# could spell "dependencies" another way, is refused.
+no_dependencies() {
+    LC_ALL=C awk -v q="'" '
+# mlend(s, i, c): where the multi-line string quoted with c c c that goes
+# on at s[i] ends: the index just past its closing quotes, or 0 when it
+# runs on past this line. In a basic one (c is ") a backslash escapes the
+# next character; a run of three to five quotes closes it, the first one
+# or two being part of the string.
+function mlend(s, i, c,   n) {
+    while (i <= length(s)) {
+        if (c == "\"" && substr(s, i, 1) == "\\") { i += 2; continue }
+        if (substr(s, i, 1) == c) {
+            n = 0
+            while (substr(s, i + n, 1) == c) n++
+            if (n >= 3) return i + n
+            i += n; continue
+        }
+        i++
+    }
+    return 0
+}
+# scan(line, header): the line with every string value replaced by "" and
+# every quoted key (every string in a table name) unquoted; a comment ends
+# it. Sets esc for a key with a backslash. ml holds the quote character of
+# a multi-line string that runs on past this line.
+function scan(s, header,   out, i, c, j, k, str, rest) {
+    out = ""
+    if (ml != "") {
+        j = mlend(s, 1, ml)
+        if (!j) return ""
+        s = substr(s, j); ml = ""; out = "\"\""
+    }
+    i = 1
+    while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (c == "#") break
+        if (c == "\"" || c == q) {
+            if (substr(s, i, 3) == c c c) {
+                j = mlend(s, i + 3, c)
+                if (!j) { ml = c; return out "\"\"" }
+                out = out "\"\""; i = j; continue
+            }
+            str = ""; j = i + 1
+            while (j <= length(s)) {
+                k = substr(s, j, 1)
+                if (c == "\"" && k == "\\") { str = str k substr(s, j + 1, 1); j += 2; continue }
+                if (k == c) break
+                str = str k; j++
+            }
+            rest = substr(s, j + 1); sub(/^[ \t]*/, "", rest)
+            if (header || rest ~ /^[=.]/) {
+                if (index(str, "\\")) esc = 1
+                out = out str
+            } else out = out "\"\""
+            i = j + 1; continue
+        }
+        out = out c; i++
+    }
+    return out
+}
+{ sub(/\r$/, "") }
+ml == "" && /^[[:space:]]*\[/ {
+    h = scan($0, 1); gsub(/[[:space:]]/, "", h)
+    if (esc) { print "escaped table name: " $0; exit 1 }
+    if (h ~ /(^|\.|\[)(dev[-_]|build[-_])?dependencies(\.|\]|$)/) { print; exit 1 }
+    next
+}
+{
+    t = scan($0, 0)
+    if (esc) { print "escaped key: " $0; exit 1 }
+    if (t ~ /(^|[^A-Za-z0-9_-])(dev[-_]|build[-_])?dependencies[[:space:]]*[=.]/) { print; exit 1 }
+}' "$1/Cargo.toml" > "$tmp/deps" ||
+        die "$2: Cargo.toml names a dependency: $(head -n 1 "$tmp/deps")"
+    [ -f "$1/Cargo.lock" ] || return 0
+    LC_ALL=C awk -v name="$3" -v version="$4" '
+{ sub(/\r$/, "") }
+/^#/ || /^$/ { next }
+!pkg && /^version = [0-9]+$/ { next }
+!pkg && $0 == "[[package]]" { pkg = 1; next }
+pkg && !n && $0 == "name = \"" name "\"" { n = 1; next }
+pkg && !v && $0 == "version = \"" version "\"" { v = 1; next }
+{ print; bad = 1; exit 1 }
+END { if (!bad && !(pkg && n && v)) { print "(no [[package]] " name " " version ")"; exit 1 } }' "$1/Cargo.lock" > "$tmp/deps" ||
+        die "$2: Cargo.lock lists more than $3 $4: $(head -n 1 "$tmp/deps")"
+}
+
 build() {
     crate=$1 commit=$2 run=$3
     shift 3
@@ -84,6 +180,7 @@ build() {
     vcs=$(sed -n 's/^ *"sha1": *"\([0-9a-f]*\)",*$/\1/p' "$d/.cargo_vcs_info.json")
     [ "$vcs" = "$commit" ] || die "$base was packaged from commit ${vcs:-?}, not $commit"
     ! grep -q '"dirty"' "$d/.cargo_vcs_info.json" || die "$base was packaged from a checkout with uncommitted changes"
+    no_dependencies "$d" "$base" "$name" "$version"
     (cd "$d" && find . -type f) | sed 's|^\./||' | LC_ALL=C sort > "$tmp/files"
     bad=$(LC_ALL=C grep -Ev '^[A-Za-z0-9._+-][A-Za-z0-9._+/-]*$' "$tmp/files" | head -n 1) || true
     [ -z "$bad" ] || die "$base: path not allowed in a manifest: $bad"

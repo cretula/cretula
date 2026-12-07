@@ -5,8 +5,11 @@
 # Runs the release scripts against tests/release_fixtures:
 #   ci_gate         recorded GitHub API answers (ci runs, jobs, tags)
 #   verify_signed   signatures made here with throwaway Ed25519 keys,
-#                   including first use against pinned fingerprints
-#   previous        picking the previous release from a crates.io index
+#                   checked against pinned fingerprints for every release,
+#                   and changes of keys (Mythos trial F1, atk-4)
+#   previous        picking the newest signed release from a crates.io
+#                   index, and refusing a version below a higher one of its
+#                   major.minor (Mythos trial F2)
 #   sbom            which SBOM a release attaches, made by the scripts
 #                   next to release_manifest.sh, never by the checkout's
 #   recompute       a small package committed to a throwaway git repository,
@@ -16,7 +19,8 @@
 #                   recomputed
 #   manifest-check  release_manifest.sh check on lists that are off by one
 #                   space or a TAB or out of bytewise order (digit-only paths
-#                   included), and compare on hashes that are the same number
+#                   included), compare on hashes that are the same number,
+#                   and build on .crate files that take a dependency (atk-5)
 #   release.yml     its parsed shape (scripts/check_release_workflow.rb):
 #                   trigger, inputs, jobs, permissions of every workflow,
 #                   action pins, script pins, cargo only with --no-verify
@@ -24,15 +28,18 @@
 #                   failure or is skipped, no unpinned script; gate's first
 #                   step, the guard, and the steps that stop the release
 #                   (candidate on main, the signed list's ci run, the list
-#                   hash, the script pins) run with chosen inputs in
-#                   throwaway trees and repositories
+#                   hash, the script pins, publish's comparison before
+#                   uploading) run with chosen inputs in throwaway trees and
+#                   repositories; every release checked against the pinned
+#                   keys; a published release that fails its check deleted
 #   release-candidate.yml  list-status writes commit statuses only, after
 #                   candidate (ci on a push to main), with no action or
 #                   checkout; no other job can write statuses; the signer
 #                   pins match ops/signer/ and no workflow runs those
-#                   scripts; its step run with a curl that only records,
-#                   and changed copies of the workflows that the checks
-#                   must refuse
+#                   scripts; run.ps1 and sign_release.ps1 load modules only
+#                   from $PSHOME\Modules; its step run with a curl that only
+#                   records, and changed copies of the workflows and signer
+#                   scripts that the checks must refuse
 # Needs git, cargo, tar, bash, ruby, sha256sum and ssh-keygen with -Y, and
 # must run in a git checkout. Exits non-zero if any case does not behave as
 # expected.
@@ -166,6 +173,8 @@ sign a cretula-release-signers "$k/manifest" "$k/manifest.sig_a_signers_ns"
 sign a cretula-release-signers "$k/signers_ab" "$k/signers_ab.sig_a"
 sign b cretula-release-signers "$k/signers_ab" "$k/signers_ab.sig_b"
 sed 's/^\(file: \)4a7c/\14a7d/' "$k/manifest" > "$k/manifest_changed"
+# vs <pins> <newest signed release's allowed_signers|first-use> <newest|older>
+#    <allowed_signers> <allowed_signers.sig|-> <manifest> <sig> <version> <commit>
 vs() { sh "$here/verify_signed.sh" verify "$@"; }
 fpr() { sh "$here/verify_signed.sh" fingerprints "$1"; }
 fpr "$k/signers_a" > "$k/pins_a"
@@ -174,54 +183,118 @@ fpr "$k/signers_ab" > "$k/pins_ab"
 printf 'release-a namespaces="cretula-release" %s\n' "$(cut -d ' ' -f 1,2 "$k/a.pub")" > "$k/signers_opt"
 
 c_good() {
-    expect_ok "same as in the previous release" \
-        vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit" &&
-    expect_ok "lists exactly the pinned release keys" \
-        vs "first-use:$k/pins_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+    expect_ok "same as in the newest signed release" \
+        vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit" &&
+    expect_ok "same as in the newest signed release" \
+        vs "$k/pins_a" "$k/signers_a" older "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit" &&
+    expect_ok "first use: no earlier signed release" \
+        vs "$k/pins_a" first-use newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
 }
 c_changed_unsigned() {
     expect_fail "there is no allowed_signers.sig" \
-        vs "$k/signers_a" "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit" &&
-    expect_fail "not signed with a key from the previous release" \
-        vs "$k/signers_a" "$k/signers_ab" "$k/signers_ab.sig_b" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+        vs "$k/pins_ab" "$k/signers_a" newest "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit" &&
+    expect_fail "not signed with a key from the newest signed release" \
+        vs "$k/pins_ab" "$k/signers_a" newest "$k/signers_ab" "$k/signers_ab.sig_b" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
 }
-t "correct (unchanged allowed_signers, and first use with the pinned keys)" c_good
-t "first use: one key more than pinned" \
+t "correct (unchanged allowed_signers, newest or older, and first use)" c_good
+t "pins: one key more than pinned (first use)" \
     expect_fail "does not list exactly the pinned release keys" \
-    vs "first-use:$k/pins_a" "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
-t "first use: one pinned key replaced" \
+    vs "$k/pins_a" first-use newest "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "pins: one key more than pinned (unchanged since the newest signed release)" \
     expect_fail "does not list exactly the pinned release keys" \
-    vs "first-use:$k/pins_a" "$k/signers_b" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
-t "first use: one pinned key missing" \
+    vs "$k/pins_a" "$k/signers_ab" newest "$k/signers_ab" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "pins: one pinned key replaced" \
     expect_fail "does not list exactly the pinned release keys" \
-    vs "first-use:$k/pins_ab" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
-t "first use: nothing pinned" \
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_b" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+t "pins: one pinned key missing" \
     expect_fail "does not list exactly the pinned release keys" \
-    vs "first-use:$k/pins_none" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
-t "first use without pinned fingerprints" \
-    expect_fail "first use needs the pinned fingerprints" \
-    vs - "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+    vs "$k/pins_ab" "$k/signers_ab" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "pins: nothing pinned" \
+    expect_fail "does not list exactly the pinned release keys" \
+    vs "$k/pins_none" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "pins: no pins file" \
+    expect_fail "no such file: $k/pins_gone" \
+    vs "$k/pins_gone" first-use newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
+t "order: neither newest nor older" \
+    expect_fail "not newest or older: -" \
+    vs "$k/pins_a" "$k/signers_a" - "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" "$commit"
 t "fingerprints: a key line with options is refused" \
     expect_fail 'not "<principal> <key type> <base64>"' fpr "$k/signers_opt"
 t "wrong namespace" \
     expect_fail "manifest signature rejected" \
-    vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a_signers_ns" "$version" "$commit"
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a_signers_ns" "$version" "$commit"
 t "manifest changed after signing" \
     expect_fail "manifest signature rejected" \
-    vs "$k/signers_a" "$k/signers_a" - "$k/manifest_changed" "$k/manifest.sig_a" "$version" "$commit"
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest_changed" "$k/manifest.sig_a" "$version" "$commit"
 t "commit does not match" \
     expect_fail "expected 1aa5050a3f804b5c99e379631a5ddbc667fb3943" \
-    vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" 1aa5050a3f804b5c99e379631a5ddbc667fb3943
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" "$version" 1aa5050a3f804b5c99e379631a5ddbc667fb3943
 t "version does not match" \
     expect_fail "version is 0.2.0, expected 0.2.1" \
-    vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" 0.2.1 "$commit"
-t "key not in the previous allowed_signers" \
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_a" 0.2.1 "$commit"
+t "key not in allowed_signers" \
     expect_fail "is not signed by a key in" \
-    vs "$k/signers_a" "$k/signers_a" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+    vs "$k/pins_a" "$k/signers_a" newest "$k/signers_a" - "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
 t "allowed_signers changed without an old-key signature (none; new key)" c_changed_unsigned
-t "allowed_signers changed and signed with the old key" \
-    expect_ok "changed and is signed with a key from the previous release" \
-    vs "$k/signers_a" "$k/signers_ab" "$k/signers_ab.sig_a" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+t "allowed_signers changed, pinned, and signed with the old key" \
+    expect_ok "changed and is signed with a key from the newest signed release" \
+    vs "$k/pins_ab" "$k/signers_a" newest "$k/signers_ab" "$k/signers_ab.sig_a" "$k/manifest" "$k/manifest.sig_b" "$version" "$commit"
+
+# Changing the keys (urgent ruling 4, A), with the keys of the Mythos trial
+# (F1) and atk-4: `removed` was listed in 0.2.0 and 0.3.0 and taken out in
+# 0.4.0, which lists only `kept`; release.yml pins `kept`. `attacker` was
+# never listed; `added` comes in with a proper change of keys.
+for who in removed kept attacker added; do
+    ssh-keygen -q -t ed25519 -N '' -C "$who" -f "$k/$who"
+done
+sl() { for who in "$@"; do printf 'release-%s %s\n' "$who" "$(cut -d ' ' -f 1,2 "$k/$who.pub")"; done; }
+sl removed kept > "$k/s_030"
+sl kept > "$k/s_040"
+sl attacker > "$k/s_attacker"
+sl kept attacker > "$k/s_atk4"
+sl kept added > "$k/s_rotated"
+fpr "$k/s_040" > "$k/p_040"
+fpr "$k/s_rotated" > "$k/p_rotated"
+hex() { printf '%064d' "$1"; }
+iline() { printf '{"name":"cretula","vers":"%s","deps":[],"cksum":"%s","features":{},"yanked":false}\n' "$1" "$(hex "$2")"; }
+{ iline 0.2.0 20; iline 0.3.0 30; iline 0.4.0 40; } > "$k/index"
+# mf <version>: a well-formed list for <version> at $commit.
+mf() {
+    printf 'cretula release manifest v1\nversion: %s\ncommit: %s\nci-run: 7\n' "$1" "$commit"
+    printf 'artifact: %s cretula-%s.crate\nartifact: %s sbom.md\nfile: %s Cargo.toml\n' "$(hex 1)" "$1" "$(hex 2)" "$(hex 3)"
+}
+for mv in 0.3.1 0.4.1 0.5.0; do mf "$mv" > "$k/m_$mv"; done
+sign removed cretula-release "$k/m_0.3.1" "$k/m_0.3.1.sig_removed"
+sign attacker cretula-release "$k/m_0.3.1" "$k/m_0.3.1.sig_attacker"
+sign removed cretula-release-signers "$k/s_attacker" "$k/s_attacker.sig_removed"
+sign attacker cretula-release "$k/m_0.4.1" "$k/m_0.4.1.sig_attacker"
+sign kept cretula-release-signers "$k/s_atk4" "$k/s_atk4.sig_kept"
+sign kept cretula-release-signers "$k/s_rotated" "$k/s_rotated.sig_kept"
+sign added cretula-release "$k/m_0.5.0" "$k/m_0.5.0.sig_added"
+sign added cretula-release "$k/m_0.3.1" "$k/m_0.3.1.sig_added"
+# rel <version> <pins> <allowed_signers> <.sig|-> <manifest sig>: as
+# verify-signed runs it, the newest signed release (0.4.0) from the index.
+rel() {
+    p=$(sh "$here/verify_signed.sh" previous "$1" "$k/index") || return 1
+    echo "previous $1: $p"
+    o=${p##* }
+    vs "$2" "$k/s_040" "$o" "$3" "$4" "$k/m_$1" "$5" "$1" "$commit"
+}
+t "F1a: the key removed in 0.4.0 signs 0.3.1 with 0.3.0's allowed_signers back" \
+    expect_fail "does not list exactly the pinned release keys" \
+    rel 0.3.1 "$k/p_040" "$k/s_030" - "$k/m_0.3.1.sig_removed"
+t "F1b: the removed key signs an allowed_signers with only a stranger's key for 0.3.1" \
+    expect_fail "does not list exactly the pinned release keys" \
+    rel 0.3.1 "$k/p_040" "$k/s_attacker" "$k/s_attacker.sig_removed" "$k/m_0.3.1.sig_attacker"
+t "atk-4: an allowed_signers that adds a key not pinned, signed by a pinned key" \
+    expect_fail "does not list exactly the pinned release keys" \
+    rel 0.4.1 "$k/p_040" "$k/s_atk4" "$k/s_atk4.sig_kept" "$k/m_0.4.1.sig_attacker"
+t "a change of keys: new allowed_signers, signed by a key of 0.4.0, pinned, in the newest version" \
+    expect_ok "changed and is signed with a key from the newest signed release" \
+    rel 0.5.0 "$k/p_rotated" "$k/s_rotated" "$k/s_rotated.sig_kept" "$k/m_0.5.0.sig_added"
+t "a change of keys in a version below 0.4.0 is refused, even pinned and signed" \
+    expect_fail "keys change only in the newest release" \
+    rel 0.3.1 "$k/p_rotated" "$k/s_rotated" "$k/s_rotated.sig_kept" "$k/m_0.3.1.sig_added"
 summary verify_signed
 
 # ---- release_manifest.sh check: fields separated by exactly one space
@@ -264,28 +337,147 @@ lst "$d1" README.md > "$tmp/ml_digits_1_again"
 mcmp() { sh "$here/release_manifest.sh" compare "$1" "$2"; }
 t "compare: identical lists with all-digit hashes match" expect_ok "manifest match 2/2" mcmp "$tmp/ml_digits_1" "$tmp/ml_digits_1_again"
 t "compare: all-digit hashes that differ only in the last digits" expect_fail "release_manifest: manifest mismatch (1 of 2 entries match)" mcmp "$tmp/ml_digits_1" "$tmp/ml_digits_2"
+
+# build refuses a .crate that takes anything from a registry (atk-5 A1):
+# cargo publish packs the commit again, and a dependency, even one under a
+# target no CI cell builds, could resolve to another version by then.
+fc=$tmp/fakecrate
+fcommit=0123456789abcdef0123456789abcdef01234567
+lock_self='# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "cretula"
+version = "9.9.9"
+'
+lock_dep='# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "atk5dep"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a46d4efdfddb016070ac70e6c31f65fbb053400d2bd414cd907aa62de733b574"
+
+[[package]]
+name = "cretula"
+version = "9.9.9"
+dependencies = [
+ "atk5dep",
+]
+'
+# crate <case> <Cargo.toml tail> <Cargo.lock|->: a .crate laid out as
+# `cargo package` writes it; then release_manifest.sh build on it.
+crate() {
+    rm -rf "$fc"
+    s=$fc/tree/cretula-9.9.9
+    mkdir -p "$s/src"
+    printf '[package]\nname = "cretula"\nversion = "9.9.9"\nedition = "2024"\ndescription = "Dependency-free: no dependencies at all"\nkeywords = ["no-dependencies"]\n%s' "$2" > "$s/Cargo.toml"
+    [ "$3" = - ] || printf '%s' "$3" > "$s/Cargo.lock"
+    : > "$s/src/lib.rs"
+    printf '{\n  "git": {\n    "sha1": "%s"\n  },\n  "path_in_vcs": ""\n}\n' "$fcommit" > "$s/.cargo_vcs_info.json"
+    COPYFILE_DISABLE=1 tar -czf "$fc/cretula-9.9.9.crate" -C "$fc/tree" cretula-9.9.9 || return 1
+    sh "$here/release_manifest.sh" build "$fc/cretula-9.9.9.crate" "$fcommit" 1 && echo "list built"
+}
+t "build: no dependency, Cargo.lock of the package alone" expect_ok "list built" crate self "" "$lock_self"
+t "build: no dependency and no Cargo.lock" expect_ok "list built" crate nolock "" -
+t "build: Cargo.lock from the registry (atk5dep 1.0.1)" expect_fail "Cargo.lock lists more than cretula 9.9.9" crate lockdep "" "$lock_dep"
+t "build: a Cargo.lock for another version of the package" expect_fail "Cargo.lock lists more than cretula 9.9.9" \
+    crate lockver "" "$(printf '%s' "$lock_self" | sed 's/9.9.9/9.9.8/')"
+t "build: a dependency under a target no CI cell builds" expect_fail "Cargo.toml names a dependency" \
+    crate target "
+[target.'cfg(target_os = \"haiku\")'.dependencies.atk5dep]
+version = \"1\"
+" "$lock_self"
+t "build: [dev-dependencies]" expect_fail "Cargo.toml names a dependency" crate dev "
+[dev-dependencies]
+atk5dep = \"1\"
+" "$lock_self"
+t "build: [build-dependencies] with a quoted table name" expect_fail "Cargo.toml names a dependency" crate build "
+[\"build-dependencies\"]
+atk5dep = \"1\"
+" "$lock_self"
+t "build: a dotted dependencies key" expect_fail "Cargo.toml names a dependency" crate dotted "
+dependencies.atk5dep = \"1\"
+" "$lock_self"
+t "build: dependencies inside an inline table" expect_fail "Cargo.toml names a dependency" crate inline "
+[target]
+x = { dependencies = { atk5dep = \"1\" } }
+" "$lock_self"
+t "build: a string value that says \"dependencies.\" and \"dependencies =\"" expect_ok "list built" crate prose "documentation = \"Storage engine with zero dependencies. Standard library only.\"
+homepage = 'dependencies = none'
+" "$lock_self"
+t "build: a multi-line string with a dependencies line in it" expect_ok "list built" crate multiline "readme-text = \"\"\"
+[dependencies]
+dependencies.atk5dep = \"1\"
+\"\"\"
+" "$lock_self"
+t "build: an escaped quote in a multi-line string does not end it" expect_ok "list built" crate ml-escape "readme-text = \"\"\"
+a\\\"\"\"
+dependencies = none
+\"\"\"
+" "$lock_self"
+t "build: a multi-line string that seems to end at an escaped quote hides no table" expect_fail "Cargo.toml names a dependency: [dependencies]" crate ml-escape-hide "readme-text = \"\"\"
+a\\\"\"\"
+\"\"\"
+[dependencies]
+atk5dep = \"1\"
+" -
+t "build: four and five quotes close a multi-line string" expect_fail "Cargo.toml names a dependency: [dependencies]" crate ml-quotes "readme-text = \"\"\"a\"\"\"\"
+other = '''b'''''
+[dependencies]
+atk5dep = \"1\"
+" -
+t "build: a table name spelled with an escape, no Cargo.lock" expect_fail "escaped table name" crate escaped-table "
+[\"\\u0064ependencies\"]
+atk5dep = \"1\"
+" -
+t "build: a key spelled with an escape" expect_fail "escaped key" crate escaped-key "
+\"\\u0064ependencies\".atk5dep = \"1\"
+" -
 summary manifest-check
 
 # ---- previous release from the crates.io index
 
 prev() { sh "$here/verify_signed.sh" previous "$2" "$1"; }
+# prev8: the same, with the checksum cut to its first 8 digits.
+prev8() { prev "$@" > "$tmp/prev8" || return 1; sed 's/^\([^ ]*\) \([0-9a-f]\{8\}\)[0-9a-f]* /\1 \2 /' "$tmp/prev8"; }
 : > "$tmp/index_empty"
 cp "$v/index_unsigned" "$tmp/index_020_out"
 grep -F '"vers":"0.2.0"' "$v/index" >> "$tmp/index_020_out"
 cp "$v/index" "$tmp/index_021_out"
 sed 's/"vers":"0.2.0"/"vers":"0.2.1"/' "$tmp/index_020_out" | grep -F '"vers":"0.2.1"' >> "$tmp/index_021_out"
-t "0.2.1 follows 0.2.0" expect_ok "0.2.0 2e27b572" prev "$v/index" 0.2.1
-t "0.10.0 follows 0.10.0-rc.2, not rc.1, alpha or 0.9.1" expect_ok "0.10.0-rc.2 6a6bf9a6" prev "$v/index" 0.10.0
-t "1.0.0 follows 1.0.0-rc.11, not rc.2" expect_ok "1.0.0-rc.11 9d9e2cd9" prev "$v/index" 1.0.0
-t "1.0.0-rc.11 follows 1.0.0-rc.2" expect_ok "1.0.0-rc.2 aeaf3de0" prev "$v/index" 1.0.0-rc.11
+# The newest signed release is the highest version at or above 0.2.0 that
+# crates.io has, whatever this version is; and a version below a higher one
+# of its major.minor is refused (urgent ruling 4, B).
+t "1.0.0: the newest signed release is 1.0.0-rc.11, not rc.2; 1.0.0 is the newest" \
+    expect_ok "1.0.0-rc.11 9d9e2cd9 newest" prev8 "$v/index" 1.0.0
+t "1.0.0-rc.12 is above rc.11 (numeric order)" expect_ok "1.0.0-rc.11 9d9e2cd9 newest" prev8 "$v/index" 1.0.0-rc.12
+t "finishing 1.0.0-rc.11: not counted; the newest signed is rc.2" expect_ok "1.0.0-rc.2 aeaf3de0 newest" prev8 "$v/index" 1.0.0-rc.11
+t "0.2.1: keys still from 1.0.0-rc.11, the newest signed release; 0.2.1 is older" \
+    expect_ok "1.0.0-rc.11 9d9e2cd9 older" prev8 "$v/index" 0.2.1
+t "0.10.1 after 0.10.0: older" expect_ok "1.0.0-rc.11 9d9e2cd9 older" prev8 "$v/index" 0.10.1
+t "0.9.0 after 0.9.1 is refused" expect_fail "crates.io has 0.9.1, higher than 0.9.0 in the same 0.9 line" prev "$v/index" 0.9.0
+t "0.10.0-beta after 0.10.0 and its rc.2 is refused" \
+    expect_fail "crates.io has 0.10.0, higher than 0.10.0-beta in the same 0.10 line" prev "$v/index" 0.10.0-beta
+t "1.0.0-rc.3 after 1.0.0-rc.11 is refused" \
+    expect_fail "crates.io has 1.0.0-rc.11, higher than 1.0.0-rc.3 in the same 1.0 line" prev "$v/index" 1.0.0-rc.3
 t "0.1.1 after a signed 0.2.0 is refused" expect_fail "is below the first signed release" prev "$v/index" 0.1.1
 t "0.1.1 with nothing signed yet is refused, not first use" expect_fail "is below the first signed release" prev "$v/index_unsigned" 0.1.1
-t "0.2.0-rc.9 after a signed 0.2.0 is refused" expect_fail "none below 0.2.0-rc.9" prev "$v/index" 0.2.0-rc.9
+t "0.2.0-rc.9 after a signed 0.2.0 is refused" \
+    expect_fail "crates.io has 0.2.0, higher than 0.2.0-rc.9 in the same 0.2 line" prev "$v/index" 0.2.0-rc.9
 t "0.2.0 after unsigned 0.0.1 and 0.1.0 is first use" expect_ok "first-use" prev "$v/index_unsigned" 0.2.0
-t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1" prev "$v/index_rc" 0.2.0-rc.2
+t "0.2.0-rc.2 follows 0.2.0-rc.1, not first use" expect_ok "0.2.0-rc.1 bfb04ef1 newest" prev8 "$v/index_rc" 0.2.0-rc.2
 t "nothing on crates.io is first use" expect_ok "first-use" prev "$tmp/index_empty" 0.2.0
 t "finishing 0.2.0 once crates.io has it: still first use" expect_ok "first-use" prev "$tmp/index_020_out" 0.2.0
-t "finishing 0.2.1 once crates.io has it: still 0.2.0" expect_ok "0.2.0 2e27b572" prev "$tmp/index_021_out" 0.2.1
+t "finishing 0.2.1 once crates.io has it: older than 1.0.0-rc.11" expect_ok "1.0.0-rc.11 9d9e2cd9 older" prev8 "$tmp/index_021_out" 0.2.1
+# Mythos trial F2: 0.5.0 was signed at C1 and given up; 0.5.1 is out.
+# Putting the signature files back on main does not release C1 as 0.5.0.
+{ cat "$k/index"; iline 0.5.1 51; } > "$tmp/index_051"
+t "F2: a version given up after it was signed, once a higher one of its line is out" \
+    expect_fail "crates.io has 0.5.1, higher than 0.5.0 in the same 0.5 line" prev "$tmp/index_051" 0.5.0
 summary previous
 
 # ---- sbom
@@ -428,18 +620,19 @@ t "no job or step continues after a failure or is skipped" expect_ok "ok: no job
 t "every trusted script that runs is pinned" expect_ok "ok: every trusted script" wf pinned-only
 t "no program from the candidate: cargo --no-verify after the guard, toolchain fixed" \
     expect_ok "ok: cargo only packages and publishes" wf no-candidate-code
-c_first_use() {
-    wf first-use-pins > "$tmp/pinned" || return 1
-    [ "$(wc -l < "$tmp/pinned" | tr -d ' ')" = 2 ] || { cat "$tmp/pinned"; return 1; }
-    if [ -f "$top/release-signatures/allowed_signers.sig" ]; then
-        echo "the keys were changed since the first signed release; first-use pins kept as they were"
-        return 0
-    fi
+# Every release must list exactly the pinned keys, so main's
+# allowed_signers and RELEASE_KEY_FINGERPRINTS change together.
+c_release_keys() {
+    wf release-key-pins > "$tmp/pinned" || return 1
+    [ -s "$tmp/pinned" ] || { echo "nothing pinned"; return 1; }
     fpr "$top/release-signatures/allowed_signers" > "$tmp/listed" || return 1
     cmp -s "$tmp/pinned" "$tmp/listed" || { cat "$tmp/pinned" "$tmp/listed"; return 1; }
     echo "pinned = allowed_signers"
 }
-t "first-use pins are the two keys in allowed_signers" expect_ok "pinned = allowed_signers" c_first_use
+t "RELEASE_KEY_FINGERPRINTS are exactly the keys in allowed_signers" expect_ok "pinned = allowed_signers" c_release_keys
+t "every release is checked against the pinned keys" expect_ok "ok: every release is checked" wf release-keys
+t "publish compares the crate with the list before uploading" expect_ok "ok: publish compares" wf publish-precheck
+t "the signer scripts load modules only from \$PSHOME\\Modules" expect_ok "ok: run.ps1 and sign_release.ps1" wf signer-lockdown
 t "release-candidate: list-status writes only statuses, after candidate (ci, push, main)" \
     expect_ok "ok: release-candidate: list-status" wf candidate-status
 t "only release-candidate/list-status can write commit statuses (every workflow)" \
@@ -570,6 +763,186 @@ for j in github-release publish; do
     t "$j: the hash in upper case" expect_fail "verify-signed gave no list hash" listcheck "$j" "$lupper"
 done
 
+# publish: before the token exchange, the candidate packed again (as cargo
+# publish packs it) must match the signed list. Run as GitHub runs the
+# step, on HEAD's tree from the candidate section, with the list built there.
+wf step-run publish 'The crate to upload matches the signed list' > "$wx/precheck.sh"
+pw=$wx/pubws
+mkdir -p "$pw/trusted" "$pw/rt/release"
+cp -R "$here" "$pw/trusted/scripts"
+precheck() {
+    [ -f "$tmp/cand.txt" ] || { echo "no list from the candidate section"; return 1; }
+    rm -rf "$pw/rt/upload" "$c/target"
+    cp "$1" "$pw/rt/release/release-v$cver.txt"
+    (unset CARGO_TARGET_DIR; cd "$c" && GITHUB_WORKSPACE=$pw RUNNER_TEMP=$pw/rt VERSION=$cver COMMIT=$ccommit gs "$wx/precheck.sh")
+}
+awk -v h="$(printf '%064d' 9)" 'f == 0 && /^file: / { $2 = h; f = 1 } { print }' "$tmp/cand.txt" > "$tmp/cand_other.txt" 2> /dev/null || true
+t "publish: the crate it would upload matches the signed list" expect_ok "manifest match" precheck "$tmp/cand.txt"
+t "publish: a list that differs from the crate stops it before uploading" expect_fail "manifest mismatch" precheck "$tmp/cand_other.txt"
+rm -rf "$c/target"
+# As tests/attack_atk_5.rs (attack/atk-5) reads release.yml: in the text of
+# the publish job, comments included, a comparison with the signed list
+# comes before the first "cargo publish".
+c_atk5_order() {
+    awk '/^  publish:/ { p = 1 } p && /cargo publish/ && !u { u = NR } p && /release_manifest.sh" compare/ && !c { c = NR }
+        END { printf "first compare at line %d, first cargo publish at line %d\n", c, u; exit !(c && u && c < u) }' \
+        "$top/.github/workflows/release.yml"
+}
+t "publish: the text compares before it names cargo publish (atk-5's check)" expect_ok "first compare" c_atk5_order
+
+# github-release, the step that creates, checks and publishes the GitHub
+# release, run with a fake gh and curl (nothing is sent) on a list of two
+# small files. After the release is made public, GitHub may fail to answer
+# (kept: the run stops and a re-run checks it again) or answer with other
+# files (deleted at once).
+wf step-run github-release 'Create, check and publish the GitHub release' > "$wx/grstep.sh"
+gr=$wx/gr
+mkdir -p "$gr/trusted" "$gr/rt/release" "$gr/bin"
+cp -R "$here" "$gr/trusted/scripts"
+printf 'crate bytes\n' > "$gr/rt/release/cretula-0.2.0.crate"
+printf '# SBOM\n' > "$gr/rt/release/sbom.md"
+printf 'SHA256:not-a-key\n' > "$gr/rt/release/fingerprints.txt"
+{
+    printf 'cretula release manifest v1\nversion: 0.2.0\ncommit: %s\nci-run: 47150000002\n' "$sha"
+    for a in cretula-0.2.0.crate sbom.md; do
+        printf 'artifact: %s %s\n' "$(sha256sum "$gr/rt/release/$a" | cut -d ' ' -f 1)" "$a"
+    done
+} > "$gr/rt/release/release-v0.2.0.txt"
+cat > "$gr/bin/gh" << 'EOF'
+#!/bin/sh
+# A fake gh: one release, id 999, kept in $GHF. $GH_FAULT says what goes
+# wrong once the release is public.
+st=$GHF
+if [ "$1" = release ]; then
+    # gh release create v<version> --repo ... --notes-file <notes> <files...>
+    shift 3
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --repo | --title) shift 2 ;;
+        --notes-file) cp "$2" "$st/notes"; shift 2 ;;
+        --*) shift ;;
+        *) cp "$1" "$st/asset_$(basename "$1")"; shift ;;
+        esac
+    done
+    echo true > "$st/draft"
+    exit 0
+fi
+shift
+method=GET path=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -X) method=$2; shift 2 ;;
+    -H | -F | --jq) shift 2 ;;
+    --paginate) shift ;;
+    *) path=$1; shift ;;
+    esac
+done
+size() { wc -c < "$st/asset_$1" | tr -d ' '; }
+case "$method $path" in
+*'releases?per_page=100')
+    [ ! -f "$st/draft" ] || printf '999 %s\n' "$(cat "$st/draft")"
+    exit 0 ;;
+'PATCH '*/releases/999)
+    echo false > "$st/draft"
+    # Changed while it was a draft, right before it became public.
+    [ "$GH_FAULT" != swap ] || printf 'other bytes, longer\n' > "$st/asset_cretula-0.2.0.crate"
+    echo '{}'
+    exit 0 ;;
+'DELETE '*/releases/999) echo deleted > "$st/deleted"; rm -f "$st/draft"; exit 0 ;;
+esac
+if [ "$(cat "$st/draft" 2> /dev/null)" = false ]; then
+    case "$GH_FAULT $path" in
+    'read502 '*/releases/999 | 'asset502 '*/assets/*) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+    'asset502once '*/assets/1)
+        if [ ! -f "$st/failed" ]; then : > "$st/failed"; echo "HTTP 502: Bad Gateway" >&2; exit 1; fi ;;
+    'short '*/assets/1) head -c 3 "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
+    esac
+fi
+case "$path" in
+*/releases/999)
+    jq -n --rawfile b "$st/notes" --arg s1 "$(size cretula-0.2.0.crate)" --arg s2 "$(size sbom.md)" \
+        '{id: 999, tag_name: "v0.2.0", body: $b, immutable: true,
+          assets: [{id: 1, size: ($s1 | tonumber), name: "cretula-0.2.0.crate"}, {id: 2, size: ($s2 | tonumber), name: "sbom.md"}]}'
+    exit 0 ;;
+*/assets/1) cat "$st/asset_cretula-0.2.0.crate"; exit 0 ;;
+*/assets/2) cat "$st/asset_sbom.md"; exit 0 ;;
+esac
+echo "fake gh: unexpected $method $path" >&2
+exit 1
+EOF
+cat > "$gr/bin/curl" << 'EOF'
+#!/bin/sh
+# A fake curl for the tag: a plain tag on the candidate; once the release
+# is public, $GH_FAULT tag502 answers HTTP 502, tagjunk a 200 that is not
+# JSON, tagnoobject a 200 without the object.
+out=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -w | -H) shift 2 ;; *) shift ;; esac; done
+if [ "$(cat "$GHF/draft" 2> /dev/null)" = false ]; then
+    case "$GH_FAULT" in
+    tag502) printf '{}' > "$out"; printf 502; exit 0 ;;
+    tagjunk) printf '<html>Bad Gateway</html>' > "$out"; printf 200; exit 0 ;;
+    tagnoobject) printf '{"ref":"refs/tags/v0.2.0"}' > "$out"; printf 200; exit 0 ;;
+    esac
+fi
+cp "$FIXTURE_TAG" "$out"
+printf 200
+EOF
+printf '#!/bin/sh\n' > "$gr/bin/sleep"
+chmod +x "$gr/bin/gh" "$gr/bin/curl" "$gr/bin/sleep"
+# grstep <fault>: the step from a fresh state; the release is never deleted
+# unless $gr/gh/deleted exists afterwards.
+grrun() {
+    rm -rf "$gr/rt/gh"
+    (cd "$gr" && PATH="$gr/bin:$PATH" GHF="$gr/gh" GH_FAULT=$1 FIXTURE_TAG="$g/ref_on_candidate.json" GH_TOKEN=not-a-token \
+        VERSION=0.2.0 COMMIT=$sha GITHUB_WORKSPACE=$gr GITHUB_REPOSITORY=cretula/cretula GITHUB_SERVER_URL=https://github.com \
+        GITHUB_API_URL=https://api.github.com RUNNER_TEMP=$gr/rt gs "$wx/grstep.sh")
+}
+grstep() {
+    rm -rf "$gr/gh"
+    mkdir "$gr/gh"
+    grrun "$1"
+}
+# grrerun <fault|changed>: a first run publishes the release, then the step
+# runs again (Re-run failed jobs); changed: its .crate was changed between.
+grrerun() {
+    grstep none > /dev/null 2>&1 || { echo "the first run failed"; return 1; }
+    f=$1
+    if [ "$f" = changed ]; then printf 'other bytes, longer\n' > "$gr/gh/asset_cretula-0.2.0.crate"; f=none; fi
+    grrun "$f"
+}
+gr_rerun_stops() {
+    if grrerun "$1"; then echo "expected the re-run to stop"; return 1; fi
+    [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "the re-run stopped; nothing deleted"
+}
+gr_published() { grstep "$1" || return 1; [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "published and kept"; }
+gr_kept() {
+    if grstep "$1"; then echo "expected the step to stop"; return 1; fi
+    [ ! -f "$gr/gh/deleted" ] && [ "$(cat "$gr/gh/draft")" = false ] && echo "stopped; the published release is kept"
+}
+gr_deleted() {
+    if grstep "$1"; then echo "expected the step to stop"; return 1; fi
+    [ -f "$gr/gh/deleted" ] && echo "stopped; the published release is deleted"
+}
+t "github-release: published and checked" expect_ok "published and kept" gr_published none
+t "github-release: one 502 on a download, then an answer" expect_ok "published and kept" gr_published asset502once
+t "github-release: the release cannot be read once public (502): kept for a re-run" expect_ok "the published release is kept" gr_kept read502
+t "github-release: the files cannot be downloaded once public (502): kept" expect_ok "the published release is kept" gr_kept asset502
+t "github-release: a download shorter than GitHub says: kept" expect_ok "the published release is kept" gr_kept short
+t "github-release: no answer for the tag once public (502): kept" expect_ok "the published release is kept" gr_kept tag502
+t "github-release: the message says to re-run" expect_fail "could not be read to check it again: kept; re-run the failed job" grstep read502
+t "github-release: other files once public: deleted" expect_ok "the published release is deleted" gr_deleted swap
+t "github-release: the message says why it is deleted" expect_fail "does not match the signed list once published: deleting it" grstep swap
+t "github-release: a tag answer that is not JSON once public: kept" expect_ok "the published release is kept" gr_kept tagjunk
+t "github-release: a tag answer without its object once public: kept" expect_ok "the published release is kept" gr_kept tagnoobject
+t "github-release: the message for a tag answer that cannot be read" expect_fail "HTTP 200, but the answer cannot be read" grstep tagjunk
+t "github-release re-run: published and matching" expect_ok "is published and matches the signed list" grrerun none
+t "github-release re-run: other files: stops, deletes nothing" expect_ok "the re-run stopped; nothing deleted" gr_rerun_stops changed
+t "github-release re-run: other files: says to check and delete by hand" \
+    expect_fail "does not match the signed list; it is not deleted automatically: check it in the browser and delete it by hand" grrerun changed
+t "github-release re-run: cannot be read (502): stops, deletes nothing" expect_ok "the re-run stopped; nothing deleted" gr_rerun_stops read502
+t "github-release re-run: cannot be read (502): says to re-run" expect_fail "could not be read to check it: re-run the failed job" grrerun read502
+t "github-release re-run: tag answer not JSON: says to re-run" expect_fail "could not be read to check it: re-run the failed job" grrerun tagjunk
+
 # Every job: the release scripts are the pinned ones (one byte more; one
 # script gone).
 pinned=$(ruby -ryaml -e 'print YAML.safe_load(File.read(ARGV[0]))["env"]["RELEASE_SCRIPTS_SHA256"]' "$top/.github/workflows/release.yml")
@@ -657,6 +1030,25 @@ mut() {
     install-unchecked) rsub "$rc" "if (\$c -match '^[0-9a-f]{40}\$' -and \$w -match" "if (\$true -or \$w -match" ;;
     install-pin) printf '\n' >> "$wx/mut/ops/signer/install_signer.ps1" ;;
     install-doc) rsub "$wx/mut/RELEASING.md" "-File \$f -Commit \$c }" "-File \$f }" ;;
+    no-pins) rsub "$wx/mut/.github/workflows/release.yml" "verify \"\$p/pins\" " "verify " ;;
+    pins-late) rsub "$wx/mut/.github/workflows/release.yml" "          printf '%s' \"\$RELEASE_KEY_FINGERPRINTS\" > \"\$p/pins\"${nl}" "" &&
+        rsub "$wx/mut/.github/workflows/release.yml" "          read -r pv ck order" "          printf '%s' \"\$RELEASE_KEY_FINGERPRINTS\" > \"\$p/pins\"${nl}          read -r pv ck order" ;;
+    no-precheck) rsub "$wx/mut/.github/workflows/release.yml" "- name: The crate to upload matches the signed list" "- name: Pack the crate" ;;
+    keep-bad) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" "" ;;
+    comment-delete) rsub "$wx/mut/.github/workflows/release.yml" "              gh api -X DELETE \"repos/\$R/releases/\$id\"" "              # gh api -X DELETE \"repos/\$R/releases/\$id\"" ;;
+    delete-unread) rsub "$wx/mut/.github/workflows/release.yml" "kept; re-run the failed job to check it\"${nl}" "kept; re-run the failed job to check it\"${nl}              gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
+    rerun-delete) rsub "$wx/mut/.github/workflows/release.yml" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}" "delete it by hand if it is wrong (RELEASING.md, \\\"If a release stops\\\")\"${nl}                  gh api -X DELETE \"repos/\$R/releases/\$id\"${nl}" ;;
+    rerun-plain) rsub "$wx/mut/.github/workflows/release.yml" "              check_release \"\$id\" || rc=\$?${nl}              if [ \"\$rc\" = 0 ]; then tag_on_commit || rc=\$?; fi${nl}" "              check_release \"\$id\"${nl}              tag_on_commit${nl}" ;;
+    tag-json) rsub "$wx/mut/.github/workflows/release.yml" "if [ \"\$code\" = 200 ] && ! jq -e" "if false && ! jq -e" ;;
+    comment-compare) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" "          # sh \"\$S/release_manifest.sh\" compare \"\$m\" \"\$RUNNER_TEMP/upload.txt\"" ;;
+    comment-pins) rsub "$wx/mut/.github/workflows/release.yml" "          sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" "          # sh \"\$S/verify_signed.sh\" verify \"\$p/pins\"" ;;
+    autoload) rsub "$wx/mut/ops/signer/run.ps1" "\$PSModuleAutoLoadingPreference = 'None'${nl}" "" ;;
+    late-lock) rsub "$wx/mut/ops/signer/sign_release.ps1" "\$ErrorActionPreference = 'Stop'${nl}" "\$ErrorActionPreference = 'Stop'${nl}\$x = Join-Path 'a' 'b'${nl}" ;;
+    before-help) rsub "$wx/mut/ops/signer/run.ps1" "<#${nl}" "Join-Path a b${nl}<#${nl}" ;;
+    param-default) rsub "$wx/mut/ops/signer/run.ps1" "param([switch]\$Rehearsal, [switch]\$NoUpdate)" "param([switch]\$Rehearsal = (Join-Path a b), [switch]\$NoUpdate)" ;;
+    help-ends-early) rsub "$wx/mut/ops/signer/sign_release.ps1" ".SYNOPSIS${nl}" ".SYNOPSIS #> Join-Path a b <#${nl}" ;;
+    no-cmdlets) rsub "$wx/mut/ops/signer/run.ps1" "'Microsoft.PowerShell.Utility' = @('Invoke-RestMethod', 'New-Object', 'Sort-Object', 'Write-Host')" "'Microsoft.PowerShell.Utility' = @()" ;;
+    comment-lock) rsub "$wx/mut/ops/signer/run.ps1" "        \$lockCmd = @(Microsoft.PowerShell.Core\\Get-Command" "        # \$lockCmd = @(Microsoft.PowerShell.Core\\Get-Command" ;;
     esac || return 1
     ruby "$here/check_release_workflow.rb" "$wx/mut" "$2"
 }
@@ -675,6 +1067,24 @@ t "caught: the signing script builds another description" expect_fail "does not 
 t "caught: the setup command runs the installer unchecked" expect_fail "not the reviewed one" mut install-unchecked install-command
 t "caught: install_signer.ps1 changed without its pin" expect_fail "update SIGNER_SCRIPTS_SHA256" mut install-pin signer-pins
 t "caught: RELEASING.md quotes another setup command" expect_fail "does not quote the install command" mut install-doc install-command
+t "caught: verify-signed does not pass the pinned keys" expect_fail "does not pass the pinned keys" mut no-pins release-keys
+t "caught: the pinned keys are written only when there is a signed release" expect_fail "only after it may stop early" mut pins-late release-keys
+t "caught: publish uploads without comparing first" expect_fail "no step compares the crate to upload" mut no-precheck publish-precheck
+t "caught: a published release that fails the check is kept" expect_fail "does not delete a published release" mut keep-bad tag-and-release
+t "caught: the deletion is only commented out" expect_fail "does not delete a published release" mut comment-delete tag-and-release
+t "caught: a published release GitHub could not be read for is deleted" expect_fail "deletes one it could not read" mut delete-unread tag-and-release
+t "caught: a re-run deletes a published release that differs" expect_fail "or deletes a published release" mut rerun-delete tag-and-release
+t "caught: a re-run does not tell why it stops" expect_fail "a re-run does not tell a release that differs" mut rerun-plain tag-and-release
+t "caught: a tag answer that is not a ref counts as an answer" expect_fail "a 200 answer is a ref with an object" mut tag-json tag-and-release
+t "caught: publish's comparison is only commented out" expect_fail "the comparison step lacks" mut comment-compare publish-precheck
+t "caught: the pinned keys are passed only in a comment" expect_fail "does not pass the pinned keys" mut comment-pins release-keys
+t "caught: run.ps1 runs a cmdlet before its help block" expect_fail "the first line is not the start of the comment-based help" mut before-help signer-lockdown
+t "caught: a parameter default runs a cmdlet before the lock-down" expect_fail "run.ps1: runs this before switching" mut param-default signer-lockdown
+t "caught: sign_release.ps1 ends its help block inside a line" expect_fail "the comment-based help ends inside a line" mut help-ends-early signer-lockdown
+t "caught: run.ps1 checks no cmdlet of Utility" expect_fail "lists no cmdlet of Microsoft.PowerShell.Utility" mut no-cmdlets signer-lockdown
+t "caught: the Get-Command check is only commented out" expect_fail "the lock-down lacks" mut comment-lock signer-lockdown
+t "caught: run.ps1 leaves module autoloading on" expect_fail "run.ps1: module autoloading is not switched off" mut autoload signer-lockdown
+t "caught: sign_release.ps1 runs a cmdlet before the lock-down" expect_fail "sign_release.ps1: runs this before switching" mut late-lock signer-lockdown
 summary release.yml
 
 exit "$failed"

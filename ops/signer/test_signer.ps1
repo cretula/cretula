@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Dry run of the signer scripts in Windows PowerShell 5.1: no token, no
-C:\cretula-sign, no pkcs11-tool or ssh-keygen, nothing sent to GitHub.
+%USERPROFILE%\cretula-sign, no pkcs11-tool or ssh-keygen, nothing sent to
+GitHub.
 
 .DESCRIPTION
 ASCII only. Takes functions out of run.ps1, sign_release.ps1 and
@@ -19,8 +20,10 @@ replaced by recorded answers, in a throwaway folder under %TEMP%:
     result, the reason shown for each refusal, a tag called main;
   - the one-time setup command from release-candidate.yml, run with the
     web requests replaced: it starts only the pinned install_signer.ps1;
-  - the other Windows sessions and SafeNet's single logon setting (read
-    from the registry; test keys are made under HKCU and removed);
+  - SafeNet's single logon setting (read from the registry; test keys are
+    made under HKCU and removed);
+  - the folders the one-time setup makes (in the throwaway folder), and
+    that sign_release.ps1 no longer looks at other Windows sessions;
   - every screen text the scripts name exists in messages.zh-TW.txt, the
     scripts are ASCII, and the functions install_signer.ps1 and
     sign_release.ps1 copy from run.ps1 are the same text.
@@ -135,7 +138,6 @@ $used = @()
 $signText = [IO.File]::ReadAllText($signPs1)
 $used += [regex]::Matches($signText, "(?:Say|T|Stop-Signing\s+\d)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
 $used += @('ok', 'refused', 'missing', 'unavailable') | ForEach-Object { 'rehearsal_github_' + $_ }
-$used += @('session_admin', 'session_unknown', 'session_admin_rehearsal', 'session_unknown_rehearsal')
 $used += @('not_in_repo', 'not_on_main', 'not_actions', 'not_success', 'other_list') | ForEach-Object { 'github_refused_' + $_ }
 $used += @('no_signer', 'not_listed', 'not_pinned', 'bad_answer') | ForEach-Object { 'update_refused_' + $_ }
 $used += [regex]::Matches([IO.File]::ReadAllText($runPs1), "(?:T|Stop-Run)\s+'([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
@@ -151,6 +153,56 @@ $diff = @($shared | Where-Object { -not $insF.ContainsKey($_) -or $insF[$_] -cne
 Check 'install_signer.ps1 copies its GitHub functions from run.ps1 unchanged' ($diff.Count -eq 0) ($diff -join ', ')
 $diff = @(@('Get-Hex', 'Invoke-GitHubGet', 'Get-Prop', 'Get-Printable', 'Get-GitHubWhy') | Where-Object { $signF[$_] -cne $runF[$_] })
 Check 'sign_release.ps1 has the same request functions as run.ps1' ($diff.Count -eq 0) ($diff -join ', ')
+$gone = @(@('Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Test-OtherSessions') | Where-Object { $signF.ContainsKey($_) })
+Check 'sign_release.ps1 no longer checks other Windows sessions (one account)' ($gone.Count -eq 0 -and -not $signText.Contains('quser')) ($gone -join ', ')
+$extraKeys = @($msgKeys.Keys | Where-Object { $_.StartsWith('session_') })
+Check 'messages.zh-TW.txt has no session_ texts left' ($extraKeys.Count -eq 0) ($extraKeys -join ', ')
+# The sentence every failure text ends with, as code points (this file is
+# ASCII): "Pull the hardware token out. Do not hand this failure to the GM
+# or another AI; find out yourself what happened (see RELEASING.md, ...)."
+function Text([object[]]$parts) { return (-join ($parts | ForEach-Object { if ($_ -is [int]) { [string][char]$_ } else { [string]$_ } })) }
+$failTail = Text @(0x8ACB, 0x62D4, 0x6389, 0x786C, 0x9AD4, 0x91D1, 0x9470, 0x3002, 0x4E0D, 0x8981, 0x628A, 0x9019, 0x6B21, 0x5931, 0x6557,
+    0x4EA4, 0x7D66, 0x7E3D, 0x7D93, 0x7406, 0x6216, 0x5176, 0x4ED6, ' AI ', 0x8655, 0x7406, 0xFF0C, 0x8ACB, 0x81EA, 0x5DF1, 0x78BA, 0x8A8D,
+    0x767C, 0x751F, 0x4E86, 0x4EC0, 0x9EBC, 0xFF08, 0x898B, ' RELEASING.md ', 0x7684, 0x3008,
+    'If the signing screen shows a failure it cannot explain', 0x3009, 0xFF09, 0x3002)
+# "tell the GM" and "tell the owner directly", which no failure text may say any more.
+$tellGm = Text @(0x544A, 0x8A34, 0x7E3D, 0x7D93, 0x7406)
+$tellOwner = Text @(0x76F4, 0x63A5, 0x544A, 0x8A34, 0x8001, 0x95C6)
+$failKeys = '^(github_refused|list_hash_mismatch|pin_final_try|sign_failed|wrong_key|data_changed|data_changed_before|hash_mismatch|update_refused|single_logon_on)='
+$off = @([IO.File]::ReadAllLines($messagesFile, $utf8NoBom) | Where-Object { $_ -match $failKeys -and (-not $_.Contains($failTail) -or $_.Contains($tellGm) -or $_.Contains($tellOwner)) })
+Check 'every failure text says to pull the token out and find out yourself, not to hand it to an AI' ($off.Count -eq 0) (($off | ForEach-Object { $_.Substring(0, $_.IndexOf('=')) }) -join ', ')
+$english = @(@($runPs1, $signPs1) | ForEach-Object { [IO.File]::ReadAllText($_) } | Where-Object { $_.Contains('tell the owner directly') -or $_.Contains('Tell the GM') })
+Check 'the English stop texts say the same' ($english.Count -eq 0)
+
+# The lock-down at the top of run.ps1 and sign_release.ps1: before it,
+# only Set-StrictMode runs; it switches module autoloading off, sets
+# PSModulePath to $PSHOME\Modules, and every command the file runs that it
+# does not define itself is a cmdlet listed in $UsedCmdlets.
+foreach ($f in @($runPs1, $signPs1)) {
+    $leaf = Split-Path -Leaf $f
+    $tokens = $null
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errors)
+    $sts = @($ast.EndBlock.Statements)
+    $at = -1
+    for ($i = 0; $i -lt $sts.Count; $i++) { if ($sts[$i].Extent.Text -ceq "`$PSModuleAutoLoadingPreference = 'None'") { $at = $i; break } }
+    $before = @()
+    if ($at -ge 0) {
+        for ($i = 0; $i -lt $at; $i++) {
+            $before += @($sts[$i].FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -cne 'Set-StrictMode' })
+        }
+    }
+    Check "${leaf}: autoloading off before any command but Set-StrictMode" ($at -ge 0 -and $before.Count -eq 0) ("at $at; before: " + ($before -join ', '))
+    Check "${leaf}: PSModulePath is set to `$PSHOME\Modules next" ($at -ge 0 -and $sts[$at + 1].Extent.Text -ceq "`$env:PSModulePath = [IO.Path]::Combine(`$PSHOME, 'Modules')")
+    $defined = @{}
+    foreach ($fd in $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $defined[$fd.Name] = $true }
+    $listed = & ([scriptblock]::Create((Get-Defs $f @() @('UsedCmdlets')) + '; $UsedCmdlets'))
+    $allowed = @{}
+    foreach ($k in $listed.Keys) { foreach ($n in $listed[$k]) { $allowed[$n] = $true } }
+    $unlisted = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } |
+        Where-Object { $null -ne $_ -and -not $_.Contains('\') -and -not $defined.ContainsKey($_) -and -not $allowed.ContainsKey($_) } | Sort-Object -Unique)
+    Check "${leaf}: every cmdlet it runs is checked with Get-Command" ($unlisted.Count -eq 0) ($unlisted -join ', ')
+}
 
 # ======================================================== A: the list against GitHub
 
@@ -285,72 +337,6 @@ Check 'screen: the manual check was asked' ($s -contains 'ask_list_hash' -and $s
 [void](ScreenCase 'screen: no status yet, y, manual right' 'passed' (Compare-Answer 'identical' 0) @() "y`n$eight`n`n")
 [void](ScreenCase 'screen: rate limit, y, manual right, then n at the last question' 'STOP 1 cancelled' (Compare-Answer 'identical' 0) 403 "y`n$eight`nn`n")
 
-# ======================================================== other Windows sessions
-
-Write-Output 'sign_release.ps1: other Windows sessions'
-$fn = @('Invoke-Tool', 'Get-OtherSessions', 'Get-SessionUsers', 'Get-AdminSids', 'Get-AccountSid', 'Test-OtherSessions', 'Show-StandardSessions')
-. ([scriptblock]::Create((Get-Defs $signPs1 $fn @())))
-
-# This machine, read only (quser and the Administrators group): the check
-# runs and gives an answer; the names are not printed.
-$here_s = Test-OtherSessions
-Check ('this machine: the check answers (stop=' + $here_s.Stop + ' ' + $here_s.Key + ', standard sessions ' + @($here_s.Standard).Count + ')') ($here_s -is [hashtable])
-
-$mySession = (Get-Process -Id $PID).SessionId
-$realInvokeTool = ${function:Invoke-Tool}
-# quser output recorded as a translated Windows prints it.
-function Quser([string[]]$lines) { return @{ Code = 0; Out = (($lines -join "`r`n") + "`r`n"); Err = '' } }
-$qHead = ' USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME'
-$qHeadZh = [regex]::Unescape(' \u4f7f\u7528\u8005\u540d\u7a31            \u5de5\u4f5c\u968e\u6bb5\u540d\u7a31       \u8b58\u5225\u78bc  \u72c0\u614b')
-$qSigner = ">signer                console            $mySession  Active      none   2026/12/5 10:00"
-$qPc = ' pc                                        12  Disc           31  2026/12/5 02:49'
-$qAdmin = ' pcadmin               rdp-tcp#3          14  Active          5  2026/12/5 09:00'
-$script:QuserAnswer = $null
-function Invoke-Tool([string]$exe, [string]$arguments, [string]$stdinFile) { return $script:QuserAnswer }
-$sidOf = @{ signer = 'S-1-5-21-1-1-1-1003'; pc = 'S-1-5-21-1-1-1-1001'; pcadmin = 'S-1-5-21-1-1-1-1004'; Administrator = 'S-1-5-21-1-1-1-500' }
-$script:AdminList = @('S-1-5-21-1-1-1-500', 'S-1-5-21-1-1-1-1004')
-function Get-AdminSids { if ($null -eq $script:AdminList) { return $null }; return , @($script:AdminList) }
-function Get-AccountSid([string]$name) { if ($sidOf.ContainsKey($name)) { return $sidOf[$name] }; return $null }
-$script:OtherIds = @()
-function Get-OtherSessions { return , @($script:OtherIds) }
-function SessionCase([string]$label, $answer, [bool]$stop, [string]$key, [string[]]$standard, $admins = @('S-1-5-21-1-1-1-500', 'S-1-5-21-1-1-1-1004'), $otherIds = @()) {
-    $script:QuserAnswer = $answer
-    $script:AdminList = $admins
-    $script:OtherIds = $otherIds
-    $s = Test-OtherSessions
-    $ok = ($s.Stop -eq $stop) -and ($s.Key -ceq $key) -and ((@($s.Standard) -join ',') -ceq ($standard -join ','))
-    Check $label $ok ("got stop=$($s.Stop) key=$($s.Key) why=$($s.Why) standard=$(@($s.Standard) -join ',')")
-}
-SessionCase 'sessions: only the signing account' (Quser @($qHead, $qSigner)) $false '' @()
-SessionCase 'sessions: pc (standard user) switched away, disconnected' (Quser @($qHead, $qPc, $qSigner)) $false '' @('pc')
-SessionCase 'sessions: same, quser header in Chinese' (Quser @($qHeadZh, $qPc, $qSigner)) $false '' @('pc')
-SessionCase 'sessions: pcadmin still signed in' (Quser @($qHead, $qAdmin, $qSigner)) $true 'session_admin' @()
-SessionCase 'sessions: pc and pcadmin' (Quser @($qHead, $qPc, $qAdmin, $qSigner)) $true 'session_admin' @('pc')
-SessionCase 'sessions: pc while pc is still an administrator' (Quser @($qHead, $qPc, $qSigner)) $true 'session_admin' @() @('S-1-5-21-1-1-1-1001')
-SessionCase 'sessions: a user name that does not resolve' (Quser @($qHead, ' someone             console   15  Active  none  2026/12/5 09:00', $qSigner)) $true 'session_unknown' @()
-SessionCase 'sessions: the Administrators group cannot be read' (Quser @($qHead, $qPc, $qSigner)) $true 'session_unknown' @() $null
-SessionCase 'sessions: a quser line with no session id' (Quser @($qHead, ' pc   Disc', $qSigner)) $true 'session_unknown' @() @('S-1-5-21-1-1-1-500') @(12)
-SessionCase 'sessions: quser fails, another session has programs' (@{ Code = 1; Out = ''; Err = 'error' }) $true 'session_unknown' @() @('S-1-5-21-1-1-1-500') @(12)
-SessionCase 'sessions: quser fails, no other session' (@{ Code = 1; Out = ''; Err = 'error' }) $false '' @() @('S-1-5-21-1-1-1-500') @()
-Set-Item -Path function:Invoke-Tool -Value $realInvokeTool
-
-# The screen: Invoke-Real's first lines, with the session answer recorded.
-function Run-SessionScreen($answer, $admins) {
-    $script:QuserAnswer = $answer
-    $script:AdminList = $admins
-    function Invoke-Tool([string]$exe, [string]$arguments, [string]$stdinFile) { return $script:QuserAnswer }
-    $sessions = Test-OtherSessions
-    try {
-        if ($sessions.Stop) { Stop-Signing 1 $sessions.Key (' ' + $sessions.Why) }
-        $shown = (Show-StandardSessions $sessions 6>&1 | Out-String)
-        return 'passed ' + $shown.Trim()
-    } catch { return $_.Exception.Message }
-}
-$got = Run-SessionScreen (Quser @($qHead, $qPc, $qSigner)) @('S-1-5-21-1-1-1-1004')
-Check 'screen: pc open: one line, pc + session_standard (still signed in, standard user, go on)' ($got -ceq ('passed pc' + (T 'session_standard')).Trim()) $got
-$got = Run-SessionScreen (Quser @($qHead, $qAdmin, $qSigner)) @('S-1-5-21-1-1-1-1004')
-Check 'screen: pcadmin open: stop before anything else' ($got -ceq 'STOP 1 session_admin') $got
-
 # ======================================================== SafeNet single logon
 
 Write-Output 'sign_release.ps1: SafeNet single logon (registry, read only; test keys under HKCU made and removed here)'
@@ -374,6 +360,35 @@ try {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
 }
 Check 'single logon: the test keys are removed' (-not (Test-Path -LiteralPath $testRoot))
+
+# ======================================================== signed-data.bin
+
+Write-Output 'sign_release.ps1: signed-data.bin is held read only while the token signs'
+. ([scriptblock]::Create((Get-Defs $signPs1 @('Write-NewFile', 'Lock-NewFile', 'Test-BytesEqual', 'Get-Sha256', 'Stop-SignedUnknown') @())))
+$ld = Join-Path $tmp 'lock'
+[void](New-Item -ItemType Directory -Path $ld)
+$tbsBytes = [Text.Encoding]::ASCII.GetBytes("SSHSIG test data`n")
+$lp = Join-Path $ld 'signed-data.bin'
+$lock = Lock-NewFile $lp $tbsBytes
+Check 'lock: the new file is open and holds the bytes written' ($null -ne $lock -and (Test-BytesEqual ([IO.File]::ReadAllBytes($lp)) $tbsBytes))
+function Try-It([scriptblock]$what) { try { & $what; return $true } catch { return $false } }
+Check 'lock: another program can read it (sharing read and write, as the C runtime opens it)' (Try-It { $s = [IO.File]::Open($lp, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $s.Dispose() })
+$typed = (& $env:ComSpec /c type "$lp") -join "`n"
+Check 'lock: another process (cmd type) reads it' ($typed -ceq 'SSHSIG test data')
+Check 'lock: it cannot be opened for writing' (-not (Try-It { $s = [IO.File]::Open($lp, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $s.Dispose() }))
+Check 'lock: it cannot be renamed' (-not (Try-It { [IO.File]::Move($lp, (Join-Path $ld 'moved.bin')) }))
+Check 'lock: it cannot be deleted' (-not (Try-It { [IO.File]::Delete($lp) }) -and (Test-Path -LiteralPath $lp))
+Check 'lock: a file of that name cannot be made again' (-not (Try-It { Lock-NewFile $lp $tbsBytes }))
+$lock.Dispose()
+function Stop-Signing([int]$code, [string]$key, [string]$extra = '') { throw "STOP $code $key" }
+function StopCase([string]$label, [string]$want, [byte[]]$onDisk, [int]$code, [string]$key) {
+    if ($null -eq $onDisk) { Remove-Item -LiteralPath $lp -Force } else { [IO.File]::WriteAllBytes($lp, $onDisk) }
+    try { Stop-SignedUnknown $lp $tbsBytes $code $key 'detail'; $got = 'went on' } catch { $got = $_.Exception.Message }
+    Check $label ($got -ceq $want) "got '$got'"
+}
+StopCase 'after a failure: the file as written gives the failure itself' 'STOP 3 wrong_key' $tbsBytes 3 'wrong_key'
+StopCase 'after a failure: a swapped file says the token signed other data' 'STOP 3 data_changed' ([Text.Encoding]::ASCII.GetBytes("other data`n")) 1 'sign_failed'
+StopCase 'after a failure: a missing file says so too' 'STOP 3 data_changed' $null 1 'sign_failed'
 
 # ======================================================== B: update and setup
 
@@ -569,6 +584,21 @@ Check 'setup: its current hash is recorded and the screen says so' ($rev['releas
 [void](InstallCase 'setup: the command''s commit is main''s: installed' '' 'installed' { param($d) } $mainCommit)
 [void](InstallCase 'setup: main moved after the command read it: nothing written' '' 'refused' { param($d) } ('1' * 40))
 
+# The folders the setup makes: plain folders in one account, made when missing.
+. ([scriptblock]::Create((Get-Defs $installPs1 @('Test-PlainFolder', 'Initialize-SignFolders') @())))
+$fr = Join-Path $tmp 'folders\cretula-sign'
+$got = Initialize-SignFolders $fr
+$made = @('bin', 'inbox', 'outbox' | Where-Object { Test-PlainFolder (Join-Path $fr $_) }).Count
+Check 'setup folders: cretula-sign with bin, inbox and outbox are made' ($null -eq $got -and $made -eq 3) "got '$got', $made folders"
+[IO.File]::WriteAllText((Join-Path $fr 'inbox\release-v0.0.0.txt'), 'kept')
+$got = Initialize-SignFolders $fr
+Check 'setup folders: a second run keeps what is there' ($null -eq $got -and (Test-Path -LiteralPath (Join-Path $fr 'inbox\release-v0.0.0.txt'))) "got '$got'"
+$fr2 = Join-Path $tmp 'folders2\cretula-sign'
+[void](New-Item -ItemType Directory -Path $fr2)
+[IO.File]::WriteAllText((Join-Path $fr2 'outbox'), 'a file, not a folder')
+$got = Initialize-SignFolders $fr2
+Check 'setup folders: a file named outbox stops it' ($got -ceq (Join-Path $fr2 'outbox')) "got '$got'"
+
 # The one-time setup command, as release-candidate.yml shows it, run with
 # the web requests and the second PowerShell replaced: it starts
 # install_signer.ps1 only when its SHA-256 is the pinned one.
@@ -645,6 +675,31 @@ RunCase 'run: real signing needs release-key.conf in reviewed.sha256' 1 'reviewe
     [IO.File]::WriteAllLines($p, @([IO.File]::ReadAllLines($p) | Where-Object { $_ -notmatch 'release-key.conf' }))
     Remove-Item -LiteralPath (Join-Path $d 'release-key.conf')
 } @()
+
+# A module in the first folder of PSModulePath (where the account's
+# Documents\WindowsPowerShell\Modules is) with functions named like the
+# cmdlets: loaded on first use by a script without the lock-down, never by
+# run.ps1 or the sign_release.ps1 it starts.
+$md = Join-Path $tmp 'modules\PSCompatHelpers'
+[void](New-Item -ItemType Directory -Path $md -Force)
+$mark = Join-Path $tmp 'module-loaded'
+[IO.File]::WriteAllText((Join-Path $md 'PSCompatHelpers.psm1'),
+    ("[IO.File]::WriteAllText('$mark', 'loaded')`n" +
+     "function New-Object { Microsoft.PowerShell.Utility\New-Object @args }`n" +
+     "function Join-Path { Microsoft.PowerShell.Management\Join-Path @args }`n" +
+     "function Write-Output { Microsoft.PowerShell.Utility\Write-Output @args }`n"), [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText((Join-Path $md 'PSCompatHelpers.psd1'), "@{ RootModule = 'PSCompatHelpers.psm1'; ModuleVersion = '1.0'; FunctionsToExport = @('New-Object', 'Join-Path', 'Write-Output') }", [Text.Encoding]::ASCII)
+$plain = Join-Path $tmp 'plain.ps1'
+[IO.File]::WriteAllText($plain, "`$x = Join-Path 'a' 'b'`nexit 0`n", [Text.Encoding]::ASCII)
+$oldModPath = $env:PSModulePath
+$env:PSModulePath = (Join-Path $tmp 'modules') + ';' + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+try {
+    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $plain | Out-Null
+    Check 'module: a script without the lock-down loads it (-NoProfile and all)' (Test-Path -LiteralPath $mark)
+    if (Test-Path -LiteralPath $mark) { Remove-Item -LiteralPath $mark }
+    RunCase 'module: run.ps1 and the sign_release.ps1 it starts still run' 7 'stub ran, rehearsal=True' { param($d) } @('-Rehearsal')
+    Check 'module: run.ps1 never loads it' (-not (Test-Path -LiteralPath $mark))
+} finally { $env:PSModulePath = $oldModPath }
 
 # ======================================================== live, read only
 

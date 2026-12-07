@@ -1,31 +1,42 @@
 name: release
 
-# The maintainer starts it by hand from main (Actions, release, Run
-# workflow) with a version, the candidate commit and a mode. There is no
-# tag trigger. Four jobs (RELEASING.md has the whole procedure):
+# Started from main with workflow_dispatch (Actions, release, Run workflow,
+# or the same request through the API) with a version, the candidate commit
+# and a mode. There is no tag trigger. No job waits for a person: the
+# maintainer's signature on the list, checked in verify-signed, is the
+# maintainer's consent. Four jobs (RELEASING.md has the whole procedure):
 #   gate           The run was started from main, the candidate commit is on
 #                  main, the tag v<version> does not exist (or is already on
 #                  the candidate commit, when a release is being finished),
 #                  and `ci` passed on the commit for a push to main, with all
 #                  13 matrix cells, agent-boundary and ref-py, in the ci run
 #                  that the signed list names.
-#   verify-signed  The maintainer's signature on release-v<version>.txt
-#                  (from main) checks out against the previous release's
-#                  allowed_signers (for the first signed release: exactly the
-#                  keys pinned below), and rebuilding the package and SBOM
-#                  from the commit gives the same hashes.
-#   github-release Waits in the `release` environment for the maintainer's
-#                  first approval, so nothing with `contents: write` runs
-#                  without it. Creates the tag v<version> on the commit gate
+#   verify-signed  The candidate's allowed_signers lists exactly the release
+#                  keys pinned below, the maintainer's signature on
+#                  release-v<version>.txt (from main) checks out against it,
+#                  a change of keys since the newest signed release on
+#                  crates.io is signed with a key of that release and comes
+#                  in a version above every one on crates.io, crates.io has
+#                  no higher version of the same major.minor, and rebuilding
+#                  the package and SBOM from the commit gives the same hashes.
+#   github-release Runs in the `release` environment, which admits only
+#                  runs from main, and only after gate and verify-signed
+#                  passed. Creates the tag v<version> on the commit gate
 #                  checked (an existing tag is used only if it is on that
 #                  commit, and never moved), then the GitHub release as a
 #                  draft, checks its files against the signed list, and
-#                  publishes it. It runs before publish: if the tag name is
-#                  taken, the run stops while nothing is on crates.io yet.
-#   publish        Waits in the `release` environment for the second
-#                  approval, publishes through Trusted Publishing (no token
-#                  is stored here) unless crates.io has the version already,
-#                  and checks the crate crates.io serves.
+#                  publishes it; a published release that GitHub shows no
+#                  longer checks out is deleted at once and the run stops
+#                  (one GitHub cannot be read for is kept, for a re-run). It runs before
+#                  publish: if the tag name is taken, the run stops while
+#                  nothing is on crates.io yet.
+#   publish        Runs in the `release` environment too, packs the
+#                  candidate and compares it with the signed list, publishes
+#                  through Trusted Publishing (no token is stored here)
+#                  unless crates.io has the version already, and checks the
+#                  crate crates.io serves. It is a separate job so that the
+#                  job that can publish never holds a token that can write
+#                  to the repository.
 # Mode `rehearsal` (the default) runs gate and verify-signed only: nothing
 # is published and no tag is created. Mode `release` runs all four jobs.
 # Every job can run again after a failure (Re-run failed jobs, or a new run
@@ -51,7 +62,7 @@ on:
         required: true
         type: string
       mode:
-        description: "rehearsal: checks only. release: also publishes, after approval."
+        description: "rehearsal: checks only. release: also publishes once the checks pass."
         required: true
         type: choice
         options:
@@ -76,13 +87,15 @@ env:
   RELEASE_SCRIPTS_SHA256: |
     aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
     a7ac9720c2534ab75b8847300a58c1281bdf4c9d9d0c1408e06bdb0afe0e772c  scripts/check_sbom.sh
-    5976076d080b39a4f43d39768b30838f440ffe1e356708a4d0997bbeb5a5c8ba  scripts/release_manifest.sh
+    3c2eec3bfc2cb53326f77ebfd64791d25772009ce2e7dc4526fad4b24627e847  scripts/release_manifest.sh
     c7681f2bd554d7e0230e792b5a18bf628a48a4e42f57c9de4c0c30ed61086597  scripts/sbom.sh
-    fb475f0391dbbf187c086947fe1edfe1e8fba5e4094ea74a9d9019930e2f5a4c  scripts/verify_signed.sh
-  # The release keys of the first signed release (0.2.0), as printed on the
-  # maintainer's paper. With no earlier signed release on crates.io, the
-  # candidate's allowed_signers must list exactly these keys.
-  FIRST_USE_FINGERPRINTS: |
+    dfdc4a990b9122fdc088007a67cdfa43ad41fe4da76b12eabc14bd2d97679c57  scripts/verify_signed.sh
+  # The release keys, as printed on the maintainer's paper. Every release's
+  # allowed_signers must list exactly these keys, so changing the keys
+  # takes a change to this file (the Workflows permission), merged by the
+  # maintainer, in the same pull request as the new allowed_signers and its
+  # allowed_signers.sig (RELEASING.md, "Changing the release keys").
+  RELEASE_KEY_FINGERPRINTS: |
     SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY
     SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8
 
@@ -260,24 +273,27 @@ jobs:
           if ! sed -n 4p "$s/release-v$VERSION.txt" | grep -qx "ci-run: $CI_RUN"; then
             echo "the signed list does not name ci run $CI_RUN, the run gate checked"; exit 1
           fi
-      - name: allowed_signers of the previous release
+      - name: allowed_signers of the newest signed release
         shell: bash
         working-directory: candidate
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          # The previous release is the highest version below this one that
-          # crates.io has (SemVer precedence), and its commit is the one
-          # recorded in the .crate crates.io serves (checked against the index
-          # checksum), so a tag moved or added on GitHub cannot choose the
-          # keys. First use is allowed only while crates.io has no signed
-          # release (0.2.0 or later) other than this version, and only for
-          # the pinned keys; after that, a previous signed release with
-          # allowed_signers is required.
+          # Every release is checked against the release keys pinned above.
+          # The newest signed release is the highest version at or above
+          # 0.2.0 that crates.io has (SemVer precedence), this version not
+          # counted, and its commit is the one recorded in the .crate
+          # crates.io serves (checked against the index checksum), so a tag
+          # moved or added on GitHub cannot choose it. Its allowed_signers
+          # only tells whether the keys changed. With no signed release on
+          # crates.io yet, there is nothing to compare (first use).
+          # previous also stops a version below a higher one of the same
+          # major.minor on crates.io.
           S="$GITHUB_WORKSPACE/trusted/scripts"
           p="$RUNNER_TEMP/previous"
           mkdir -p "$p"
+          printf '%s' "$RELEASE_KEY_FINGERPRINTS" > "$p/pins"
           code="$(curl -sS --retry 3 -o "$p/index" -w '%{http_code}' https://index.crates.io/cr/et/cretula)"
           case "$code" in
             200) ;;
@@ -286,13 +302,15 @@ jobs:
           esac
           prev="$(sh "$S/verify_signed.sh" previous "$VERSION" "$p/index")"
           if [ "$prev" = first-use ]; then
-            printf '%s' "$FIRST_USE_FINGERPRINTS" > "$p/first-use"
-            echo "first-use:$p/first-use" > "$p/path"
-            echo "first use: the two release keys pinned in release.yml" > "$p/source"
+            echo first-use > "$p/path"
+            echo newest > "$p/order"
+            echo "first use: no signed release on crates.io yet; the release keys pinned in release.yml" > "$p/source"
             cat "$p/source"
             exit 0
           fi
-          read -r pv ck <<< "$prev"
+          read -r pv ck order <<< "$prev"
+          case "$order" in newest | older) ;; *) echo "verify_signed.sh previous gave no order"; exit 1 ;; esac
+          echo "$order" > "$p/order"
           curl -fsSL --retry 3 -o "$p/prev.crate" "https://static.crates.io/crates/cretula/cretula-$pv.crate"
           echo "$ck  $p/prev.crate" | sha256sum -c -
           pc="$(tar -xzOf "$p/prev.crate" "cretula-$pv/.cargo_vcs_info.json" | sed -n 's/^ *"sha1": *"\([0-9a-f]\{40\}\)",*$/\1/p')"
@@ -303,7 +321,7 @@ jobs:
           fi
           git show "$pc:release-signatures/allowed_signers" > "$p/allowed_signers"
           echo "$p/allowed_signers" > "$p/path"
-          echo "the keys of cretula $pv (commit $pc)" > "$p/source"
+          echo "the release keys pinned in release.yml; compared with cretula $pv (commit $pc), the newest signed release; this version is $order" > "$p/source"
           cat "$p/source"
       - name: Check the signatures
         id: signed
@@ -320,15 +338,16 @@ jobs:
           s="$RUNNER_TEMP/signed"
           sig=-
           if [ -f release-signatures/allowed_signers.sig ]; then sig=release-signatures/allowed_signers.sig; fi
-          sh "$S/verify_signed.sh" verify "$(cat "$RUNNER_TEMP/previous/path")" \
+          p="$RUNNER_TEMP/previous"
+          sh "$S/verify_signed.sh" verify "$p/pins" "$(cat "$p/path")" "$(cat "$p/order")" \
             release-signatures/allowed_signers "$sig" \
             "$s/release-v$VERSION.txt" "$s/release-v$VERSION.txt.sig" "$VERSION" "$COMMIT"
           mkdir -p "$RUNNER_TEMP/release"
           f="$RUNNER_TEMP/release/fingerprints.txt"
           sh "$S/verify_signed.sh" fingerprints release-signatures/allowed_signers > "$f"
           list="$(sha256sum "$s/release-v$VERSION.txt" | cut -d ' ' -f 1)"
-          # What the maintainer compares before approving: the release keys
-          # with the paper, the commit and the list with the signing screen.
+          # For the record: the release keys (to compare with the paper),
+          # the commit and the list (to compare with the signing screen).
           {
             echo "### cretula $VERSION ($MODE)"
             echo
@@ -503,43 +522,94 @@ jobs:
             gh api --paginate "repos/$R/releases?per_page=100" \
               --jq ".[] | select(.tag_name == \"v$VERSION\") | \"\(.id) \(.draft)\""
           }
-          # check_release <id>: for the tag, with these notes, and exactly
-          # the two files of the signed list with the signed hashes.
+          # gh_get <path> <file> [octet]: a GET through the API, up to three
+          # tries; fails only when no try succeeded.
+          gh_get() {
+            local i
+            for i in 1 2 3; do
+              if [ "${3-}" = octet ]; then
+                gh api -H "Accept: application/octet-stream" "$1" > "$2" && return 0
+              else
+                gh api "$1" > "$2" && return 0
+              fi
+              [ "$i" = 3 ] || sleep $((i * 5))
+            done
+            echo "GitHub API: no answer for $1"
+            return 1
+          }
+          # check_release <id>: 0 when the release is for the tag, has these
+          # notes and exactly the two files of the signed list with the
+          # signed hashes; 1 when GitHub answered and something differs; 2
+          # when an answer could not be read (API or network error, or a
+          # download shorter or longer than the size GitHub gives), which
+          # proves nothing either way. Every status is checked here: called
+          # in a condition, bash's -e does not stop it.
           check_release() {
-            local rid="$1" aid aname
+            local rid="$1" aid asize aname got
             [ -n "$rid" ] || { echo "no release id"; return 1; }
-            gh api "repos/$R/releases/$rid" > "$w/rel.json"
+            gh_get "repos/$R/releases/$rid" "$w/rel.json" || return 2
+            jq -e '(.tag_name | type) == "string" and (.assets | type) == "array"' "$w/rel.json" > /dev/null 2>&1 ||
+              { echo "release $rid: the answer cannot be read"; return 2; }
             [ "$(jq -r .tag_name "$w/rel.json")" = "v$VERSION" ] || { echo "release $rid is not for v$VERSION"; return 1; }
             if [ "$(jq -r '.body // ""' "$w/rel.json" | tr -d '\r')" != "$(tr -d '\r' < "$w/notes.md")" ]; then
               echo "release $rid does not have the notes this workflow writes"; return 1
             fi
-            jq -r '.assets[] | "\(.id) \(.name)"' "$w/rel.json" | LC_ALL=C sort -k 2 > "$w/assets"
-            if [ "$(cut -d ' ' -f 2 "$w/assets")" != "$(cut -d ' ' -f 3 "$w/expected.sha256" | LC_ALL=C sort)" ]; then
+            jq -r '.assets[] | "\(.id) \(.size) \(.name)"' "$w/rel.json" | LC_ALL=C sort -k 3 > "$w/assets" ||
+              { echo "release $rid: the file list cannot be read"; return 2; }
+            if [ "$(cut -d ' ' -f 3 "$w/assets")" != "$(cut -d ' ' -f 3 "$w/expected.sha256" | LC_ALL=C sort)" ]; then
               echo "release $rid has these files, not the two of the signed list:"; cat "$w/assets"; return 1
             fi
             rm -rf "$w/dl"
             mkdir "$w/dl"
-            while read -r aid aname; do
-              gh api -H "Accept: application/octet-stream" "repos/$R/releases/assets/$aid" > "$w/dl/$aname"
+            while read -r aid asize aname; do
+              gh_get "repos/$R/releases/assets/$aid" "$w/dl/$aname" octet || return 2
+              got="$(wc -c < "$w/dl/$aname" | tr -d ' ')"
+              [ "$got" = "$asize" ] || { echo "$aname: downloaded $got bytes, GitHub says $asize"; return 2; }
             done < "$w/assets"
-            (cd "$w/dl" && sha256sum -c --strict "$w/expected.sha256")
+            (cd "$w/dl" && sha256sum -c --strict "$w/expected.sha256") || return 1
           }
+          # tag_on_commit: 0 when v<version> is a plain tag on the candidate
+          # commit; 1 when GitHub says it is not; 2 when there was no answer.
           tag_on_commit() {
+            local code state
             code="$(curl -sS --retry 3 -o "$w/tag.json" -w '%{http_code}' \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "$GITHUB_API_URL/repos/$R/git/ref/tags/v$VERSION")"
-            [ "$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$code" "$w/tag.json")" = present ]
+              "$GITHUB_API_URL/repos/$R/git/ref/tags/v$VERSION")" || code=000
+            case "$code" in
+              200 | 404) ;;
+              *) echo "tag v$VERSION: HTTP $code"; return 2 ;;
+            esac
+            # A 200 whose body is not a ref with an object was not read.
+            if [ "$code" = 200 ] && ! jq -e '(.ref | type) == "string" and (.object | type) == "object"' "$w/tag.json" > /dev/null 2>&1; then
+              echo "tag v$VERSION: HTTP 200, but the answer cannot be read"; return 2
+            fi
+            state="$(sh "$S/ci_gate.sh" tag "$VERSION" "$COMMIT" "$code" "$w/tag.json")" || return 1
+            [ "$state" = present ] || { echo "tag v$VERSION is $state, not on $COMMIT"; return 1; }
           }
           releases_for_tag > "$w/found"
           [ "$(wc -l < "$w/found")" -le 1 ] || { echo "more than one release for v$VERSION; check them in the browser"; cat "$w/found"; exit 1; }
           if [ -s "$w/found" ]; then
             read -r id draft < "$w/found"
             if [ "$draft" = false ]; then
+              # Published by an earlier run (or by someone else): checked,
+              # never changed or deleted here.
               echo "release $id for v$VERSION is published already: checking it"
-              check_release "$id"
-              tag_on_commit
+              rc=0
+              check_release "$id" || rc=$?
+              if [ "$rc" = 0 ]; then tag_on_commit || rc=$?; fi
+              case "$rc" in
+                0) ;;
+                1)
+                  echo "release $id for v$VERSION is published and does not match the signed list; it is not deleted automatically: check it in the browser and delete it by hand if it is wrong (RELEASING.md, \"If a release stops\")"
+                  exit 1
+                  ;;
+                *)
+                  echo "release $id for v$VERSION is published, but GitHub could not be read to check it: re-run the failed job"
+                  exit 1
+                  ;;
+              esac
               echo "release v$VERSION is published and matches the signed list"
               exit 0
             fi
@@ -558,8 +628,28 @@ jobs:
           # The tag once more, right before the release becomes public.
           tag_on_commit
           gh api -X PATCH "repos/$R/releases/$id" -F draft=false > /dev/null
-          check_release "$id"
-          tag_on_commit
+          # Published, it must still be the release checked above (its
+          # files could be changed while it was a draft). If GitHub answers
+          # and it is not, it is deleted at once and the run stops before
+          # publish; the version number is then used up. If GitHub cannot
+          # be read, nothing is known: the release is kept and the run
+          # stops, and Re-run failed jobs checks it again (RELEASING.md, "If
+          # a release stops").
+          rc=0
+          check_release "$id" || rc=$?
+          if [ "$rc" = 0 ]; then tag_on_commit || rc=$?; fi
+          case "$rc" in
+            0) ;;
+            1)
+              echo "release $id for v$VERSION does not match the signed list once published: deleting it"
+              gh api -X DELETE "repos/$R/releases/$id"
+              exit 1
+              ;;
+            *)
+              echo "release $id for v$VERSION is published, but GitHub could not be read to check it again: kept; re-run the failed job to check it"
+              exit 1
+              ;;
+          esac
           echo "release v$VERSION published; immutable: $(jq -r '.immutable // "not reported"' "$w/rel.json")"
 
   publish:
@@ -616,6 +706,29 @@ jobs:
             echo "refusing: Cargo.toml [package] names a build script"; exit 1
           fi
           echo "no .cargo folder and no build script"
+      - name: The crate to upload matches the signed list
+        shell: bash
+        working-directory: candidate
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The upload below packs the candidate again; this is the same
+          # packing, compared with the signed list before anything is
+          # uploaded. The list holds no dependency (release_manifest.sh
+          # build refuses one), so nothing here is resolved from a registry.
+          S="$GITHUB_WORKSPACE/trusted/scripts"
+          u="$RUNNER_TEMP/upload"
+          mkdir -p "$u"
+          cargo package --no-verify
+          cp "target/package/cretula-$VERSION.crate" "$u/"
+          sbom="$(sh "$S/release_manifest.sh" sbom "$u/cretula-$VERSION.crate" "$u")"
+          m="$RUNNER_TEMP/release/release-v$VERSION.txt"
+          run="$(sed -n 's/^ci-run: //p' "$m")"
+          sh "$S/release_manifest.sh" build "$u/cretula-$VERSION.crate" "$COMMIT" "$run" \
+            "$sbom" > "$RUNNER_TEMP/upload.txt"
+          sh "$S/release_manifest.sh" compare "$m" "$RUNNER_TEMP/upload.txt"
       - name: Is this version on crates.io already
         id: state
         shell: bash
