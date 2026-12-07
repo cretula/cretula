@@ -506,7 +506,7 @@ when 'signer-pins'
 
 when 'install-command'
   # The one-time setup command sits in a comment of release-candidate.yml
-  # (changing it takes the Workflows permission), RELEASING.md quotes it
+  # (a change to it needs the maintainer's Code Owner approval), RELEASING.md quotes it
   # word for word, and it runs install_signer.ps1 only after comparing its
   # SHA-256 with the pin for ops/signer/install_signer.ps1.
   rc_text = File.read(File.join($wfdir, 'release-candidate.yml'))

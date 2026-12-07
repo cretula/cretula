@@ -2,9 +2,11 @@ name: release
 
 # Started from main with workflow_dispatch (Actions, release, Run workflow,
 # or the same request through the API) with a version, the candidate commit
-# and a mode. There is no tag trigger. No job waits for a person: the
-# maintainer's signature on the list, checked in verify-signed, is the
-# maintainer's consent. Four jobs (RELEASING.md has the whole procedure):
+# and a mode. There is no tag trigger. The maintainer's signature on the
+# list, checked in verify-signed, is the maintainer's consent; no job waits
+# for a person unless the release environment has a required reviewer
+# (RELEASING.md, "Repository settings"). Four jobs (RELEASING.md has the
+# whole procedure):
 #   gate           The run was started from main, the candidate commit is on
 #                  main, the tag v<version> does not exist (or is already on
 #                  the candidate commit, when a release is being finished),
@@ -85,7 +87,8 @@ env:
   # (scripts/test_release_scripts.sh checks).
   RUSTUP_TOOLCHAIN: "1.97.0"
   # SHA-256 of the scripts this workflow runs. Changing a script means
-  # changing these lines too, which takes the Workflows permission;
+  # changing these lines too, a change under .github/ that reaches main
+  # only after the maintainer approves it as Code Owner;
   # scripts/test_release_scripts.sh checks that they match.
   RELEASE_SCRIPTS_SHA256: |
     aff72633dd013d685fcc1de5ef7e15b135e1a8e0720f6858e56f25a56ad0b70b  scripts/ci_gate.sh
@@ -95,9 +98,9 @@ env:
     dfdc4a990b9122fdc088007a67cdfa43ad41fe4da76b12eabc14bd2d97679c57  scripts/verify_signed.sh
   # The release keys, as printed on the maintainer's paper. Every release's
   # allowed_signers must list exactly these keys, so changing the keys
-  # takes a change to this file (the Workflows permission), merged by the
-  # maintainer, in the same pull request as the new allowed_signers and its
-  # allowed_signers.sig (RELEASING.md, "Changing the release keys").
+  # takes a change to this file, approved by the maintainer as Code Owner
+  # of .github/, in the same pull request as the new allowed_signers and
+  # its allowed_signers.sig (RELEASING.md, "Changing the release keys").
   RELEASE_KEY_FINGERPRINTS: |
     SHA256:yR6CNGEIRNzIMdHXSEC4jJ9GEB/niHusXeTvERqdbrY
     SHA256:xsMrCHfjb0qxJbTH1AMgiYYa99i1DUMusyKCy6uwDx8
