@@ -331,17 +331,32 @@ when 'tag-and-release'
   own = /if \[ "\$rid" = "\$id" \]; then\n(.*?)\n\s*fi/m.match(fn)
   sw = /if \[ "\$sent" = no \]; then\n(.*?)\n\s*continue\n\s*fi/m.match(fn)
   cm = /check_release "\$rid" \|\| crc=\$\?\n\s*case "\$crc" in\n\s*0\)[^\n]*\n\s*1\)\n(.*?)\n\s*;;\n\s*\*\)([^\n]*)\n\s*esac/m.match(fn)
+  # It reads this run's id and every release GitHub lists for the tag
+  # (another id published first, or a draft whose id never came back).
   unless mk && f1 && f1 < mk && fn.include?('trap - EXIT') && fn.include?('exit "$rc"') &&
+         fn.include?(%q({ [ -z "$id" ] || echo "$id"; releases_for_tag | cut -d ' ' -f 1; } | LC_ALL=C sort -u > "$w/again")) &&
+         fn.include?(%q(done 3< "$w/again")) &&
          own && own[1].include?(rdel) && sw && sw[1].include?(rdel) && cm && cm[1].include?(rdel) && !cm[2].include?('DELETE')
     die('a stop after the draft was made does not delete the draft and a wrong public release, or deletes one it could not read')
   end
-  # Right before the request to publish: still a draft.
+  # After the upload and before the request to publish: the files are
+  # checked, then the release is still a draft.
+  up = r.index('--data-binary "@$r/$f"')
+  pc = up && r.index(/^\s*check_release "\$id"$/, up)
   g = r.index(%q(gh_get "repos/$R/releases/$id" "$w/now.json"))
   d = r.index(%q([ "$(jq -r '.draft' "$w/now.json")" = true ] || {))
   p = r.index('-F draft=false')
-  unless g && d && p && mk < g && g < d && d < p && r =~ /\n\s*sent=yes\n\s*gh api -X PATCH "repos\/\$R\/releases\/\$id" -F draft=false/
+  unless up && pc && p && mk < up && up < pc && pc < p
+    die('the release step does not check the uploaded files before publishing them')
+  end
+  unless g && d && pc < g && g < d && d < p && r =~ /\n\s*sent=yes\n\s*gh api -X PATCH "repos\/\$R\/releases\/\$id" -F draft=false/
     die('the release step does not check that the release is still a draft right before publishing it')
   end
+  # The list of releases for the tag is read with retries, as gh_get reads.
+  l0 = r.index('releases_for_tag() {')
+  l1 = r.index('gh_get() {')
+  lf = l0 && l1 && l0 < l1 ? r[l0...l1] : ''
+  die('releases_for_tag does not try three times') unless lf.include?('for i in 1 2 3; do') && lf.include?('return 0') && lf.include?('return 1')
   # Once published: deleted only when GitHub answered and it differs
   # (status 1); kept when GitHub could not be read (any other status).
   after = r[r.index('-F draft=false')..-1]

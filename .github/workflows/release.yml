@@ -523,10 +523,20 @@ jobs:
             echo '```'
           } > "$w/notes.md"
           # releases_for_tag: "<id> <draft>" of every release for the tag,
-          # drafts included.
+          # drafts included; up to three tries, fails only when no try
+          # succeeded.
           releases_for_tag() {
-            gh api --paginate "repos/$R/releases?per_page=100" \
-              --jq ".[] | select(.tag_name == \"v$VERSION\") | \"\(.id) \(.draft)\""
+            local i
+            for i in 1 2 3; do
+              if gh api --paginate "repos/$R/releases?per_page=100" \
+                --jq ".[] | select(.tag_name == \"v$VERSION\") | \"\(.id) \(.draft)\"" > "$w/listed"; then
+                cat "$w/listed"
+                return 0
+              fi
+              [ "$i" = 3 ] || sleep $((i * 5))
+            done
+            echo "GitHub API: no answer for the releases of v$VERSION" >&2
+            return 1
           }
           # gh_get <path> <file> [octet]: a GET through the API, up to three
           # tries; fails only when no try succeeded.
